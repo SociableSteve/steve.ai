@@ -20,6 +20,7 @@ type UsageTotals = {
   reasoningTokens: number;
   totalTokens: number;
   elapsedMs: number;
+  incompleteTurns: number;
 };
 
 function sumDetail(details: unknown, key: string): number {
@@ -38,7 +39,7 @@ function reportUsage(usage: {
   totalTokens: number;
   inputTokensDetails: unknown;
   outputTokensDetails: unknown;
-}, elapsedMs: number, session?: UsageTotals) {
+}, elapsedMs: number, finished: boolean, session?: UsageTotals) {
   const turn: UsageTotals = {
     requests: usage.requests,
     inputTokens: usage.inputTokens,
@@ -47,16 +48,17 @@ function reportUsage(usage: {
     reasoningTokens: sumDetail(usage.outputTokensDetails, 'reasoning_tokens'),
     totalTokens: usage.totalTokens,
     elapsedMs,
+    incompleteTurns: finished ? 0 : 1,
   };
   const format = (totals: UsageTotals) =>
     `requests=${totals.requests} input_tokens=${totals.inputTokens} cached_input_tokens=${totals.cachedInputTokens} ` +
     `output_tokens=${totals.outputTokens} reasoning_tokens=${totals.reasoningTokens} ` +
     `total_tokens=${totals.totalTokens} elapsed=${totals.elapsedMs}ms`;
 
-  console.error(`Usage — model=${modelName} ${format(turn)}`);
+  console.error(`Usage — model=${modelName} ${format(turn)} status=${finished ? 'complete' : 'incomplete'}`);
   if (session) {
     for (const key of Object.keys(turn) as (keyof UsageTotals)[]) session[key] += turn[key];
-    console.error(`Session usage — model=${modelName} ${format(session)}`);
+    console.error(`Session usage — model=${modelName} ${format(session)} incomplete_turns=${session.incompleteTurns}`);
   }
 }
 
@@ -265,7 +267,7 @@ async function streamReply(
     finished = !options.signal?.aborted;
   } finally {
     if (wroteText || finished) process.stdout.write('\n');
-    reportUsage(result.runContext.usage, Math.round(performance.now() - startedAt), options.sessionUsage);
+    reportUsage(result.runContext.usage, Math.round(performance.now() - startedAt), finished, options.sessionUsage);
   }
 }
 
@@ -287,6 +289,7 @@ async function converse(signal: AbortSignal, interrupt: () => void) {
     reasoningTokens: 0,
     totalTokens: 0,
     elapsedMs: 0,
+    incompleteTurns: 0,
   };
   let closed = false;
 
