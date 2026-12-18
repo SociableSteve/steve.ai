@@ -11,13 +11,17 @@ const cwd = process.cwd();
 let verbose = false;
 let fileMutationQueue = Promise.resolve();
 
-async function serializeFileMutation<T>(mutation: () => Promise<T>): Promise<T> {
+async function serializeFileMutation<T>(mutation: (checkCancelled: () => void) => Promise<T>, signal?: AbortSignal): Promise<T> {
   const previous = fileMutationQueue;
   let release!: () => void;
   fileMutationQueue = new Promise((resolve) => { release = resolve; });
   await previous;
   try {
-    return await mutation();
+    const checkCancelled = () => {
+      if (signal?.aborted) throw new Error('File mutation cancelled');
+    };
+    checkCancelled();
+    return await mutation(checkCancelled);
   } finally {
     release();
   }
@@ -70,14 +74,15 @@ const writeFileTool = tool({
     path: z.string(),
     content: z.string(),
   }),
-  execute: ({ path, content }) => observe(`WRITE ${singleLine(path)}`, () => serializeFileMutation(async () => {
+  execute: ({ path, content }, _context, details) => observe(`WRITE ${singleLine(path)}`, () => serializeFileMutation(async (checkCancelled) => {
     const target = resolve(cwd, path);
 
     await mkdir(dirname(target), { recursive: true });
+    checkCancelled();
     await writeFile(target, content, 'utf-8');
 
     return `Written: ${path}`;
-  })),
+  }, details?.signal)),
 });
 
 const applyPatchTool = tool({
@@ -91,7 +96,7 @@ const applyPatchTool = tool({
       'Omit file headers and Begin/End Patch markers.',
     ),
   }),
-  execute: ({ path, diff }) => observe(`PATCH ${singleLine(path)}`, () => serializeFileMutation(async () => {
+  execute: ({ path, diff }, _context, details) => observe(`PATCH ${singleLine(path)}`, () => serializeFileMutation(async (checkCancelled) => {
     const lines = diff.replace(/\r?\n$/, '').split(/\r?\n/);
     // applyDiff accepts section terminators; reject wrappers or other file sections
     // so that a tool call can't silently apply only part of its input.
@@ -108,9 +113,10 @@ const applyPatchTool = tool({
       throw new Error('Only UTF-8 text files can be patched.');
     }
     const updated = applyDiff(original.toString('utf-8'), diff);
+    checkCancelled();
     await writeFile(target, updated, 'utf-8');
     return `Patched: ${path}`;
-  })),
+  }, details?.signal)),
   errorFunction: (_context, error) =>
     `Patch failed: ${error instanceof Error ? error.message : String(error)}`,
 });
