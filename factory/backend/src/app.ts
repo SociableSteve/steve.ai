@@ -1,5 +1,6 @@
 import Fastify from 'fastify';
 import type { ServerResponse } from 'node:http';
+import type { Socket } from 'node:net';
 import { ConversationService, HttpError } from './service.ts';
 import type { StoredEvent } from './database.ts';
 
@@ -7,9 +8,32 @@ const shutdownGracePeriodMs = 1_000;
 
 export function createApp(service: ConversationService) {
   const app = Fastify({ logger: false });
-  const activeSseResponses = new Set<ServerResponse>();
+  const activeHttpResponses = new Map<ServerResponse, Socket>();
   let shutdownTimer: NodeJS.Timeout | undefined;
-  let finishSseShutdown: (() => void) | undefined;
+  let finishHttpShutdown: (() => void) | undefined;
+
+  app.addHook('onRequest', (_request, reply, done) => {
+    const response = reply.raw;
+    const socket = response.socket;
+    if (socket) {
+      activeHttpResponses.set(response, socket);
+      const remove = () => {
+        response.off('finish', remove);
+        response.off('close', remove);
+        activeHttpResponses.delete(response);
+        if (activeHttpResponses.size === 0 && finishHttpShutdown) {
+          if (shutdownTimer) clearTimeout(shutdownTimer);
+          shutdownTimer = undefined;
+          const finish = finishHttpShutdown;
+          finishHttpShutdown = undefined;
+          finish();
+        }
+      };
+      response.once('finish', remove);
+      response.once('close', remove);
+    }
+    done();
+  });
 
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof HttpError) {
@@ -82,17 +106,6 @@ export function createApp(service: ConversationService) {
       service.getTurn(conversationId, turnId);
 
       const response = reply.raw;
-      activeSseResponses.add(response);
-      response.once('close', () => {
-        activeSseResponses.delete(response);
-        if (activeSseResponses.size === 0 && finishSseShutdown) {
-          if (shutdownTimer) clearTimeout(shutdownTimer);
-          shutdownTimer = undefined;
-          const finish = finishSseShutdown;
-          finishSseShutdown = undefined;
-          finish();
-        }
-      });
       response.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
@@ -135,18 +148,17 @@ export function createApp(service: ConversationService) {
 
   app.addHook('preClose', async () => {
     service.interruptActiveTurns();
-    if (activeSseResponses.size === 0) return;
-    // A client that stopped reading can leave an SSE handler waiting for `drain`.
-    // Wait only a bounded grace period before destroying streams; Fastify may run
-    // onClose before a hijacked SSE handler has finished, so this must happen here.
+    if (activeHttpResponses.size === 0) return;
+    // Incomplete request bodies and stalled SSE readers can both prevent Fastify
+    // from draining the server. Bound the wait, then close sockets for any request
+    // that did not finish; Fastify runs onClose only after this hook completes.
     await new Promise<void>((resolve) => {
-      finishSseShutdown = resolve;
+      finishHttpShutdown = resolve;
       shutdownTimer = setTimeout(() => {
         shutdownTimer = undefined;
-        const finish = finishSseShutdown;
-        finishSseShutdown = undefined;
-        for (const response of activeSseResponses) response.destroy();
-        activeSseResponses.clear();
+        const finish = finishHttpShutdown;
+        finishHttpShutdown = undefined;
+        for (const socket of new Set(activeHttpResponses.values())) socket.destroy();
         finish?.();
       }, shutdownGracePeriodMs);
     });

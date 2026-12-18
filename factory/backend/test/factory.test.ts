@@ -364,6 +364,34 @@ test('rejects a message whose request body completes after shutdown begins', asy
   await restarted.app.close();
 });
 
+test('bounds shutdown when a POST body is never completed', async () => {
+  const { app, baseUrl } = await startApp(
+    tempDirectory,
+    { async run() { return completeUsage; } },
+    'incomplete-post-shutdown.sqlite',
+  );
+  const conversationId = await createConversation(baseUrl);
+  let socketClosed!: () => void;
+  const closed = new Promise<void>((resolve) => { socketClosed = resolve; });
+  const request = httpRequest(new URL(`/conversations/${conversationId}/messages`, baseUrl), {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'content-length': '100',
+      connection: 'close',
+    },
+  });
+  request.on('error', () => {});
+  request.on('socket', (socket) => socket.once('close', socketClosed));
+  request.write('{"content":"partial');
+  await delay(50);
+
+  const started = Date.now();
+  await app.close();
+  await closed;
+  assert.ok(Date.now() - started < 2_500, 'an incomplete HTTP request must not block shutdown');
+});
+
 test('bounds shutdown and ignores an executor that finishes after SQLite closes', async () => {
   const started = deferred();
   const executor: AgentExecutor = {
