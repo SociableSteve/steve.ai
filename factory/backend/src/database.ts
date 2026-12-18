@@ -121,9 +121,9 @@ export class FactoryDatabase {
     return { id: row.sequence, event, data: serialized };
   }
 
-  eventsAfter(turnId: string, sequence: number) {
+  eventsAfter(turnId: string, sequence: number, limit = 50) {
     return this.connection.prepare(
-      'SELECT sequence AS id, event, data FROM turn_events WHERE turn_id=? AND sequence>? ORDER BY sequence',
-    ).all(turnId, sequence) as StoredEvent[];
+      'SELECT sequence AS id, event, data FROM turn_events WHERE turn_id=? AND sequence>? ORDER BY sequence LIMIT ?',
+    ).all(turnId, sequence, limit) as StoredEvent[];
   }
 }

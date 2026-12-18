@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { request as httpRequest } from 'node:http';
+import { Writable } from 'node:stream';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import type { AddressInfo } from 'node:net';
 import { FactoryDatabase } from '../src/database.ts';
+import { AgentExecutionError } from '../src/agent.ts';
 import type { AgentExecutor, AgentUsage, ChatMessage } from '../src/agent.ts';
-import { createApp } from '../src/app.ts';
+import { createApp, writeEvent } from '../src/app.ts';
 import { ConversationService } from '../src/service.ts';
 
 const completeUsage: AgentUsage = {
@@ -314,6 +317,159 @@ test('does not emit completed after shutdown interrupts an abort-ignoring execut
   await restarted.app.close();
 });
 
+test('rejects a message whose request body completes after shutdown begins', async () => {
+  const { app, baseUrl } = await startApp(
+    tempDirectory,
+    { async run() { return completeUsage; } },
+    'post-during-shutdown.sqlite',
+  );
+  const conversationId = await createConversation(baseUrl);
+  const payload = JSON.stringify({ content: 'late submission' });
+  let closing: Promise<void> | undefined;
+  const responsePromise = new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const request = httpRequest(new URL(`/conversations/${conversationId}/messages`, baseUrl), {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(payload),
+        connection: 'close',
+      },
+    }, (response) => {
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', (chunk: string) => { body += chunk; });
+      response.on('end', () => resolve({ status: response.statusCode!, body }));
+    });
+    request.on('error', reject);
+    request.write('{"content":');
+    setTimeout(() => {
+      closing = app.close();
+      setTimeout(() => request.end('"late submission"}'), 30);
+      void closing.catch(reject);
+    }, 30);
+  });
+  const response = await responsePromise;
+  await closing;
+  assert.equal(response.status, 503);
+  assert.match(response.body, /shutting down/);
+
+  const restarted = await startApp(
+    tempDirectory,
+    { async run() { return completeUsage; } },
+    'post-during-shutdown.sqlite',
+  );
+  assert.deepEqual((await json<{ messages: unknown[] }>(
+    await fetch(`${restarted.baseUrl}/conversations/${conversationId}/messages`),
+  )).messages, []);
+  await restarted.app.close();
+});
+
+test('bounds shutdown and ignores an executor that finishes after SQLite closes', async () => {
+  const started = deferred();
+  const executor: AgentExecutor = {
+    run(_history, onDelta, signal) {
+      onDelta('partial-');
+      started.resolve();
+      return new Promise((resolve) => {
+        signal.addEventListener('abort', () => {
+          setTimeout(() => {
+            onDelta('late');
+            resolve(completeUsage);
+          }, 1200);
+        }, { once: true });
+      });
+    },
+  };
+  const first = await startApp(tempDirectory, executor, 'bounded-shutdown.sqlite');
+  const conversationId = await createConversation(first.baseUrl);
+  const submission = await submit(first.baseUrl, conversationId, 'slow executor');
+  await started.promise;
+  const shutdownStarted = Date.now();
+  await first.app.close();
+  assert.ok(Date.now() - shutdownStarted < 1800, 'shutdown should not wait for an uncooperative executor');
+  await delay(300);
+
+  const restarted = await startApp(tempDirectory, { async run() { return completeUsage; } }, 'bounded-shutdown.sqlite');
+  const turn = await json<{ turn: { status: string } }>(
+    await fetch(`${restarted.baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}`),
+  );
+  assert.equal(turn.turn.status, 'interrupted');
+  const messages = await json<{ messages: { role: string; content: string }[] }>(
+    await fetch(`${restarted.baseUrl}/conversations/${conversationId}/messages`),
+  );
+  assert.equal(messages.messages[1].content, 'partial-');
+  await restarted.app.close();
+});
+
+test('keeps known provider usage when a streamed execution fails', async () => {
+  const knownUsage: AgentUsage = {
+    requests: 2,
+    input_tokens: 14,
+    cached_input_tokens: 4,
+    output_tokens: 6,
+    reasoning_tokens: 2,
+    total_tokens: 20,
+    elapsed_ms: 40,
+    usage_status: 'partial',
+  };
+  const executor: AgentExecutor = {
+    async run(_history, onDelta) {
+      onDelta('partial answer');
+      throw new AgentExecutionError('stream failed after response usage arrived', knownUsage);
+    },
+  };
+  const { app, baseUrl } = await startApp(tempDirectory, executor, 'failed-usage.sqlite');
+  const conversationId = await createConversation(baseUrl);
+  const submission = await submit(baseUrl, conversationId, 'question');
+  const status = await waitForStatus(baseUrl, conversationId, submission.body.turn.id, ['failed']);
+  assert.equal(status, 'failed');
+  const turn = await json<{ turn: { usage: AgentUsage; usage_status: string } }>(
+    await fetch(`${baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}`),
+  );
+  assert.equal(turn.turn.usage_status, 'partial');
+  assert.equal(turn.turn.usage.input_tokens, 14);
+  assert.equal(turn.turn.usage.requests, 2);
+  const usage = await json<{ usage: { totals: AgentUsage } }>(
+    await fetch(`${baseUrl}/conversations/${conversationId}/usage`),
+  );
+  assert.equal(usage.usage.totals.total_tokens, 20);
+  await app.close();
+});
+
+test('waits for SSE response drain before writing further events', async () => {
+  class DelayedWritable extends Writable {
+    readonly chunks: string[] = [];
+    private pendingWrite: ((error?: Error | null) => void) | undefined;
+
+    constructor() {
+      super({ highWaterMark: 1 });
+    }
+
+    _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void) {
+      this.chunks.push(chunk.toString());
+      this.pendingWrite = callback;
+    }
+
+    release() {
+      const callback = this.pendingWrite;
+      this.pendingWrite = undefined;
+      callback?.();
+    }
+  }
+
+  const response = new DelayedWritable();
+  const pending = writeEvent(response as unknown as import('node:http').ServerResponse, {
+    id: 1,
+    event: 'delta',
+    data: JSON.stringify({ text: 'slow' }),
+  });
+  await delay(10);
+  assert.equal(response.chunks.length, 1);
+  response.release();
+  assert.equal(await pending, true);
+  assert.match(response.chunks[0], /event: delta/);
+  response.end();
+});
 test('preserves Fastify client error statuses for unsupported and oversized requests', async () => {
   const { app, baseUrl } = await startApp(tempDirectory, { async run() { return completeUsage; } }, 'client-errors.sqlite');
   const conversationId = await createConversation(baseUrl);

@@ -92,7 +92,11 @@ export function createApp(service: ConversationService) {
           const events = service.getEvents(conversationId, turnId, lastSequence);
           let terminal = false;
           for (const event of events) {
-            writeEvent(response, event);
+            const writable = await writeEvent(response, event);
+            if (!writable) {
+              connected = false;
+              break;
+            }
             lastSequence = event.id;
             if (['completed', 'failed', 'interrupted'].includes(event.event)) terminal = true;
           }
@@ -117,6 +121,18 @@ export function createApp(service: ConversationService) {
   return app;
 }
 
-function writeEvent(response: import('node:http').ServerResponse, event: StoredEvent) {
-  response.write(`id: ${event.id}\nevent: ${event.event}\ndata: ${event.data}\n\n`);
+export function writeEvent(response: import('node:http').ServerResponse, event: StoredEvent): Promise<boolean> {
+  const frame = `id: ${event.id}\nevent: ${event.event}\ndata: ${event.data}\n\n`;
+  if (response.write(frame)) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const cleanup = () => {
+      response.off('drain', onDrain);
+      response.off('close', onClose);
+    };
+    const onDrain = () => { cleanup(); resolve(true); };
+    const onClose = () => { cleanup(); resolve(false); };
+    response.once('drain', onDrain);
+    response.once('close', onClose);
+    if (response.destroyed || response.writableEnded) onClose();
+  });
 }

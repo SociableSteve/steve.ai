@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { FactoryDatabase, type ConversationMessage, type Turn, type TurnStatus, type Usage } from './database.ts';
+import { AgentExecutionError } from './agent.ts';
 import type { AgentExecutor, AgentUsage, ChatMessage } from './agent.ts';
 
 const now = () => new Date().toISOString();
+const shutdownGracePeriodMs = 1_000;
 const emptyUsage: AgentUsage = {
   requests: 0,
   input_tokens: 0,
@@ -28,6 +30,7 @@ export class ConversationService {
   private readonly model: string;
   private readonly active = new Map<string, ActiveExecution>();
   private stopping = false;
+  private databaseClosed = false;
   private closeTask: Promise<void> | undefined;
 
   constructor(options: { databasePath: string; executor: AgentExecutor; model: string }) {
@@ -68,6 +71,7 @@ export class ConversationService {
   }
 
   submitMessage(conversationId: string, content: string) {
+    if (this.stopping) throw new HttpError(503, 'Application is shutting down');
     this.getConversation(conversationId);
     const activeTurn = this.database.connection.prepare(
       "SELECT id FROM turns WHERE conversation_id=? AND status IN ('queued','running')",
@@ -158,6 +162,10 @@ export class ConversationService {
   }
 
   private async executeTurn(turnId: string, conversationId: string, signal: AbortSignal) {
+    if (this.databaseClosed) {
+      this.active.delete(turnId);
+      return;
+    }
     const startedAt = now();
     const started = this.database.connection.prepare(
       "UPDATE turns SET status='running', started_at=? WHERE id=? AND status='queued'",
@@ -177,7 +185,7 @@ export class ConversationService {
 
     try {
       const usage = await this.executor.run([...history, ...current], (delta) => {
-        if (!delta || signal.aborted) return;
+        if (!delta || signal.aborted || this.databaseClosed) return;
         const state = this.database.connection.prepare('SELECT status FROM turns WHERE id=?').get(turnId) as { status: TurnStatus } | undefined;
         if (state?.status !== 'running') return;
         this.database.connection.exec('BEGIN IMMEDIATE');
@@ -192,12 +200,17 @@ export class ConversationService {
           throw error;
         }
       }, signal);
+      if (this.databaseClosed) return;
       this.finishTurn(turnId, 'completed', usage);
     } catch (error) {
+      if (this.databaseClosed) return;
       const currentStatus = this.database.connection.prepare('SELECT status FROM turns WHERE id=?').get(turnId) as { status: TurnStatus } | undefined;
       if (currentStatus?.status === 'running') {
         const message = error instanceof Error ? error.message : String(error);
-        this.finishTurn(turnId, 'failed', { ...emptyUsage, elapsed_ms: Date.now() - Date.parse(startedAt) }, message);
+        const usage = error instanceof AgentExecutionError
+          ? { ...error.usage, usage_status: 'partial' as const }
+          : { ...emptyUsage, elapsed_ms: Date.now() - Date.parse(startedAt) };
+        this.finishTurn(turnId, 'failed', usage, message);
       }
     } finally {
       this.active.delete(turnId);
@@ -205,6 +218,7 @@ export class ConversationService {
   }
 
   private finishTurn(turnId: string, status: 'completed' | 'failed', usage: AgentUsage, error?: string) {
+    if (this.databaseClosed) return;
     const timestamp = now();
     this.database.connection.exec('BEGIN IMMEDIATE');
     try {
@@ -257,7 +271,13 @@ export class ConversationService {
     if (!this.closeTask) {
       this.interruptActiveTurns();
       this.closeTask = (async () => {
-        await Promise.allSettled([...this.active.values()].map(({ task }) => task));
+        let timeout: NodeJS.Timeout | undefined;
+        await Promise.race([
+          Promise.allSettled([...this.active.values()].map(({ task }) => task)),
+          new Promise<void>((resolve) => { timeout = setTimeout(resolve, shutdownGracePeriodMs); }),
+        ]);
+        if (timeout) clearTimeout(timeout);
+        this.databaseClosed = true;
         this.database.close();
       })();
     }

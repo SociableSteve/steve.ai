@@ -55,7 +55,8 @@ closes on a terminal event. Closing an SSE
 connection only stops delivery: it does not cancel the agent execution.
 
 Errors use `{ "error": "..." }`; common statuses are `400` for invalid input,
-`404` for missing conversations/turns, and `409` for an active turn conflict.
+`404` for missing conversations/turns, `409` for an active turn conflict, and
+`503` when shutdown has begun and the application no longer accepts messages.
 
 ## Architecture and lifecycle
 
@@ -74,7 +75,11 @@ Errors use `{ "error": "..." }`; common statuses are `400` for invalid input,
 - On graceful shutdown, active turns are marked `interrupted`; at startup, any
   persisted queued/running turns left by an unclean shutdown are also marked
   `interrupted`. Partial text remains available, and missing usage is reported
-  as partial rather than inferred.
+  as partial rather than inferred. New message submissions are rejected once
+  shutdown starts, execution cleanup is bounded, and late results cannot access
+  the closed database.
+- SSE event replay is read in bounded batches and pauses on writable backpressure,
+  so slow clients do not cause an unbounded per-connection event buffer.
 
 Execution state is in memory only for the lifetime of the process; no distributed
 queue, worker service, or persistent agent session is used.
