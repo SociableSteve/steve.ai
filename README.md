@@ -1,0 +1,86 @@
+# steve.ai
+
+A command-line coding agent that works in the directory where you run it. Set
+`OPENAI_API_KEY` before sending requests. Set `OPENAI_MODEL` to override the
+default model.
+
+## Interactive conversation
+
+```sh
+npm run agent
+# Or explicitly:
+npm run agent -- --interactive
+```
+
+Type a message at the `You>` prompt and press Enter. The agent remembers earlier
+turns in the current conversation, so you can ask follow-up questions. History
+is kept in memory and is discarded when the CLI exits.
+
+Blank lines are ignored. Type `/exit` or `/quit`, press Ctrl+D to end input, or
+press Ctrl+C to interrupt. Piped input is also accepted, one message per line,
+without prompts.
+
+## Single task
+
+```sh
+npm run agent -- "Summarize this repository"
+```
+
+The agent responds once and exits. In both modes, the CLI prints the agent’s text
+as it arrives, and the agent can read, write, and patch files and run shell
+commands with your permissions.
+
+During a conversation or task, stdout contains only the agent’s replies. Prompts,
+CLI diagnostics, and tool activity go to stderr. Redirect stdout to save replies
+while keeping progress visible, for example:
+
+```sh
+node src/index.ts "Summarize this repository" > reply.txt
+```
+
+Tool activity is logged one line per operation:
+
+```text
+READ src/index.ts
+WRITE test/example.test.js
+PATCH src/index.ts
+EXEC  npm test
+EXEC  custom PYTHON script
+```
+
+For long or multiline commands, the agent can provide a short display label.
+Without a label, the CLI shows a shortened preview of the command’s first line.
+The full command still runs unchanged. Commands always report their exit code
+and elapsed time on stderr. Pass `--verbose` (or `-v`) before the mode or task
+to also report file operations' outcomes and elapsed time:
+
+```sh
+npm run agent -- --verbose "Run the tests"
+```
+
+### Command lifecycle
+
+Commands run non-interactively. Both command output streams are displayed live
+on the CLI's stderr, alongside activity logs. The agent still receives the
+command's stdout and stderr separately, along with its exit status.
+
+Commands time out after two minutes by default;
+the agent can set `timeoutMs` per command, up to ten minutes. A timeout returns
+exit code `124` and any output captured so far. Stdout and stderr are each capped
+at 10 MiB per command.
+
+Ctrl+C (`SIGINT`) and `SIGTERM` cancel the current turn in either mode and exit
+with status `130` or `143`, respectively. On Unix-like systems the CLI cleans up
+the shell's process group on interruption, timeout, or shell exit. This does not
+cover processes that deliberately leave that group. On Windows, cancellation
+and timeouts stop the shell itself but may leave descendants running.
+
+For targeted edits, the agent uses `apply_patch` with a file path and a
+headerless V4A diff. Each `@@` hunk uses a leading space for context, `-` for
+removals, and `+` for additions. If a hunk's context can't be matched, the patch
+is rejected without changing the file. `write_file` is still available for new
+files and full rewrites.
+
+## Tests
+
+Run `npm test`. The CLI tests use a local mock API and require no credentials.
