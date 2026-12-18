@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -198,7 +200,7 @@ test('SSE reconnect replays only events after the last event id without interrup
   const { app, baseUrl } = await startApp(tempDirectory, executor, 'stream.sqlite');
   const conversationId = await createConversation(baseUrl);
   const submission = await submit(baseUrl, conversationId, 'stream response');
-  const eventsUrl = `${baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}/events`;
+  const eventsUrl = `${baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}/events?after=2`;
   const firstResponse = await fetch(eventsUrl);
   assert.equal(firstResponse.status, 200);
   const firstReader = firstResponse.body!.getReader();
@@ -245,6 +247,47 @@ test('marks active turns interrupted at shutdown and recovers persisted active t
   await restarted.app.close();
 });
 
+test('shutdown closes active SSE streams and records only one terminal event if cancellation resolves', async () => {
+  const entered = deferred();
+  const executor: AgentExecutor = {
+    run(_history, _onDelta, signal) {
+      entered.resolve();
+      return new Promise((resolve) => {
+        signal.addEventListener('abort', () => resolve(completeUsage), { once: true });
+      });
+    },
+  };
+  const first = await startApp(tempDirectory, executor, 'sse-shutdown.sqlite');
+  const conversationId = await createConversation(first.baseUrl);
+  const submission = await submit(first.baseUrl, conversationId, 'finish during shutdown');
+  await entered.promise;
+
+  const eventsUrl = `${first.baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}/events`;
+  const response = await fetch(eventsUrl);
+  const reader = response.body!.getReader();
+  await readEventsUntil(reader, (event) => event === 'started');
+  const streamedEvents = (async () => {
+    const events = await readEventsUntil(reader, (event) => event === 'interrupted' || event === 'completed');
+    await reader.read();
+    return events;
+  })();
+  const closing = first.app.close();
+  const closed = await Promise.race([closing.then(() => true), delay(2000).then(() => false)]);
+  assert.equal(closed, true, 'app.close should interrupt turns before waiting for SSE responses');
+  const streamed = await streamedEvents;
+  assert.equal(streamed.at(-1)?.event, 'interrupted');
+
+  const restarted = await startApp(tempDirectory, { async run() { return completeUsage; } }, 'sse-shutdown.sqlite');
+  const turn = await json<{ turn: { status: string } }>(
+    await fetch(`${restarted.baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}`),
+  );
+  assert.equal(turn.turn.status, 'interrupted');
+  const events = await (await fetch(`${restarted.baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}/events`)).text();
+  assert.equal((events.match(/event: interrupted/g) ?? []).length, 1);
+  assert.doesNotMatch(events, /event: completed/);
+  await restarted.app.close();
+});
+
 test('does not emit completed after shutdown interrupts an abort-ignoring executor', async () => {
   const executor: AgentExecutor = {
     run(_history, _onDelta, signal) {
@@ -269,6 +312,77 @@ test('does not emit completed after shutdown interrupts an abort-ignoring execut
   )).text();
   assert.doesNotMatch(events, /event: completed/);
   await restarted.app.close();
+});
+
+test('preserves Fastify client error statuses for unsupported and oversized requests', async () => {
+  const { app, baseUrl } = await startApp(tempDirectory, { async run() { return completeUsage; } }, 'client-errors.sqlite');
+  const conversationId = await createConversation(baseUrl);
+  const unsupported = await fetch(`${baseUrl}/conversations/${conversationId}/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/octet-stream' },
+    body: 'not json',
+  });
+  assert.equal(unsupported.status, 415);
+
+  const oversized = await fetch(`${baseUrl}/conversations/${conversationId}/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ content: 'x'.repeat(1_100_000) }),
+  });
+  assert.equal(oversized.status, 413);
+  await app.close();
+});
+
+test('indexes message updates by turn and role for streamed deltas', () => {
+  const database = new FactoryDatabase(':memory:');
+  try {
+    const plan = database.connection.prepare(
+      "EXPLAIN QUERY PLAN SELECT rowid FROM messages WHERE turn_id=? AND role='assistant'",
+    ).all('turn') as { detail: string }[];
+    assert.match(plan.map(({ detail }) => detail).join(' '), /messages_by_turn_role/);
+  } finally {
+    database.close();
+  }
+});
+
+test('server handles SIGINT and SIGTERM through Fastify graceful shutdown', async () => {
+  for (const [signal, expectedCode] of [['SIGINT', 130], ['SIGTERM', 143]] as const) {
+    const child = spawn(process.execPath, ['--import', 'tsx', 'src/server.ts'], {
+      cwd: new URL('..', import.meta.url),
+      env: {
+        ...process.env,
+        HOST: '127.0.0.1',
+        PORT: '0',
+        FACTORY_DATABASE_PATH: join(tempDirectory, `signal-${signal}.sqlite`),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
+    child.stderr.resume();
+    const started = new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('Factory server did not start')), 5000);
+      child.stdout.on('data', (chunk: string) => {
+        if (stdout.includes('Factory API listening')) {
+          clearTimeout(timeout);
+          resolve();
+        }
+      });
+      child.once('error', (error) => {
+        clearTimeout(timeout);
+        reject(error);
+      });
+    });
+    await started;
+    const closed = once(child, 'close');
+    child.kill(signal);
+    const exit = await Promise.race([
+      closed,
+      delay(5000).then(() => { child.kill('SIGKILL'); throw new Error(`Server did not close on ${signal}`); }),
+    ]) as [number | null, NodeJS.Signals | null];
+    assert.equal(exit[0], expectedCode, `${signal} child output: ${stdout}`);
+    assert.equal(exit[1], null);
+  }
 });
 
 test('startup recovery accurately marks an uncleanly interrupted SQLite turn', async () => {

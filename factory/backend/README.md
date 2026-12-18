@@ -48,8 +48,10 @@ SSE emits `queued`, `started`, `delta`, and one terminal `completed`, `failed` o
 `interrupted` event. Each event has a monotonically increasing, turn-local `id`;
 `delta` data is `{ "text": "..." }`. Reconnect with the browser-supplied
 `Last-Event-ID` header or `?after=<id>` to replay only later events. Event records
-are persisted before they are sent, so disconnected clients can recover content
-without duplicate deltas. The stream closes on a terminal event. Closing an SSE
+are persisted before they are sent; the header takes precedence if both cursors
+are supplied, so automatic EventSource reconnects do not replay consumed deltas.
+Disconnected clients can recover content without duplicate deltas. The stream
+closes on a terminal event. Closing an SSE
 connection only stops delivery: it does not cancel the agent execution.
 
 Errors use `{ "error": "..." }`; common statuses are `400` for invalid input,

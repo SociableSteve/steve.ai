@@ -73,6 +73,7 @@ export class FactoryDatabase {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS messages_by_conversation ON messages(conversation_id, created_at, id);
+      CREATE INDEX IF NOT EXISTS messages_by_turn_role ON messages(turn_id, role);
       CREATE TABLE IF NOT EXISTS turn_events (
         turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
         sequence INTEGER NOT NULL,

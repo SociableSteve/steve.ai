@@ -27,7 +27,8 @@ export class ConversationService {
   private readonly executor: AgentExecutor;
   private readonly model: string;
   private readonly active = new Map<string, ActiveExecution>();
-  private closing = false;
+  private stopping = false;
+  private closeTask: Promise<void> | undefined;
 
   constructor(options: { databasePath: string; executor: AgentExecutor; model: string }) {
     this.database = new FactoryDatabase(options.databasePath);
@@ -207,16 +208,18 @@ export class ConversationService {
     const timestamp = now();
     this.database.connection.exec('BEGIN IMMEDIATE');
     try {
-      const updated = this.database.connection.prepare(
+      const update = this.database.connection.prepare(
         "UPDATE turns SET status=?, error=?, completed_at=?, usage_json=?, usage_status=? WHERE id=? AND status='running'",
       ).run(status, error ?? null, timestamp, JSON.stringify(usage), usage.usage_status, turnId);
-      if (updated.changes === 1) {
-        this.database.appendEvent(turnId, status, {
-          status,
-          ...(error ? { error } : {}),
-          usage,
-        });
+      if (update.changes !== 1) {
+        this.database.connection.exec('ROLLBACK');
+        return;
       }
+      this.database.appendEvent(turnId, status, {
+        status,
+        ...(error ? { error } : {}),
+        usage,
+      });
       this.database.connection.exec('COMMIT');
     } catch (cause) {
       this.database.connection.exec('ROLLBACK');
@@ -224,9 +227,9 @@ export class ConversationService {
     }
   }
 
-  async close() {
-    if (this.closing) return;
-    this.closing = true;
+  interruptActiveTurns() {
+    if (this.stopping) return;
+    this.stopping = true;
     for (const [turnId, execution] of this.active) {
       execution.controller.abort();
       const row = this.database.connection.prepare('SELECT status, started_at, usage_json FROM turns WHERE id=?').get(turnId) as { status: TurnStatus; started_at: string | null; usage_json: string } | undefined;
@@ -235,10 +238,12 @@ export class ConversationService {
         if (row.started_at) usage.elapsed_ms = Math.max(Number(usage.elapsed_ms) || 0, Date.now() - Date.parse(row.started_at));
         this.database.connection.exec('BEGIN IMMEDIATE');
         try {
-          this.database.connection.prepare(
+          const update = this.database.connection.prepare(
             "UPDATE turns SET status='interrupted', error='Application stopped while turn was active', completed_at=?, usage_json=?, usage_status='partial' WHERE id=? AND status IN ('queued','running')",
           ).run(now(), JSON.stringify(usage), turnId);
-          this.database.appendEvent(turnId, 'interrupted', { status: 'interrupted', reason: 'application_shutdown' });
+          if (update.changes === 1) {
+            this.database.appendEvent(turnId, 'interrupted', { status: 'interrupted', reason: 'application_shutdown' });
+          }
           this.database.connection.exec('COMMIT');
         } catch (error) {
           this.database.connection.exec('ROLLBACK');
@@ -246,7 +251,16 @@ export class ConversationService {
         }
       }
     }
-    await Promise.allSettled([...this.active.values()].map(({ task }) => task));
-    this.database.close();
+  }
+
+  close() {
+    if (!this.closeTask) {
+      this.interruptActiveTurns();
+      this.closeTask = (async () => {
+        await Promise.allSettled([...this.active.values()].map(({ task }) => task));
+        this.database.close();
+      })();
+    }
+    return this.closeTask;
   }
 }

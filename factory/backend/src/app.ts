@@ -10,8 +10,9 @@ export function createApp(service: ConversationService) {
       reply.code(error.statusCode).send({ error: error.message });
       return;
     }
-    if (error instanceof Error && 'statusCode' in error && error.statusCode === 400) {
-      reply.code(400).send({ error: error.message });
+    if (error instanceof Error && 'statusCode' in error && typeof error.statusCode === 'number' &&
+      error.statusCode >= 400 && error.statusCode < 500) {
+      reply.code(error.statusCode).send({ error: error.message });
       return;
     }
     app.log.error(error);
@@ -65,9 +66,9 @@ export function createApp(service: ConversationService) {
     '/conversations/:conversationId/turns/:turnId/events',
     async (request, reply) => {
       const { conversationId, turnId } = request.params;
-      const queryAfter = request.query.after;
       const headerAfter = request.headers['last-event-id'];
-      const cursorValue = queryAfter ?? (Array.isArray(headerAfter) ? headerAfter[0] : headerAfter) ?? '0';
+      const queryAfter = request.query.after;
+      const cursorValue = (Array.isArray(headerAfter) ? headerAfter[0] : headerAfter) ?? queryAfter ?? '0';
       const cursor = Number(cursorValue);
       if (!Number.isSafeInteger(cursor) || cursor < 0) {
         return reply.code(400).send({ error: 'Event cursor must be a non-negative integer' });
@@ -78,7 +79,7 @@ export function createApp(service: ConversationService) {
       response.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
-        Connection: 'keep-alive',
+        Connection: 'close',
         'X-Accel-Buffering': 'no',
       });
       reply.hijack();
@@ -111,6 +112,7 @@ export function createApp(service: ConversationService) {
     },
   );
 
+  app.addHook('preClose', async () => service.interruptActiveTurns());
   app.addHook('onClose', async () => service.close());
   return app;
 }
