@@ -1,4 +1,4 @@
-import { Agent, MemorySession, run, tool } from '@openai/agents';
+import { Agent, MemorySession, Runner, tool } from '@openai/agents';
 import { applyDiff } from '@openai/agents/utils';
 import { z } from 'zod';
 import { isUtf8 } from 'node:buffer';
@@ -10,6 +10,78 @@ import { defaultTimeoutMs, runCommand } from './command.ts';
 const cwd = process.cwd();
 let verbose = false;
 let fileMutationQueue = Promise.resolve();
+const modelName = process.env.OPENAI_MODEL ?? 'gpt-6.2-sol';
+
+type UsageTotals = {
+  requests: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  elapsedMs: number;
+  incompleteTurns: number;
+  missingUsageResponses: number;
+};
+
+function sumDetail(details: unknown, key: string): number {
+  if (Array.isArray(details)) return details.reduce((total, item) => total + sumDetail(item, key), 0);
+  if (details && typeof details === 'object') {
+    const value = (details as Record<string, unknown>)[key];
+    return typeof value === 'number' ? value : 0;
+  }
+  return 0;
+}
+
+function countMissingUsageResponses(responses: { rawUsage?: Record<string, unknown> }[]) {
+  return responses.filter(({ rawUsage }) =>
+    !rawUsage ||
+    ['input_tokens', 'output_tokens', 'total_tokens'].some((key) => typeof rawUsage[key] !== 'number') ||
+    !hasNumericDetail(rawUsage.input_tokens_details, 'cached_tokens') ||
+    !hasNumericDetail(rawUsage.output_tokens_details, 'reasoning_tokens'),
+  ).length;
+}
+
+function hasNumericDetail(details: unknown, key: string) {
+  return Boolean(details && typeof details === 'object' && !Array.isArray(details) &&
+    typeof (details as Record<string, unknown>)[key] === 'number');
+}
+
+function reportUsage(usage: {
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  inputTokensDetails: unknown;
+  outputTokensDetails: unknown;
+}, elapsedMs: number, finished: boolean, missingUsageResponses: number, session?: UsageTotals) {
+  const turn: UsageTotals = {
+    requests: usage.requests,
+    inputTokens: usage.inputTokens,
+    cachedInputTokens: sumDetail(usage.inputTokensDetails, 'cached_tokens'),
+    outputTokens: usage.outputTokens,
+    reasoningTokens: sumDetail(usage.outputTokensDetails, 'reasoning_tokens'),
+    totalTokens: usage.totalTokens,
+    elapsedMs,
+    incompleteTurns: finished ? 0 : 1,
+    missingUsageResponses,
+  };
+  const format = (totals: UsageTotals) =>
+    `requests=${totals.requests} input_tokens=${totals.inputTokens} cached_input_tokens=${totals.cachedInputTokens} ` +
+    `output_tokens=${totals.outputTokens} reasoning_tokens=${totals.reasoningTokens} ` +
+    `total_tokens=${totals.totalTokens} elapsed=${totals.elapsedMs}ms`;
+
+  const usageStatus = finished && missingUsageResponses === 0 ? 'complete' : 'partial';
+  console.error(`Usage — model=${modelName} ${format(turn)} status=${finished ? 'complete' : 'incomplete'} usage_status=${usageStatus}`);
+  if (session) {
+    for (const key of Object.keys(turn) as (keyof UsageTotals)[]) session[key] += turn[key];
+    const sessionUsageStatus = session.incompleteTurns === 0 && session.missingUsageResponses === 0
+      ? 'complete'
+      : 'partial';
+    console.error(`Session usage — model=${modelName} ${format(session)} incomplete_turns=${session.incompleteTurns} ` +
+      `missing_usage_responses=${session.missingUsageResponses} usage_status=${sessionUsageStatus}`);
+  }
+}
 
 async function serializeFileMutation<T>(mutation: (checkCancelled: () => void) => Promise<T>, signal?: AbortSignal): Promise<T> {
   const previous = fileMutationQueue;
@@ -162,7 +234,7 @@ const executeCommandTool = tool({
 
 const agent = new Agent({
   name: 'Engineer',
-  model: process.env.OPENAI_MODEL ?? 'gpt-6.2-sol',
+  model: modelName,
   instructions: `
 You are an autonomous software engineer.
 
@@ -192,11 +264,14 @@ Your working directory is ${cwd}.
   ],
 });
 
+const runner = new Runner({ modelSettings: { preserveRawUsage: true } });
+
 async function streamReply(
   message: string,
-  options: { session?: MemorySession; signal?: AbortSignal } = {},
+  options: { session?: MemorySession; signal?: AbortSignal; sessionUsage?: UsageTotals } = {},
 ) {
-  const result = await run(agent, message, {
+  const startedAt = performance.now();
+  const result = await runner.run(agent, message, {
     ...options,
     maxTurns: 100,
     stream: true,
@@ -215,6 +290,13 @@ async function streamReply(
     finished = !options.signal?.aborted;
   } finally {
     if (wroteText || finished) process.stdout.write('\n');
+    reportUsage(
+      result.runContext.usage,
+      Math.round(performance.now() - startedAt),
+      finished,
+      countMissingUsageResponses(result.rawResponses),
+      options.sessionUsage,
+    );
   }
 }
 
@@ -228,6 +310,17 @@ async function converse(signal: AbortSignal, interrupt: () => void) {
     crlfDelay: Infinity,
   });
   const session = new MemorySession();
+  const sessionUsage: UsageTotals = {
+    requests: 0,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    totalTokens: 0,
+    elapsedMs: 0,
+    incompleteTurns: 0,
+    missingUsageResponses: 0,
+  };
   let closed = false;
 
   input.once('close', () => {
@@ -249,7 +342,7 @@ async function converse(signal: AbortSignal, interrupt: () => void) {
 
       if (message) {
         try {
-          await streamReply(line, { session, signal });
+          await streamReply(line, { session, signal, sessionUsage });
         } catch (error) {
           if (signal.aborted) break;
           console.error(error);

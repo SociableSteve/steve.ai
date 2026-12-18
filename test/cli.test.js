@@ -13,13 +13,13 @@ import { fileURLToPath } from 'node:url';
 const entryPoint = fileURLToPath(new URL('../src/index.ts', import.meta.url));
 const shellEol = process.platform === 'win32' ? '\r\n' : '\n';
 
-async function runCli(args, input, baseURL = 'http://127.0.0.1:1/v1', onStdout, onStderr) {
+async function runCli(args, input, baseURL = 'http://127.0.0.1:1/v1', onStdout, onStderr, includeUsage = false, model = 'gpt-4.1') {
   const child = spawn(process.execPath, [entryPoint, ...args], {
     env: {
       ...process.env,
       OPENAI_API_KEY: 'test-key',
       OPENAI_BASE_URL: baseURL,
-      OPENAI_MODEL: 'gpt-4.1',
+      OPENAI_MODEL: model,
       OPENAI_AGENTS_DISABLE_TRACING: '1',
     },
     timeout: 5000,
@@ -37,7 +37,11 @@ async function runCli(args, input, baseURL = 'http://127.0.0.1:1/v1', onStdout, 
   if (typeof input === 'function') input(child.stdin);
   else child.stdin.end(input);
   const [status] = await once(child, 'close');
-  return { status, stdout, stderr };
+  return {
+    status,
+    stdout,
+    stderr: includeUsage ? stderr : stderr.replace(/^(?:Usage|Session usage) — .*\n/gm, ''),
+  };
 }
 
 function functionCall(name, args, id = name) {
@@ -51,7 +55,14 @@ function functionCall(name, args, id = name) {
   };
 }
 
-async function mockResponses(t, { beforeLastDelta, toolCall, toolCalls = toolCall ? [toolCall] : [] } = {}) {
+async function mockResponses(t, {
+  beforeLastDelta,
+  failTurns = [],
+  missingUsageTurns = [],
+  missingUsageDetailsTurns = [],
+  toolCall,
+  toolCalls = toolCall ? [toolCall] : [],
+} = {}) {
   const requests = [];
   const server = createServer(async (req, res) => {
     let body = '';
@@ -62,6 +73,19 @@ async function mockResponses(t, { beforeLastDelta, toolCall, toolCalls = toolCal
     const calls = turnCalls ? (Array.isArray(turnCalls) ? turnCalls : [turnCalls]) : [];
     const response = {
       id: `resp_${turn}`,
+      ...(!missingUsageTurns.includes(turn) ? {
+        usage: {
+          input_tokens: turn * 100,
+          ...(!missingUsageDetailsTurns.includes(turn) ? {
+            input_tokens_details: { cached_tokens: turn * 10 },
+          } : {}),
+          output_tokens: turn * 20,
+          ...(!missingUsageDetailsTurns.includes(turn) ? {
+            output_tokens_details: { reasoning_tokens: turn * 5 },
+          } : {}),
+          total_tokens: turn * 120,
+        },
+      } : {}),
       output: calls.length ? calls : [{
         id: `msg_${turn}`,
         type: 'message',
@@ -81,6 +105,13 @@ async function mockResponses(t, { beforeLastDelta, toolCall, toolCalls = toolCal
       content_index: 0,
       delta,
     });
+    if (failTurns.includes(turn)) {
+      send('response.failed', {
+        response: { ...response, status: 'failed', error: { code: 'server_error', message: 'Mock failure' } },
+      });
+      res.end();
+      return;
+    }
     if (response.output[0].type === 'message') {
       sendDelta('Reply ');
       await beforeLastDelta?.();
@@ -114,6 +145,79 @@ test('explicit interactive mode accepts a final line without a newline and exits
 
   assert.deepEqual(result, { status: 0, stdout: 'Reply 1\n', stderr: '' });
   assert.equal(requests.length, 1);
+});
+
+test('single-task mode reports model usage and elapsed time to stderr', async (t) => {
+  const { baseURL } = await mockResponses(t);
+  const result = await runCli(['Summarize this'], '', baseURL, undefined, undefined, true);
+
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, 'Reply 1\n');
+  assert.match(result.stderr, /^Usage — model=gpt-4\.1 requests=1 input_tokens=100 cached_input_tokens=10 output_tokens=20 reasoning_tokens=5 total_tokens=120 elapsed=\d+ms status=complete usage_status=complete\n$/);
+});
+
+test('preserves implicit SDK model settings when enabling raw usage capture', async (t) => {
+  const { baseURL, requests } = await mockResponses(t);
+  const result = await runCli(['Check model defaults'], '', baseURL, undefined, undefined, false, 'gpt-6.2-sol');
+
+  assert.equal(result.status, 0);
+  assert.equal(requests[0].text.verbosity, 'low');
+});
+
+test('interactive mode reports per-turn metrics and cumulative session totals', async (t) => {
+  const { baseURL } = await mockResponses(t, {
+    toolCalls: [undefined, [functionCall('read_file', { path: entryPoint })]],
+  });
+  const result = await runCli(['-i'], 'First\nSecond\n/exit\n', baseURL, undefined, undefined, true);
+
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, 'Reply 1\nReply 3\n');
+  const lines = result.stderr.trim().split('\n').filter((line) => /^(?:Usage|Session usage) —/.test(line));
+  assert.equal(lines.length, 4);
+  assert.match(lines[0], /^Usage — model=gpt-4\.1 requests=1 input_tokens=100 cached_input_tokens=10 output_tokens=20 reasoning_tokens=5 total_tokens=120 elapsed=\d+ms status=complete usage_status=complete$/);
+  assert.match(lines[1], /^Session usage — model=gpt-4\.1 requests=1 input_tokens=100 cached_input_tokens=10 output_tokens=20 reasoning_tokens=5 total_tokens=120 elapsed=\d+ms incomplete_turns=0 missing_usage_responses=0 usage_status=complete$/);
+  assert.match(lines[2], /^Usage — model=gpt-4\.1 requests=2 input_tokens=500 cached_input_tokens=50 output_tokens=100 reasoning_tokens=25 total_tokens=600 elapsed=(\d+)ms status=complete usage_status=complete$/);
+  const turnElapsed = Number(lines[0].match(/elapsed=(\d+)ms/)[1]) + Number(lines[2].match(/elapsed=(\d+)ms/)[1]);
+  assert.equal(lines[3], `Session usage — model=gpt-4.1 requests=3 input_tokens=600 cached_input_tokens=60 output_tokens=120 reasoning_tokens=30 total_tokens=720 elapsed=${turnElapsed}ms incomplete_turns=0 missing_usage_responses=0 usage_status=complete`);
+});
+
+test('flags missing usage on a completed turn in later session totals', async (t) => {
+  const { baseURL } = await mockResponses(t, { missingUsageTurns: [1] });
+  const result = await runCli(['-i'], 'First\nSecond\n/exit\n', baseURL, undefined, undefined, true);
+
+  assert.equal(result.status, 0);
+  const lines = result.stderr.trim().split('\n').filter((line) => /^(?:Usage|Session usage) —/.test(line));
+  assert.equal(lines.length, 4);
+  assert.match(lines[0], /^Usage — model=gpt-4\.1 requests=1 input_tokens=0 cached_input_tokens=0 output_tokens=0 reasoning_tokens=0 total_tokens=0 elapsed=\d+ms status=complete usage_status=partial$/);
+  assert.match(lines[1], /^Session usage — model=gpt-4\.1 .* missing_usage_responses=1 usage_status=partial$/);
+  assert.match(lines[2], /^Usage — model=gpt-4\.1 requests=1 input_tokens=200 cached_input_tokens=20 output_tokens=40 reasoning_tokens=10 total_tokens=240 elapsed=\d+ms status=complete usage_status=complete$/);
+  assert.match(lines[3], /^Session usage — model=gpt-4\.1 requests=2 input_tokens=200 cached_input_tokens=20 output_tokens=40 reasoning_tokens=10 total_tokens=240 elapsed=\d+ms incomplete_turns=0 missing_usage_responses=1 usage_status=partial$/);
+});
+
+test('flags missing token breakdowns as partial usage', async (t) => {
+  const { baseURL } = await mockResponses(t, { missingUsageDetailsTurns: [1] });
+  const result = await runCli(['-i'], 'First\nSecond\n/exit\n', baseURL, undefined, undefined, true);
+
+  assert.equal(result.status, 0);
+  const lines = result.stderr.trim().split('\n').filter((line) => /^(?:Usage|Session usage) —/.test(line));
+  assert.equal(lines.length, 4);
+  assert.match(lines[0], /^Usage — model=gpt-4\.1 requests=1 input_tokens=100 cached_input_tokens=0 output_tokens=20 reasoning_tokens=0 total_tokens=120 elapsed=\d+ms status=complete usage_status=partial$/);
+  assert.match(lines[1], /^Session usage — model=gpt-4\.1 .* missing_usage_responses=1 usage_status=partial$/);
+  assert.match(lines[3], /^Session usage — model=gpt-4\.1 requests=2 input_tokens=300 cached_input_tokens=20 output_tokens=60 reasoning_tokens=10 total_tokens=360 elapsed=\d+ms incomplete_turns=0 missing_usage_responses=1 usage_status=partial$/);
+});
+
+test('marks failed interactive turns incomplete in later session totals', async (t) => {
+  const { baseURL } = await mockResponses(t, { failTurns: [1] });
+  const result = await runCli(['-i'], 'First\nSecond\n/exit\n', baseURL, undefined, undefined, true);
+
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, 'Reply 2\n');
+  const lines = result.stderr.trim().split('\n').filter((line) => /^(?:Usage|Session usage) —/.test(line));
+  assert.equal(lines.length, 4);
+  assert.match(lines[0], /^Usage — model=gpt-4\.1 requests=1 input_tokens=100 cached_input_tokens=10 output_tokens=20 reasoning_tokens=5 total_tokens=120 elapsed=\d+ms status=incomplete/);
+  assert.match(lines[1], /^Session usage — model=gpt-4\.1 requests=1 input_tokens=100 cached_input_tokens=10 output_tokens=20 reasoning_tokens=5 total_tokens=120 elapsed=\d+ms incomplete_turns=1 .* usage_status=partial$/);
+  assert.match(lines[2], /^Usage — model=gpt-4\.1 requests=1 input_tokens=200 cached_input_tokens=20 output_tokens=40 reasoning_tokens=10 total_tokens=240 elapsed=\d+ms status=complete/);
+  assert.match(lines[3], /^Session usage — model=gpt-4\.1 requests=2 input_tokens=300 cached_input_tokens=30 output_tokens=60 reasoning_tokens=15 total_tokens=360 elapsed=\d+ms incomplete_turns=1 .* usage_status=partial$/);
 });
 
 test('/quit exits without contacting the model', async () => {
@@ -427,7 +531,9 @@ test('SIGINT cancels a response that is still streaming', { skip: process.platfo
   const { baseURL } = await mockResponses(t, { beforeLastDelta: () => promise });
   const result = await runCli(['Wait for the model'], '', baseURL, (stdout, child) => {
     if (stdout === 'Reply ') child.kill('SIGINT');
-  }).finally(resolve);
+  }, undefined, true).finally(resolve);
 
-  assert.deepEqual(result, { status: 130, stdout: 'Reply \n', stderr: '' });
+  assert.equal(result.status, 130);
+  assert.equal(result.stdout, 'Reply \n');
+  assert.match(result.stderr, /^Usage — model=gpt-4\.1 .* status=incomplete usage_status=partial\n$/);
 });
