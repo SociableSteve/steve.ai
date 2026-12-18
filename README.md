@@ -38,6 +38,12 @@ while keeping progress visible, for example:
 node src/index.ts "Summarize this repository" > reply.txt
 ```
 
+After each user turn, a concise usage summary is printed to stderr with the
+configured model, request count, input, cached input, output, reasoning and total
+tokens, and elapsed time. Interactive mode also prints cumulative session totals
+after each turn. These figures come directly from the Agents SDK run usage and
+are kept in memory only.
+
 Tool activity is logged one line per operation:
 
 ```text

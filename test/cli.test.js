@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 const entryPoint = fileURLToPath(new URL('../src/index.ts', import.meta.url));
 const shellEol = process.platform === 'win32' ? '\r\n' : '\n';
 
-async function runCli(args, input, baseURL = 'http://127.0.0.1:1/v1', onStdout, onStderr) {
+async function runCli(args, input, baseURL = 'http://127.0.0.1:1/v1', onStdout, onStderr, includeUsage = false) {
   const child = spawn(process.execPath, [entryPoint, ...args], {
     env: {
       ...process.env,
@@ -37,7 +37,11 @@ async function runCli(args, input, baseURL = 'http://127.0.0.1:1/v1', onStdout, 
   if (typeof input === 'function') input(child.stdin);
   else child.stdin.end(input);
   const [status] = await once(child, 'close');
-  return { status, stdout, stderr };
+  return {
+    status,
+    stdout,
+    stderr: includeUsage ? stderr : stderr.replace(/^(?:Usage|Session usage) — .*\n/gm, ''),
+  };
 }
 
 function functionCall(name, args, id = name) {
@@ -62,6 +66,13 @@ async function mockResponses(t, { beforeLastDelta, toolCall, toolCalls = toolCal
     const calls = turnCalls ? (Array.isArray(turnCalls) ? turnCalls : [turnCalls]) : [];
     const response = {
       id: `resp_${turn}`,
+      usage: {
+        input_tokens: turn * 100,
+        input_tokens_details: { cached_tokens: turn * 10 },
+        output_tokens: turn * 20,
+        output_tokens_details: { reasoning_tokens: turn * 5 },
+        total_tokens: turn * 120,
+      },
       output: calls.length ? calls : [{
         id: `msg_${turn}`,
         type: 'message',
@@ -114,6 +125,31 @@ test('explicit interactive mode accepts a final line without a newline and exits
 
   assert.deepEqual(result, { status: 0, stdout: 'Reply 1\n', stderr: '' });
   assert.equal(requests.length, 1);
+});
+
+test('single-task mode reports model usage and elapsed time to stderr', async (t) => {
+  const { baseURL } = await mockResponses(t);
+  const result = await runCli(['Summarize this'], '', baseURL, undefined, undefined, true);
+
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, 'Reply 1\n');
+  assert.match(result.stderr, /^Usage — model=gpt-4\.1 requests=1 input_tokens=100 cached_input_tokens=10 output_tokens=20 reasoning_tokens=5 total_tokens=120 elapsed=\d+ms\n$/);
+});
+
+test('interactive mode reports per-turn metrics and cumulative session totals', async (t) => {
+  const { baseURL } = await mockResponses(t, {
+    toolCalls: [[functionCall('read_file', { path: entryPoint })]],
+  });
+  const result = await runCli(['-i'], 'First\nSecond\n/exit\n', baseURL, undefined, undefined, true);
+
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, 'Reply 2\nReply 3\n');
+  const lines = result.stderr.trim().split('\n').filter((line) => /^(?:Usage|Session usage) —/.test(line));
+  assert.match(lines[0], /^Usage — model=gpt-4\.1 requests=2 input_tokens=300 cached_input_tokens=30 output_tokens=60 reasoning_tokens=15 total_tokens=360 elapsed=(\d+)ms$/);
+  assert.match(lines[1], /^Session usage — model=gpt-4\.1 requests=2 input_tokens=300 cached_input_tokens=30 output_tokens=60 reasoning_tokens=15 total_tokens=360 elapsed=(\d+)ms$/);
+  assert.match(lines[2], /^Usage — model=gpt-4\.1 requests=1 input_tokens=300 cached_input_tokens=30 output_tokens=60 reasoning_tokens=15 total_tokens=360 elapsed=(\d+)ms$/);
+  const turnElapsed = Number(lines[0].match(/elapsed=(\d+)ms$/)[1]) + Number(lines[2].match(/elapsed=(\d+)ms$/)[1]);
+  assert.equal(lines[3], `Session usage — model=gpt-4.1 requests=3 input_tokens=600 cached_input_tokens=60 output_tokens=120 reasoning_tokens=30 total_tokens=720 elapsed=${turnElapsed}ms`);
 });
 
 test('/quit exits without contacting the model', async () => {
