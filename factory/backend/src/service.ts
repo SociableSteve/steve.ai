@@ -207,14 +207,16 @@ export class ConversationService {
     const timestamp = now();
     this.database.connection.exec('BEGIN IMMEDIATE');
     try {
-      this.database.connection.prepare(
+      const updated = this.database.connection.prepare(
         "UPDATE turns SET status=?, error=?, completed_at=?, usage_json=?, usage_status=? WHERE id=? AND status='running'",
       ).run(status, error ?? null, timestamp, JSON.stringify(usage), usage.usage_status, turnId);
-      this.database.appendEvent(turnId, status, {
-        status,
-        ...(error ? { error } : {}),
-        usage,
-      });
+      if (updated.changes === 1) {
+        this.database.appendEvent(turnId, status, {
+          status,
+          ...(error ? { error } : {}),
+          usage,
+        });
+      }
       this.database.connection.exec('COMMIT');
     } catch (cause) {
       this.database.connection.exec('ROLLBACK');

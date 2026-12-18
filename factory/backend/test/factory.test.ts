@@ -245,6 +245,32 @@ test('marks active turns interrupted at shutdown and recovers persisted active t
   await restarted.app.close();
 });
 
+test('does not emit completed after shutdown interrupts an abort-ignoring executor', async () => {
+  const executor: AgentExecutor = {
+    run(_history, _onDelta, signal) {
+      return new Promise((resolve) => {
+        signal.addEventListener('abort', () => delay(40).then(() => resolve(completeUsage)), { once: true });
+      });
+    },
+  };
+  const first = await startApp(tempDirectory, executor, 'ignore-abort.sqlite');
+  const conversationId = await createConversation(first.baseUrl);
+  const submission = await submit(first.baseUrl, conversationId, 'ignore cancellation');
+  await delay(40);
+  await first.app.close();
+
+  const restarted = await startApp(tempDirectory, executor, 'ignore-abort.sqlite');
+  const status = await json<{ turn: { status: string } }>(
+    await fetch(`${restarted.baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}`),
+  );
+  assert.equal(status.turn.status, 'interrupted');
+  const events = await (await fetch(
+    `${restarted.baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}/events`,
+  )).text();
+  assert.doesNotMatch(events, /event: completed/);
+  await restarted.app.close();
+});
+
 test('startup recovery accurately marks an uncleanly interrupted SQLite turn', async () => {
   const path = join(tempDirectory, 'unclean.sqlite');
   const database = new FactoryDatabase(path);
