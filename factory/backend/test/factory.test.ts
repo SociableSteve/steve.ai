@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { request as httpRequest } from 'node:http';
+import { request as httpRequest, ServerResponse } from 'node:http';
 import { Writable } from 'node:stream';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -434,6 +434,62 @@ test('keeps known provider usage when a streamed execution fails', async () => {
   );
   assert.equal(usage.usage.totals.total_tokens, 20);
   await app.close();
+});
+
+test('bounds shutdown when an SSE client stops reading while backpressured', async () => {
+  const started = deferred();
+  const emitLargeEvent = deferred();
+  const executor: AgentExecutor = {
+    run(_history, onDelta, signal) {
+      started.resolve();
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
+        void emitLargeEvent.promise.then(() => onDelta('x'.repeat(32_000_000)));
+      });
+    },
+  };
+  const { app, baseUrl } = await startApp(tempDirectory, executor, 'stalled-sse.sqlite');
+  const conversationId = await createConversation(baseUrl);
+  const submission = await submit(baseUrl, conversationId, 'large event');
+  await started.promise;
+
+  const serverResponseClosed = deferred();
+  const responsePrototype = ServerResponse.prototype as unknown as { write: (...args: unknown[]) => boolean };
+  const originalWrite = responsePrototype.write;
+  let blockedResponse = false;
+  responsePrototype.write = function (this: ServerResponse, chunk: unknown, ...args: unknown[]) {
+    const writable = originalWrite.call(this, chunk, ...args);
+    if (!writable && String(chunk).startsWith('id: ')) {
+      blockedResponse = true;
+      this.once('close', () => serverResponseClosed.resolve());
+    }
+    return writable;
+  };
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const request = httpRequest(
+        `${baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}/events`,
+        { headers: { connection: 'close' } },
+        (response) => {
+          response.pause();
+          resolve();
+        },
+      );
+      request.on('error', reject);
+      request.end();
+    });
+    emitLargeEvent.resolve();
+    for (let count = 0; count < 100 && !blockedResponse; count++) await delay(10);
+    assert.equal(blockedResponse, true, 'the paused client should cause SSE write backpressure');
+
+    const shutdownStarted = Date.now();
+    await app.close();
+    assert.ok(Date.now() - shutdownStarted < 2_500, 'a stalled SSE reader must not block shutdown');
+    await serverResponseClosed.promise;
+  } finally {
+    responsePrototype.write = originalWrite;
+    if (app.server.listening) await app.close();
+  }
 });
 
 test('waits for SSE response drain before writing further events', async () => {

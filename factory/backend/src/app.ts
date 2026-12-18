@@ -1,9 +1,15 @@
 import Fastify from 'fastify';
+import type { ServerResponse } from 'node:http';
 import { ConversationService, HttpError } from './service.ts';
 import type { StoredEvent } from './database.ts';
 
+const shutdownGracePeriodMs = 1_000;
+
 export function createApp(service: ConversationService) {
   const app = Fastify({ logger: false });
+  const activeSseResponses = new Set<ServerResponse>();
+  let shutdownTimer: NodeJS.Timeout | undefined;
+  let finishSseShutdown: (() => void) | undefined;
 
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof HttpError) {
@@ -76,6 +82,17 @@ export function createApp(service: ConversationService) {
       service.getTurn(conversationId, turnId);
 
       const response = reply.raw;
+      activeSseResponses.add(response);
+      response.once('close', () => {
+        activeSseResponses.delete(response);
+        if (activeSseResponses.size === 0 && finishSseShutdown) {
+          if (shutdownTimer) clearTimeout(shutdownTimer);
+          shutdownTimer = undefined;
+          const finish = finishSseShutdown;
+          finishSseShutdown = undefined;
+          finish();
+        }
+      });
       response.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
@@ -116,8 +133,28 @@ export function createApp(service: ConversationService) {
     },
   );
 
-  app.addHook('preClose', async () => service.interruptActiveTurns());
-  app.addHook('onClose', async () => service.close());
+  app.addHook('preClose', async () => {
+    service.interruptActiveTurns();
+    if (activeSseResponses.size === 0) return;
+    // A client that stopped reading can leave an SSE handler waiting for `drain`.
+    // Wait only a bounded grace period before destroying streams; Fastify may run
+    // onClose before a hijacked SSE handler has finished, so this must happen here.
+    await new Promise<void>((resolve) => {
+      finishSseShutdown = resolve;
+      shutdownTimer = setTimeout(() => {
+        shutdownTimer = undefined;
+        const finish = finishSseShutdown;
+        finishSseShutdown = undefined;
+        for (const response of activeSseResponses) response.destroy();
+        activeSseResponses.clear();
+        finish?.();
+      }, shutdownGracePeriodMs);
+    });
+  });
+  app.addHook('onClose', async () => {
+    if (shutdownTimer) clearTimeout(shutdownTimer);
+    await service.close();
+  });
   return app;
 }
 
