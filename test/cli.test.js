@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const entryPoint = fileURLToPath(new URL('../src/index.ts', import.meta.url));
+const shellEol = process.platform === 'win32' ? '\r\n' : '\n';
 
 async function runCli(args, input, baseURL = 'http://127.0.0.1:1/v1', onStdout, onStderr) {
   const child = spawn(process.execPath, [entryPoint, ...args], {
@@ -39,11 +40,11 @@ async function runCli(args, input, baseURL = 'http://127.0.0.1:1/v1', onStdout, 
   return { status, stdout, stderr };
 }
 
-function functionCall(name, args) {
+function functionCall(name, args, id = name) {
   return {
     type: 'function_call',
-    id: `fc_${name}`,
-    call_id: `call_${name}`,
+    id: `fc_${id}`,
+    call_id: `call_${id}`,
     name,
     arguments: JSON.stringify(args),
     status: 'completed',
@@ -57,10 +58,11 @@ async function mockResponses(t, { beforeLastDelta, toolCall, toolCalls = toolCal
     for await (const chunk of req) body += chunk;
     requests.push(JSON.parse(body));
     const turn = requests.length;
-    const call = toolCalls[turn - 1];
+    const turnCalls = toolCalls[turn - 1];
+    const calls = turnCalls ? (Array.isArray(turnCalls) ? turnCalls : [turnCalls]) : [];
     const response = {
       id: `resp_${turn}`,
-      output: call ? [call] : [{
+      output: calls.length ? calls : [{
         id: `msg_${turn}`,
         type: 'message',
         role: 'assistant',
@@ -182,6 +184,31 @@ for (const { name, diff, missing, expected, output } of [
   });
 }
 
+test('serializes concurrent patches to the same file', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'steve-ai-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, 'sample.txt');
+  await writeFile(path, 'first\nsecond\n');
+  const { baseURL, requests } = await mockResponses(t, {
+    toolCalls: [[
+      functionCall('apply_patch', { path, diff: '@@\n-first\n+updated first' }, 'first_patch'),
+      functionCall('apply_patch', { path, diff: '@@\n-second\n+updated second' }, 'second_patch'),
+    ]],
+  });
+
+  const result = await runCli(['Patch both lines'], '', baseURL);
+
+  assert.deepEqual(result, {
+    status: 0,
+    stdout: 'Reply 2\n',
+    stderr: `PATCH ${path}\nPATCH ${path}\n`,
+  });
+  const outputs = requests[1].input.filter(({ type }) => type === 'function_call_output');
+  assert.equal(outputs.length, 2);
+  assert.ok(outputs.every(({ output }) => output.startsWith('Patched:')));
+  assert.equal(await readFile(path, 'utf8'), 'updated first\nupdated second\n');
+});
+
 for (const operation of ['READ', 'WRITE']) {
   test(`reports ${operation} with the filename on stderr`, async (t) => {
     const directory = await mkdtemp(join(tmpdir(), 'steve-ai-'));
@@ -231,7 +258,7 @@ test('interactive mode shows concise activity and command output on stderr', asy
 
   assert.equal(result.status, 0);
   assert.equal(result.stdout, 'Reply 5\n');
-  const activity = `WRITE ${path}\nREAD ${path}\nPATCH ${path}\nEXEC  echo done\ndone\n`;
+  const activity = `WRITE ${path}\nREAD ${path}\nPATCH ${path}\nEXEC  echo done\ndone${shellEol}`;
   assert.equal(result.stderr.slice(0, activity.length), activity);
   assert.match(result.stderr.slice(activity.length), /^EXEC  echo done — exit 0 \(\d+ ms\)\n$/);
   assert.equal(await readFile(path, 'utf8'), 'after\n');
@@ -242,34 +269,34 @@ for (const { name, command, summary, preview, stdout } of [
     name: 'shows a short command as-is',
     command: 'echo hello',
     preview: 'echo hello',
-    stdout: 'hello\n',
+    stdout: `hello${shellEol}`,
   },
   {
     name: 'keeps short commands visible even if a summary is supplied',
     command: 'echo hello',
     summary: 'say hello',
     preview: 'echo hello',
-    stdout: 'hello\n',
+    stdout: `hello${shellEol}`,
   },
   {
     name: 'uses a summary for a multiline script',
     command: 'echo first\necho second',
     summary: 'custom shell script',
     preview: 'custom shell script',
-    stdout: 'first\nsecond\n',
+    stdout: `first${shellEol}second${shellEol}`,
   },
   {
     name: 'falls back to the first line of a multiline command',
     command: 'echo first\necho second',
     summary: null,
     preview: 'echo first…',
-    stdout: 'first\nsecond\n',
+    stdout: `first${shellEol}second${shellEol}`,
   },
   {
     name: 'truncates a long single-line command',
     command: `echo ${'x'.repeat(200)}`,
     preview: `echo ${'x'.repeat(68)}…`,
-    stdout: `${'x'.repeat(200)}\n`,
+    stdout: `${'x'.repeat(200)}${shellEol}`,
   },
 ]) {
   test(`EXEC ${name}`, async (t) => {

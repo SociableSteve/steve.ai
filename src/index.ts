@@ -9,6 +9,19 @@ import { defaultTimeoutMs, runCommand } from './command.ts';
 
 const cwd = process.cwd();
 let verbose = false;
+let fileMutationQueue = Promise.resolve();
+
+async function serializeFileMutation<T>(mutation: () => Promise<T>): Promise<T> {
+  const previous = fileMutationQueue;
+  let release!: () => void;
+  fileMutationQueue = new Promise((resolve) => { release = resolve; });
+  await previous;
+  try {
+    return await mutation();
+  } finally {
+    release();
+  }
+}
 
 async function observe<T>(label: string, operation: () => Promise<T>, describe?: (result: T) => string) {
   console.error(label);
@@ -57,14 +70,14 @@ const writeFileTool = tool({
     path: z.string(),
     content: z.string(),
   }),
-  execute: ({ path, content }) => observe(`WRITE ${singleLine(path)}`, async () => {
+  execute: ({ path, content }) => observe(`WRITE ${singleLine(path)}`, () => serializeFileMutation(async () => {
     const target = resolve(cwd, path);
 
     await mkdir(dirname(target), { recursive: true });
     await writeFile(target, content, 'utf-8');
 
     return `Written: ${path}`;
-  }),
+  })),
 });
 
 const applyPatchTool = tool({
@@ -78,7 +91,7 @@ const applyPatchTool = tool({
       'Omit file headers and Begin/End Patch markers.',
     ),
   }),
-  execute: ({ path, diff }) => observe(`PATCH ${singleLine(path)}`, async () => {
+  execute: ({ path, diff }) => observe(`PATCH ${singleLine(path)}`, () => serializeFileMutation(async () => {
     const lines = diff.replace(/\r?\n$/, '').split(/\r?\n/);
     // applyDiff accepts section terminators; reject wrappers or other file sections
     // so that a tool call can't silently apply only part of its input.
@@ -97,7 +110,7 @@ const applyPatchTool = tool({
     const updated = applyDiff(original.toString('utf-8'), diff);
     await writeFile(target, updated, 'utf-8');
     return `Patched: ${path}`;
-  }),
+  })),
   errorFunction: (_context, error) =>
     `Patch failed: ${error instanceof Error ? error.message : String(error)}`,
 });
