@@ -181,7 +181,9 @@ test('refuses a second database owner without interrupting the running owner', a
   await nextOwner.close();
 });
 
-test('reclaims database ownership when a PID is reused by another process instance', async () => {
+test('reclaims database ownership when a PID is reused by another process instance', {
+  skip: process.platform !== 'linux',
+}, async () => {
   const databasePath = join(tempDirectory, 'reused-pid.sqlite');
   const executor: AgentExecutor = { async run() { return completeUsage; } };
   const formerOwner = new ConversationService({ databasePath, executor, model: 'test-model' });
