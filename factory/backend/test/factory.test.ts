@@ -181,6 +181,22 @@ test('refuses a second database owner without interrupting the running owner', a
   await nextOwner.close();
 });
 
+test('reclaims database ownership when a PID is reused by another process instance', async () => {
+  const databasePath = join(tempDirectory, 'reused-pid.sqlite');
+  const executor: AgentExecutor = { async run() { return completeUsage; } };
+  const formerOwner = new ConversationService({ databasePath, executor, model: 'test-model' });
+  const database = (formerOwner as unknown as { database: FactoryDatabase }).database;
+  const owner = database.connection.prepare(
+    'SELECT process_start FROM application_owner WHERE id=1',
+  ).get() as { process_start: string | null };
+  assert.ok(owner.process_start, 'Linux process start identity should be recorded');
+  database.connection.prepare('UPDATE application_owner SET process_start=? WHERE id=1').run('old-process-instance');
+
+  const replacement = new ConversationService({ databasePath, executor, model: 'test-model' });
+  await formerOwner.close();
+  await replacement.close();
+});
+
 test('marks a turn failed when database setup fails before agent execution', async () => {
   const databasePath = join(tempDirectory, 'execution-setup-failure.sqlite');
   const executor: AgentExecutor = { async run() { assert.fail('executor must not run'); } };

@@ -1,8 +1,17 @@
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
+
+function processStartIdentity(pid: number) {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+  } catch {
+    return undefined;
+  }
+}
 
 export type Role = 'user' | 'assistant';
 export type TurnStatus = 'queued' | 'running' | 'completed' | 'failed' | 'interrupted';
@@ -51,7 +60,8 @@ export class FactoryDatabase {
         id INTEGER PRIMARY KEY CHECK(id=1),
         owner_id TEXT NOT NULL,
         pid INTEGER NOT NULL,
-        host TEXT NOT NULL
+        host TEXT NOT NULL,
+        process_start TEXT
       );
       CREATE TABLE IF NOT EXISTS conversations (
         id TEXT PRIMARY KEY,
@@ -92,31 +102,42 @@ export class FactoryDatabase {
         PRIMARY KEY(turn_id, sequence)
       );
     `);
+    try {
+      this.connection.exec('ALTER TABLE application_owner ADD COLUMN process_start TEXT');
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes('duplicate column name')) throw error;
+    }
   }
 
   acquireOwnership() {
     const ownerId = randomUUID();
     const host = hostname();
+    const processStart = processStartIdentity(process.pid) ?? null;
     this.connection.exec('BEGIN IMMEDIATE');
     try {
       const owner = this.connection.prepare(
-        'SELECT owner_id, pid, host FROM application_owner WHERE id=1',
-      ).get() as { owner_id: string; pid: number; host: string } | undefined;
+        'SELECT owner_id, pid, host, process_start FROM application_owner WHERE id=1',
+      ).get() as { owner_id: string; pid: number; host: string; process_start: string | null } | undefined;
       if (owner) {
-        let alive = owner.host !== host || owner.pid === process.pid;
+        let alive = owner.host !== host;
         if (!alive) {
-          try {
-            process.kill(owner.pid, 0);
-            alive = true;
-          } catch (error) {
-            alive = (error as NodeJS.ErrnoException).code !== 'ESRCH';
+          const ownerProcessStart = processStartIdentity(owner.pid);
+          if (owner.process_start && ownerProcessStart) {
+            alive = owner.process_start === ownerProcessStart;
+          } else {
+            try {
+              process.kill(owner.pid, 0);
+              alive = true;
+            } catch (error) {
+              alive = (error as NodeJS.ErrnoException).code !== 'ESRCH';
+            }
           }
         }
         if (alive) throw new Error(`Factory database is already owned by process ${owner.pid} on ${owner.host}`);
       }
       this.connection.prepare(
-        'INSERT OR REPLACE INTO application_owner(id, owner_id, pid, host) VALUES (1, ?, ?, ?)',
-      ).run(ownerId, process.pid, host);
+        'INSERT OR REPLACE INTO application_owner(id, owner_id, pid, host, process_start) VALUES (1, ?, ?, ?, ?)',
+      ).run(ownerId, process.pid, host, processStart);
       this.connection.exec('COMMIT');
       this.ownerId = ownerId;
     } catch (error) {
