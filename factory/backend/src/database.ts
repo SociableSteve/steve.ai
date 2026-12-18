@@ -1,0 +1,128 @@
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+export type Role = 'user' | 'assistant';
+export type TurnStatus = 'queued' | 'running' | 'completed' | 'failed' | 'interrupted';
+export type ConversationMessage = {
+  id: string;
+  conversation_id: string;
+  turn_id: string | null;
+  role: Role;
+  content: string;
+  created_at: string;
+};
+export type Turn = {
+  id: string;
+  conversation_id: string;
+  status: TurnStatus;
+  model: string;
+  error: string | null;
+  created_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+  usage_json: string;
+  usage_status: 'complete' | 'partial';
+};
+export type Usage = {
+  requests: number;
+  input_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  elapsed_ms: number;
+};
+export type StoredEvent = { id: number; event: string; data: string };
+
+export class FactoryDatabase {
+  readonly connection: DatabaseSync;
+
+  constructor(path: string) {
+    if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
+    this.connection = new DatabaseSync(path);
+    this.connection.exec(`
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
+      CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS turns (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','interrupted')),
+        model TEXT NOT NULL,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        completed_at TEXT,
+        usage_json TEXT NOT NULL DEFAULT '{}',
+        usage_status TEXT NOT NULL DEFAULT 'partial' CHECK(usage_status IN ('complete','partial'))
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS one_active_turn_per_conversation
+        ON turns(conversation_id) WHERE status IN ('queued','running');
+      CREATE INDEX IF NOT EXISTS turns_by_conversation ON turns(conversation_id, created_at);
+      CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL,
+        role TEXT NOT NULL CHECK(role IN ('user','assistant')),
+        content TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS messages_by_conversation ON messages(conversation_id, created_at, id);
+      CREATE TABLE IF NOT EXISTS turn_events (
+        turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+        sequence INTEGER NOT NULL,
+        event TEXT NOT NULL,
+        data TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY(turn_id, sequence)
+      );
+    `);
+  }
+
+  close() {
+    this.connection.close();
+  }
+
+  recoverInterruptedTurns() {
+    const active = this.connection.prepare(
+      "SELECT id, started_at, usage_json FROM turns WHERE status IN ('queued','running')",
+    ).all() as { id: string; started_at: string | null; usage_json: string }[];
+    for (const { id, started_at, usage_json } of active) {
+      this.connection.exec('BEGIN IMMEDIATE');
+      try {
+        const usage = JSON.parse(usage_json) as Record<string, unknown>;
+        if (started_at) usage.elapsed_ms = Math.max(Number(usage.elapsed_ms) || 0, Date.now() - Date.parse(started_at));
+        this.connection.prepare(
+          "UPDATE turns SET status='interrupted', error='Application restarted while turn was active', completed_at=?, usage_json=?, usage_status='partial' WHERE id=? AND status IN ('queued','running')",
+        ).run(new Date().toISOString(), JSON.stringify(usage), id);
+        this.appendEvent(id, 'interrupted', { status: 'interrupted', reason: 'application_restart' });
+        this.connection.exec('COMMIT');
+      } catch (error) {
+        this.connection.exec('ROLLBACK');
+        throw error;
+      }
+    }
+  }
+
+  appendEvent(turnId: string, event: string, data: unknown): StoredEvent {
+    const row = this.connection.prepare(
+      'SELECT COALESCE(MAX(sequence), 0) + 1 AS sequence FROM turn_events WHERE turn_id=?',
+    ).get(turnId) as { sequence: number };
+    const serialized = JSON.stringify(data);
+    this.connection.prepare(
+      'INSERT INTO turn_events(turn_id, sequence, event, data, created_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(turnId, row.sequence, event, serialized, new Date().toISOString());
+    return { id: row.sequence, event, data: serialized };
+  }
+
+  eventsAfter(turnId: string, sequence: number) {
+    return this.connection.prepare(
+      'SELECT sequence AS id, event, data FROM turn_events WHERE turn_id=? AND sequence>? ORDER BY sequence',
+    ).all(turnId, sequence) as StoredEvent[];
+  }
+}

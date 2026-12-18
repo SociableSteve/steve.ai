@@ -1,0 +1,120 @@
+import Fastify from 'fastify';
+import { ConversationService, HttpError } from './service.ts';
+import type { StoredEvent } from './database.ts';
+
+export function createApp(service: ConversationService) {
+  const app = Fastify({ logger: false });
+
+  app.setErrorHandler((error, _request, reply) => {
+    if (error instanceof HttpError) {
+      reply.code(error.statusCode).send({ error: error.message });
+      return;
+    }
+    if (error instanceof Error && 'statusCode' in error && error.statusCode === 400) {
+      reply.code(400).send({ error: error.message });
+      return;
+    }
+    app.log.error(error);
+    reply.code(500).send({ error: 'Internal server error' });
+  });
+
+  app.post('/conversations', async (_request, reply) => {
+    reply.code(201).send({ conversation: service.createConversation() });
+  });
+
+  app.get('/conversations', async () => ({ conversations: service.listConversations() }));
+
+  app.get<{ Params: { conversationId: string } }>('/conversations/:conversationId', async (request) => ({
+    conversation: service.getConversation(request.params.conversationId),
+  }));
+
+  app.get<{ Params: { conversationId: string } }>('/conversations/:conversationId/messages', async (request) => ({
+    messages: service.getMessages(request.params.conversationId),
+  }));
+
+  app.post<{ Params: { conversationId: string }; Body: { content: string } }>(
+    '/conversations/:conversationId/messages',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          required: ['content'],
+          additionalProperties: false,
+          properties: { content: { type: 'string', minLength: 1, maxLength: 100_000 } },
+        },
+      },
+    },
+    async (request, reply) => {
+      const content = request.body.content.trim();
+      if (!content) return reply.code(400).send({ error: 'Message content must not be empty' });
+      const turn = service.submitMessage(request.params.conversationId, content);
+      return reply.code(202).send({ turn });
+    },
+  );
+
+  app.get<{ Params: { conversationId: string; turnId: string } }>(
+    '/conversations/:conversationId/turns/:turnId',
+    async (request) => ({ turn: service.getTurn(request.params.conversationId, request.params.turnId) }),
+  );
+
+  app.get<{ Params: { conversationId: string } }>('/conversations/:conversationId/usage', async (request) => ({
+    usage: service.getUsage(request.params.conversationId),
+  }));
+
+  app.get<{ Params: { conversationId: string; turnId: string }; Querystring: { after?: string } }>(
+    '/conversations/:conversationId/turns/:turnId/events',
+    async (request, reply) => {
+      const { conversationId, turnId } = request.params;
+      const queryAfter = request.query.after;
+      const headerAfter = request.headers['last-event-id'];
+      const cursorValue = queryAfter ?? (Array.isArray(headerAfter) ? headerAfter[0] : headerAfter) ?? '0';
+      const cursor = Number(cursorValue);
+      if (!Number.isSafeInteger(cursor) || cursor < 0) {
+        return reply.code(400).send({ error: 'Event cursor must be a non-negative integer' });
+      }
+      service.getTurn(conversationId, turnId);
+
+      const response = reply.raw;
+      response.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      reply.hijack();
+      response.write(': connected\n\n');
+      let connected = true;
+      response.on('close', () => { connected = false; });
+      let lastSequence = cursor;
+      try {
+        while (connected && !response.destroyed) {
+          const events = service.getEvents(conversationId, turnId, lastSequence);
+          let terminal = false;
+          for (const event of events) {
+            writeEvent(response, event);
+            lastSequence = event.id;
+            if (['completed', 'failed', 'interrupted'].includes(event.event)) terminal = true;
+          }
+          if (events.length === 0) {
+            const status = service.getTurn(conversationId, turnId).status;
+            if (['completed', 'failed', 'interrupted'].includes(status)) terminal = true;
+          }
+          if (terminal || !connected || response.destroyed) break;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      } catch (error) {
+        if (connected) app.log.error(error);
+      } finally {
+        if (!response.destroyed && !response.writableEnded) response.end();
+      }
+      return reply;
+    },
+  );
+
+  app.addHook('onClose', async () => service.close());
+  return app;
+}
+
+function writeEvent(response: import('node:http').ServerResponse, event: StoredEvent) {
+  response.write(`id: ${event.id}\nevent: ${event.event}\ndata: ${event.data}\n\n`);
+}

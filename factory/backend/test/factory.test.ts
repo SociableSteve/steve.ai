@@ -1,0 +1,268 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import type { AddressInfo } from 'node:net';
+import { FactoryDatabase } from '../src/database.ts';
+import type { AgentExecutor, AgentUsage, ChatMessage } from '../src/agent.ts';
+import { createApp } from '../src/app.ts';
+import { ConversationService } from '../src/service.ts';
+
+const completeUsage: AgentUsage = {
+  requests: 1,
+  input_tokens: 12,
+  cached_input_tokens: 2,
+  output_tokens: 7,
+  reasoning_tokens: 3,
+  total_tokens: 19,
+  elapsed_ms: 8,
+  usage_status: 'complete',
+};
+const delay = (ms = 25) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function deferred<T = void>() {
+  let resolve!: (value?: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = (value) => res(value as T); reject = rej; });
+  return { promise, resolve, reject };
+}
+
+async function startApp(directory: string, executor: AgentExecutor, filename = 'factory.sqlite') {
+  const databasePath = join(directory, filename);
+  const service = new ConversationService({ databasePath, executor, model: 'test-model' });
+  const app = createApp(service);
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  const address = app.server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  return { app, baseUrl, databasePath };
+}
+
+async function json<T>(response: Response): Promise<T> {
+  return await response.json() as T;
+}
+
+async function createConversation(baseUrl: string) {
+  const response = await fetch(`${baseUrl}/conversations`, { method: 'POST' });
+  assert.equal(response.status, 201);
+  return (await json<{ conversation: { id: string } }>(response)).conversation.id;
+}
+
+async function submit(baseUrl: string, conversationId: string, content: string) {
+  const response = await fetch(`${baseUrl}/conversations/${conversationId}/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ content }),
+  });
+  return { response, body: await json<{ turn: { id: string; status: string } }>(response) };
+}
+
+async function waitForStatus(baseUrl: string, conversationId: string, turnId: string, statuses: string[]) {
+  for (let count = 0; count < 100; count++) {
+    const response = await fetch(`${baseUrl}/conversations/${conversationId}/turns/${turnId}`);
+    const { turn } = await json<{ turn: { status: string } }>(response);
+    if (statuses.includes(turn.status)) return turn.status;
+    await delay(20);
+  }
+  assert.fail(`Turn ${turnId} did not reach ${statuses.join(', ')}`);
+}
+
+async function readEventsUntil(reader: ReadableStreamDefaultReader<Uint8Array>, predicate: (event: string) => boolean) {
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const events: { id?: string; event: string; data: unknown }[] = [];
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let boundary = buffer.indexOf('\n\n');
+    while (boundary >= 0) {
+      const frame = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      if (!frame.startsWith(':')) {
+        let id: string | undefined;
+        let event = 'message';
+        let data = '';
+        for (const line of frame.split('\n')) {
+          if (line.startsWith('id: ')) id = line.slice(4);
+          if (line.startsWith('event: ')) event = line.slice(7);
+          if (line.startsWith('data: ')) data += line.slice(6);
+        }
+        events.push({ id, event, data: JSON.parse(data) });
+        if (predicate(event)) return events;
+      }
+      boundary = buffer.indexOf('\n\n');
+    }
+  }
+  return events;
+}
+
+let tempDirectory: string;
+before(async () => { tempDirectory = await mkdtemp(join(tmpdir(), 'steve-factory-')); });
+after(async () => { await rm(tempDirectory, { recursive: true, force: true }); });
+
+test('persists conversations, completed history, resumable context and usage across restart', async () => {
+  const seen: ChatMessage[][] = [];
+  const executor: AgentExecutor = {
+    async run(history, onDelta) {
+      seen.push(history);
+      onDelta('answer');
+      return completeUsage;
+    },
+  };
+  const { app, baseUrl, databasePath } = await startApp(tempDirectory, executor, 'persist.sqlite');
+  const conversationId = await createConversation(baseUrl);
+  const first = await submit(baseUrl, conversationId, 'first question');
+  assert.equal(first.response.status, 202);
+  assert.equal(await waitForStatus(baseUrl, conversationId, first.body.turn.id, ['completed']), 'completed');
+
+  const messagesResponse = await fetch(`${baseUrl}/conversations/${conversationId}/messages`);
+  const messages = await json<{ messages: { role: string; content: string }[] }>(messagesResponse);
+  assert.deepEqual(messages.messages.map(({ role, content }) => [role, content]), [
+    ['user', 'first question'], ['assistant', 'answer'],
+  ]);
+  const usageResponse = await fetch(`${baseUrl}/conversations/${conversationId}/usage`);
+  const usage = await json<{ usage: { totals: AgentUsage; usage_status: string } }>(usageResponse);
+  assert.equal(usage.usage.usage_status, 'complete');
+  assert.equal(usage.usage.totals.input_tokens, 12);
+  assert.equal(usage.usage.totals.cached_input_tokens, 2);
+  assert.equal(usage.usage.totals.reasoning_tokens, 3);
+  await app.close();
+
+  const resumed = await startApp(tempDirectory, executor, 'persist.sqlite');
+  const second = await submit(resumed.baseUrl, conversationId, 'follow up');
+  assert.equal(second.response.status, 202);
+  assert.equal(await waitForStatus(resumed.baseUrl, conversationId, second.body.turn.id, ['completed']), 'completed');
+  assert.deepEqual(seen[1].map(({ role, content }) => [role, content]), [
+    ['user', 'first question'], ['assistant', 'answer'], ['user', 'follow up'],
+  ]);
+  const list = await json<{ conversations: { id: string; message_count: number }[] }>(
+    await fetch(`${resumed.baseUrl}/conversations`),
+  );
+  assert.equal(list.conversations.find(({ id }) => id === conversationId)?.message_count, 4);
+  await resumed.app.close();
+  assert.ok(databasePath.endsWith('persist.sqlite'));
+});
+
+test('isolates conversation contexts, runs different conversations concurrently, and rejects a second active turn', async () => {
+  const entered: string[] = [];
+  const gates = new Map<string, ReturnType<typeof deferred>>();
+  let running = 0;
+  let peak = 0;
+  const executor: AgentExecutor = {
+    async run(history, onDelta) {
+      const prompt = history.at(-1)!.content;
+      entered.push(`${prompt}:${history.slice(0, -1).map((message) => message.content).join(',')}`);
+      running++;
+      peak = Math.max(peak, running);
+      try {
+        await gates.get(prompt)!.promise;
+        onDelta(`${prompt} response`);
+        return completeUsage;
+      } finally {
+        running--;
+      }
+    },
+  };
+  const { app, baseUrl } = await startApp(tempDirectory, executor, 'concurrent.sqlite');
+  const firstConversation = await createConversation(baseUrl);
+  const secondConversation = await createConversation(baseUrl);
+  gates.set('conversation-one', deferred());
+  gates.set('conversation-two', deferred());
+  const first = await submit(baseUrl, firstConversation, 'conversation-one');
+  const conflict = await submit(baseUrl, firstConversation, 'must not run');
+  assert.equal(conflict.response.status, 409);
+  const second = await submit(baseUrl, secondConversation, 'conversation-two');
+
+  for (let i = 0; i < 100 && entered.length < 2; i++) await delay(10);
+  assert.equal(entered.length, 2);
+  assert.equal(peak, 2);
+  assert.deepEqual(entered.sort(), ['conversation-one:', 'conversation-two:']);
+  gates.get('conversation-one')!.resolve();
+  gates.get('conversation-two')!.resolve();
+  assert.equal(await waitForStatus(baseUrl, firstConversation, first.body.turn.id, ['completed']), 'completed');
+  assert.equal(await waitForStatus(baseUrl, secondConversation, second.body.turn.id, ['completed']), 'completed');
+  await app.close();
+});
+
+test('SSE reconnect replays only events after the last event id without interrupting execution', async () => {
+  const secondChunk = deferred();
+  const executor: AgentExecutor = {
+    async run(_history, onDelta) {
+      onDelta('first-');
+      await secondChunk.promise;
+      onDelta('second');
+      return completeUsage;
+    },
+  };
+  const { app, baseUrl } = await startApp(tempDirectory, executor, 'stream.sqlite');
+  const conversationId = await createConversation(baseUrl);
+  const submission = await submit(baseUrl, conversationId, 'stream response');
+  const eventsUrl = `${baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}/events`;
+  const firstResponse = await fetch(eventsUrl);
+  assert.equal(firstResponse.status, 200);
+  const firstReader = firstResponse.body!.getReader();
+  const firstEvents = await readEventsUntil(firstReader, (event) => event === 'delta');
+  const firstDelta = firstEvents.find((event) => event.event === 'delta');
+  assert.equal((firstDelta!.data as { text: string }).text, 'first-');
+  await firstReader.cancel();
+
+  secondChunk.resolve();
+  assert.equal(await waitForStatus(baseUrl, conversationId, submission.body.turn.id, ['completed']), 'completed');
+  const reconnect = await fetch(eventsUrl, { headers: { 'last-event-id': firstDelta!.id! } });
+  const reconnectEvents = await readEventsUntil(reconnect.body!.getReader(), (event) => event === 'completed');
+  const deltas = reconnectEvents.filter(({ event }) => event === 'delta');
+  assert.deepEqual(deltas.map(({ data }) => (data as { text: string }).text), ['second']);
+  assert.equal(reconnectEvents.at(-1)?.event, 'completed');
+  await app.close();
+});
+
+test('marks active turns interrupted at shutdown and recovers persisted active turns after restart', async () => {
+  const executor: AgentExecutor = {
+    run(_history, _onDelta, signal) {
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
+      });
+    },
+  };
+  const first = await startApp(tempDirectory, executor, 'interrupted.sqlite');
+  const conversationId = await createConversation(first.baseUrl);
+  const submission = await submit(first.baseUrl, conversationId, 'never complete');
+  await delay(40);
+  await first.app.close();
+
+  const restarted = await startApp(tempDirectory, executor, 'interrupted.sqlite');
+  const status = await json<{ turn: { status: string; usage_status: string; error: string } }>(
+    await fetch(`${restarted.baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}`),
+  );
+  assert.equal(status.turn.status, 'interrupted');
+  assert.equal(status.turn.usage_status, 'partial');
+  assert.match(status.turn.error, /stopped/);
+  const messages = await json<{ messages: { role: string; content: string }[] }>(
+    await fetch(`${restarted.baseUrl}/conversations/${conversationId}/messages`),
+  );
+  assert.deepEqual(messages.messages.map(({ role }) => role), ['user', 'assistant']);
+  await restarted.app.close();
+});
+
+test('startup recovery accurately marks an uncleanly interrupted SQLite turn', async () => {
+  const path = join(tempDirectory, 'unclean.sqlite');
+  const database = new FactoryDatabase(path);
+  const timestamp = new Date().toISOString();
+  database.connection.prepare('INSERT INTO conversations(id, created_at, updated_at) VALUES (?, ?, ?)')
+    .run('conversation', timestamp, timestamp);
+  database.connection.prepare(
+    'INSERT INTO turns(id, conversation_id, status, model, created_at) VALUES (?, ?, ?, ?, ?)',
+  ).run('turn', 'conversation', 'running', 'test-model', timestamp);
+  database.close();
+
+  const { app, baseUrl } = await startApp(tempDirectory, { async run() { return completeUsage; } }, 'unclean.sqlite');
+  const response = await fetch(`${baseUrl}/conversations/conversation/turns/turn`);
+  const { turn } = await json<{ turn: { status: string; error: string } }>(response);
+  assert.equal(turn.status, 'interrupted');
+  assert.match(turn.error, /restarted/);
+  const eventsResponse = await fetch(`${baseUrl}/conversations/conversation/turns/turn/events`);
+  const events = await eventsResponse.text();
+  assert.match(events, /event: interrupted/);
+  await app.close();
+});
