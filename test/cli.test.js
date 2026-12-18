@@ -55,7 +55,13 @@ function functionCall(name, args, id = name) {
   };
 }
 
-async function mockResponses(t, { beforeLastDelta, failTurns = [], toolCall, toolCalls = toolCall ? [toolCall] : [] } = {}) {
+async function mockResponses(t, {
+  beforeLastDelta,
+  failTurns = [],
+  missingUsageTurns = [],
+  toolCall,
+  toolCalls = toolCall ? [toolCall] : [],
+} = {}) {
   const requests = [];
   const server = createServer(async (req, res) => {
     let body = '';
@@ -66,13 +72,15 @@ async function mockResponses(t, { beforeLastDelta, failTurns = [], toolCall, too
     const calls = turnCalls ? (Array.isArray(turnCalls) ? turnCalls : [turnCalls]) : [];
     const response = {
       id: `resp_${turn}`,
-      usage: {
-        input_tokens: turn * 100,
-        input_tokens_details: { cached_tokens: turn * 10 },
-        output_tokens: turn * 20,
-        output_tokens_details: { reasoning_tokens: turn * 5 },
-        total_tokens: turn * 120,
-      },
+      ...(!missingUsageTurns.includes(turn) ? {
+        usage: {
+          input_tokens: turn * 100,
+          input_tokens_details: { cached_tokens: turn * 10 },
+          output_tokens: turn * 20,
+          output_tokens_details: { reasoning_tokens: turn * 5 },
+          total_tokens: turn * 120,
+        },
+      } : {}),
       output: calls.length ? calls : [{
         id: `msg_${turn}`,
         type: 'message',
@@ -140,7 +148,7 @@ test('single-task mode reports model usage and elapsed time to stderr', async (t
 
   assert.equal(result.status, 0);
   assert.equal(result.stdout, 'Reply 1\n');
-  assert.match(result.stderr, /^Usage — model=gpt-4\.1 requests=1 input_tokens=100 cached_input_tokens=10 output_tokens=20 reasoning_tokens=5 total_tokens=120 elapsed=\d+ms status=complete\n$/);
+  assert.match(result.stderr, /^Usage — model=gpt-4\.1 requests=1 input_tokens=100 cached_input_tokens=10 output_tokens=20 reasoning_tokens=5 total_tokens=120 elapsed=\d+ms status=complete usage_status=complete\n$/);
 });
 
 test('interactive mode reports per-turn metrics and cumulative session totals', async (t) => {
@@ -153,11 +161,24 @@ test('interactive mode reports per-turn metrics and cumulative session totals', 
   assert.equal(result.stdout, 'Reply 1\nReply 3\n');
   const lines = result.stderr.trim().split('\n').filter((line) => /^(?:Usage|Session usage) —/.test(line));
   assert.equal(lines.length, 4);
-  assert.match(lines[0], /^Usage — model=gpt-4\.1 requests=1 input_tokens=100 cached_input_tokens=10 output_tokens=20 reasoning_tokens=5 total_tokens=120 elapsed=\d+ms status=complete$/);
-  assert.match(lines[1], /^Session usage — model=gpt-4\.1 requests=1 input_tokens=100 cached_input_tokens=10 output_tokens=20 reasoning_tokens=5 total_tokens=120 elapsed=\d+ms incomplete_turns=0$/);
-  assert.match(lines[2], /^Usage — model=gpt-4\.1 requests=2 input_tokens=500 cached_input_tokens=50 output_tokens=100 reasoning_tokens=25 total_tokens=600 elapsed=(\d+)ms status=complete$/);
+  assert.match(lines[0], /^Usage — model=gpt-4\.1 requests=1 input_tokens=100 cached_input_tokens=10 output_tokens=20 reasoning_tokens=5 total_tokens=120 elapsed=\d+ms status=complete usage_status=complete$/);
+  assert.match(lines[1], /^Session usage — model=gpt-4\.1 requests=1 input_tokens=100 cached_input_tokens=10 output_tokens=20 reasoning_tokens=5 total_tokens=120 elapsed=\d+ms incomplete_turns=0 missing_usage_responses=0 usage_status=complete$/);
+  assert.match(lines[2], /^Usage — model=gpt-4\.1 requests=2 input_tokens=500 cached_input_tokens=50 output_tokens=100 reasoning_tokens=25 total_tokens=600 elapsed=(\d+)ms status=complete usage_status=complete$/);
   const turnElapsed = Number(lines[0].match(/elapsed=(\d+)ms/)[1]) + Number(lines[2].match(/elapsed=(\d+)ms/)[1]);
-  assert.equal(lines[3], `Session usage — model=gpt-4.1 requests=3 input_tokens=600 cached_input_tokens=60 output_tokens=120 reasoning_tokens=30 total_tokens=720 elapsed=${turnElapsed}ms incomplete_turns=0`);
+  assert.equal(lines[3], `Session usage — model=gpt-4.1 requests=3 input_tokens=600 cached_input_tokens=60 output_tokens=120 reasoning_tokens=30 total_tokens=720 elapsed=${turnElapsed}ms incomplete_turns=0 missing_usage_responses=0 usage_status=complete`);
+});
+
+test('flags missing usage on a completed turn in later session totals', async (t) => {
+  const { baseURL } = await mockResponses(t, { missingUsageTurns: [1] });
+  const result = await runCli(['-i'], 'First\nSecond\n/exit\n', baseURL, undefined, undefined, true);
+
+  assert.equal(result.status, 0);
+  const lines = result.stderr.trim().split('\n').filter((line) => /^(?:Usage|Session usage) —/.test(line));
+  assert.equal(lines.length, 4);
+  assert.match(lines[0], /^Usage — model=gpt-4\.1 requests=1 input_tokens=0 cached_input_tokens=0 output_tokens=0 reasoning_tokens=0 total_tokens=0 elapsed=\d+ms status=complete usage_status=partial$/);
+  assert.match(lines[1], /^Session usage — model=gpt-4\.1 .* missing_usage_responses=1 usage_status=partial$/);
+  assert.match(lines[2], /^Usage — model=gpt-4\.1 requests=1 input_tokens=200 cached_input_tokens=20 output_tokens=40 reasoning_tokens=10 total_tokens=240 elapsed=\d+ms status=complete usage_status=complete$/);
+  assert.match(lines[3], /^Session usage — model=gpt-4\.1 requests=2 input_tokens=200 cached_input_tokens=20 output_tokens=40 reasoning_tokens=10 total_tokens=240 elapsed=\d+ms incomplete_turns=0 missing_usage_responses=1 usage_status=partial$/);
 });
 
 test('marks failed interactive turns incomplete in later session totals', async (t) => {
@@ -168,10 +189,10 @@ test('marks failed interactive turns incomplete in later session totals', async 
   assert.equal(result.stdout, 'Reply 2\n');
   const lines = result.stderr.trim().split('\n').filter((line) => /^(?:Usage|Session usage) —/.test(line));
   assert.equal(lines.length, 4);
-  assert.match(lines[0], /^Usage — model=gpt-4\.1 .* status=incomplete$/);
-  assert.match(lines[1], /^Session usage — model=gpt-4\.1 .* incomplete_turns=1$/);
-  assert.match(lines[2], /^Usage — model=gpt-4\.1 .* status=complete$/);
-  assert.match(lines[3], /^Session usage — model=gpt-4\.1 .* incomplete_turns=1$/);
+  assert.match(lines[0], /^Usage — model=gpt-4\.1 requests=1 input_tokens=100 cached_input_tokens=10 output_tokens=20 reasoning_tokens=5 total_tokens=120 elapsed=\d+ms status=incomplete/);
+  assert.match(lines[1], /^Session usage — model=gpt-4\.1 requests=1 input_tokens=100 cached_input_tokens=10 output_tokens=20 reasoning_tokens=5 total_tokens=120 elapsed=\d+ms incomplete_turns=1 .* usage_status=partial$/);
+  assert.match(lines[2], /^Usage — model=gpt-4\.1 requests=1 input_tokens=200 cached_input_tokens=20 output_tokens=40 reasoning_tokens=10 total_tokens=240 elapsed=\d+ms status=complete/);
+  assert.match(lines[3], /^Session usage — model=gpt-4\.1 requests=2 input_tokens=300 cached_input_tokens=30 output_tokens=60 reasoning_tokens=15 total_tokens=360 elapsed=\d+ms incomplete_turns=1 .* usage_status=partial$/);
 });
 
 test('/quit exits without contacting the model', async () => {
@@ -489,5 +510,5 @@ test('SIGINT cancels a response that is still streaming', { skip: process.platfo
 
   assert.equal(result.status, 130);
   assert.equal(result.stdout, 'Reply \n');
-  assert.match(result.stderr, /^Usage — model=gpt-4\.1 .* status=incomplete\n$/);
+  assert.match(result.stderr, /^Usage — model=gpt-4\.1 .* status=incomplete usage_status=partial\n$/);
 });

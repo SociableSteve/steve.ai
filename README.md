@@ -44,9 +44,12 @@ tokens, and elapsed time. Interactive mode also prints cumulative session totals
 after each turn. These figures come directly from the Agents SDK run usage and
 are kept in memory only.
 
-If a turn fails or is interrupted, its summary is marked `status=incomplete`.
+If a turn fails or is interrupted, its summary is marked `status=incomplete` and
+`usage_status=partial`.
 Interactive session summaries retain an `incomplete_turns` count so later totals
 make missing usage visible.
+If a completed response omits usage data, the summary marks `usage_status=partial`
+and session totals retain a count of responses with missing usage.
 
 Tool activity is logged one line per operation:
 

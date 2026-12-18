@@ -21,6 +21,7 @@ type UsageTotals = {
   totalTokens: number;
   elapsedMs: number;
   incompleteTurns: number;
+  missingUsageResponses: number;
 };
 
 function sumDetail(details: unknown, key: string): number {
@@ -32,6 +33,12 @@ function sumDetail(details: unknown, key: string): number {
   return 0;
 }
 
+function countMissingUsageResponses(responses: { rawUsage?: Record<string, unknown> }[]) {
+  return responses.filter(({ rawUsage }) =>
+    !rawUsage || ['input_tokens', 'output_tokens', 'total_tokens'].some((key) => typeof rawUsage[key] !== 'number'),
+  ).length;
+}
+
 function reportUsage(usage: {
   requests: number;
   inputTokens: number;
@@ -39,7 +46,7 @@ function reportUsage(usage: {
   totalTokens: number;
   inputTokensDetails: unknown;
   outputTokensDetails: unknown;
-}, elapsedMs: number, finished: boolean, session?: UsageTotals) {
+}, elapsedMs: number, finished: boolean, missingUsageResponses: number, session?: UsageTotals) {
   const turn: UsageTotals = {
     requests: usage.requests,
     inputTokens: usage.inputTokens,
@@ -49,16 +56,22 @@ function reportUsage(usage: {
     totalTokens: usage.totalTokens,
     elapsedMs,
     incompleteTurns: finished ? 0 : 1,
+    missingUsageResponses,
   };
   const format = (totals: UsageTotals) =>
     `requests=${totals.requests} input_tokens=${totals.inputTokens} cached_input_tokens=${totals.cachedInputTokens} ` +
     `output_tokens=${totals.outputTokens} reasoning_tokens=${totals.reasoningTokens} ` +
     `total_tokens=${totals.totalTokens} elapsed=${totals.elapsedMs}ms`;
 
-  console.error(`Usage — model=${modelName} ${format(turn)} status=${finished ? 'complete' : 'incomplete'}`);
+  const usageStatus = finished && missingUsageResponses === 0 ? 'complete' : 'partial';
+  console.error(`Usage — model=${modelName} ${format(turn)} status=${finished ? 'complete' : 'incomplete'} usage_status=${usageStatus}`);
   if (session) {
     for (const key of Object.keys(turn) as (keyof UsageTotals)[]) session[key] += turn[key];
-    console.error(`Session usage — model=${modelName} ${format(session)} incomplete_turns=${session.incompleteTurns}`);
+    const sessionUsageStatus = session.incompleteTurns === 0 && session.missingUsageResponses === 0
+      ? 'complete'
+      : 'partial';
+    console.error(`Session usage — model=${modelName} ${format(session)} incomplete_turns=${session.incompleteTurns} ` +
+      `missing_usage_responses=${session.missingUsageResponses} usage_status=${sessionUsageStatus}`);
   }
 }
 
@@ -214,6 +227,7 @@ const executeCommandTool = tool({
 const agent = new Agent({
   name: 'Engineer',
   model: modelName,
+  modelSettings: { preserveRawUsage: true },
   instructions: `
 You are an autonomous software engineer.
 
@@ -267,7 +281,13 @@ async function streamReply(
     finished = !options.signal?.aborted;
   } finally {
     if (wroteText || finished) process.stdout.write('\n');
-    reportUsage(result.runContext.usage, Math.round(performance.now() - startedAt), finished, options.sessionUsage);
+    reportUsage(
+      result.runContext.usage,
+      Math.round(performance.now() - startedAt),
+      finished,
+      countMissingUsageResponses(result.rawResponses),
+      options.sessionUsage,
+    );
   }
 }
 
@@ -290,6 +310,7 @@ async function converse(signal: AbortSignal, interrupt: () => void) {
     totalTokens: 0,
     elapsedMs: 0,
     incompleteTurns: 0,
+    missingUsageResponses: 0,
   };
   let closed = false;
 
