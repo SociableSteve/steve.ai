@@ -1,4 +1,4 @@
-import { Agent, MemorySession, run, tool } from '@openai/agents';
+import { Agent, MemorySession, Runner, tool } from '@openai/agents';
 import { applyDiff } from '@openai/agents/utils';
 import { z } from 'zod';
 import { isUtf8 } from 'node:buffer';
@@ -35,8 +35,16 @@ function sumDetail(details: unknown, key: string): number {
 
 function countMissingUsageResponses(responses: { rawUsage?: Record<string, unknown> }[]) {
   return responses.filter(({ rawUsage }) =>
-    !rawUsage || ['input_tokens', 'output_tokens', 'total_tokens'].some((key) => typeof rawUsage[key] !== 'number'),
+    !rawUsage ||
+    ['input_tokens', 'output_tokens', 'total_tokens'].some((key) => typeof rawUsage[key] !== 'number') ||
+    !hasNumericDetail(rawUsage.input_tokens_details, 'cached_tokens') ||
+    !hasNumericDetail(rawUsage.output_tokens_details, 'reasoning_tokens'),
   ).length;
+}
+
+function hasNumericDetail(details: unknown, key: string) {
+  return Boolean(details && typeof details === 'object' && !Array.isArray(details) &&
+    typeof (details as Record<string, unknown>)[key] === 'number');
 }
 
 function reportUsage(usage: {
@@ -227,7 +235,6 @@ const executeCommandTool = tool({
 const agent = new Agent({
   name: 'Engineer',
   model: modelName,
-  modelSettings: { preserveRawUsage: true },
   instructions: `
 You are an autonomous software engineer.
 
@@ -257,12 +264,14 @@ Your working directory is ${cwd}.
   ],
 });
 
+const runner = new Runner({ modelSettings: { preserveRawUsage: true } });
+
 async function streamReply(
   message: string,
   options: { session?: MemorySession; signal?: AbortSignal; sessionUsage?: UsageTotals } = {},
 ) {
   const startedAt = performance.now();
-  const result = await run(agent, message, {
+  const result = await runner.run(agent, message, {
     ...options,
     maxTurns: 100,
     stream: true,

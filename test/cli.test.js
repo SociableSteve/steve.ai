@@ -13,13 +13,13 @@ import { fileURLToPath } from 'node:url';
 const entryPoint = fileURLToPath(new URL('../src/index.ts', import.meta.url));
 const shellEol = process.platform === 'win32' ? '\r\n' : '\n';
 
-async function runCli(args, input, baseURL = 'http://127.0.0.1:1/v1', onStdout, onStderr, includeUsage = false) {
+async function runCli(args, input, baseURL = 'http://127.0.0.1:1/v1', onStdout, onStderr, includeUsage = false, model = 'gpt-4.1') {
   const child = spawn(process.execPath, [entryPoint, ...args], {
     env: {
       ...process.env,
       OPENAI_API_KEY: 'test-key',
       OPENAI_BASE_URL: baseURL,
-      OPENAI_MODEL: 'gpt-4.1',
+      OPENAI_MODEL: model,
       OPENAI_AGENTS_DISABLE_TRACING: '1',
     },
     timeout: 5000,
@@ -59,6 +59,7 @@ async function mockResponses(t, {
   beforeLastDelta,
   failTurns = [],
   missingUsageTurns = [],
+  missingUsageDetailsTurns = [],
   toolCall,
   toolCalls = toolCall ? [toolCall] : [],
 } = {}) {
@@ -75,9 +76,13 @@ async function mockResponses(t, {
       ...(!missingUsageTurns.includes(turn) ? {
         usage: {
           input_tokens: turn * 100,
-          input_tokens_details: { cached_tokens: turn * 10 },
+          ...(!missingUsageDetailsTurns.includes(turn) ? {
+            input_tokens_details: { cached_tokens: turn * 10 },
+          } : {}),
           output_tokens: turn * 20,
-          output_tokens_details: { reasoning_tokens: turn * 5 },
+          ...(!missingUsageDetailsTurns.includes(turn) ? {
+            output_tokens_details: { reasoning_tokens: turn * 5 },
+          } : {}),
           total_tokens: turn * 120,
         },
       } : {}),
@@ -151,6 +156,14 @@ test('single-task mode reports model usage and elapsed time to stderr', async (t
   assert.match(result.stderr, /^Usage — model=gpt-4\.1 requests=1 input_tokens=100 cached_input_tokens=10 output_tokens=20 reasoning_tokens=5 total_tokens=120 elapsed=\d+ms status=complete usage_status=complete\n$/);
 });
 
+test('preserves implicit SDK model settings when enabling raw usage capture', async (t) => {
+  const { baseURL, requests } = await mockResponses(t);
+  const result = await runCli(['Check model defaults'], '', baseURL, undefined, undefined, false, 'gpt-6.2-sol');
+
+  assert.equal(result.status, 0);
+  assert.equal(requests[0].text.verbosity, 'low');
+});
+
 test('interactive mode reports per-turn metrics and cumulative session totals', async (t) => {
   const { baseURL } = await mockResponses(t, {
     toolCalls: [undefined, [functionCall('read_file', { path: entryPoint })]],
@@ -179,6 +192,18 @@ test('flags missing usage on a completed turn in later session totals', async (t
   assert.match(lines[1], /^Session usage — model=gpt-4\.1 .* missing_usage_responses=1 usage_status=partial$/);
   assert.match(lines[2], /^Usage — model=gpt-4\.1 requests=1 input_tokens=200 cached_input_tokens=20 output_tokens=40 reasoning_tokens=10 total_tokens=240 elapsed=\d+ms status=complete usage_status=complete$/);
   assert.match(lines[3], /^Session usage — model=gpt-4\.1 requests=2 input_tokens=200 cached_input_tokens=20 output_tokens=40 reasoning_tokens=10 total_tokens=240 elapsed=\d+ms incomplete_turns=0 missing_usage_responses=1 usage_status=partial$/);
+});
+
+test('flags missing token breakdowns as partial usage', async (t) => {
+  const { baseURL } = await mockResponses(t, { missingUsageDetailsTurns: [1] });
+  const result = await runCli(['-i'], 'First\nSecond\n/exit\n', baseURL, undefined, undefined, true);
+
+  assert.equal(result.status, 0);
+  const lines = result.stderr.trim().split('\n').filter((line) => /^(?:Usage|Session usage) —/.test(line));
+  assert.equal(lines.length, 4);
+  assert.match(lines[0], /^Usage — model=gpt-4\.1 requests=1 input_tokens=100 cached_input_tokens=0 output_tokens=20 reasoning_tokens=0 total_tokens=120 elapsed=\d+ms status=complete usage_status=partial$/);
+  assert.match(lines[1], /^Session usage — model=gpt-4\.1 .* missing_usage_responses=1 usage_status=partial$/);
+  assert.match(lines[3], /^Session usage — model=gpt-4\.1 requests=2 input_tokens=300 cached_input_tokens=20 output_tokens=60 reasoning_tokens=10 total_tokens=360 elapsed=\d+ms incomplete_turns=0 missing_usage_responses=1 usage_status=partial$/);
 });
 
 test('marks failed interactive turns incomplete in later session totals', async (t) => {

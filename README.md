@@ -48,8 +48,10 @@ If a turn fails or is interrupted, its summary is marked `status=incomplete` and
 `usage_status=partial`.
 Interactive session summaries retain an `incomplete_turns` count so later totals
 make missing usage visible.
-If a completed response omits usage data, the summary marks `usage_status=partial`
-and session totals retain a count of responses with missing usage.
+
+If a completed response omits usage data or token breakdowns, its summary is
+marked `usage_status=partial`, and session totals retain a count of responses
+with missing usage.
 
 Tool activity is logged one line per operation:
 
