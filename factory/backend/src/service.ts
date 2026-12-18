@@ -37,7 +37,13 @@ export class ConversationService {
     this.database = new FactoryDatabase(options.databasePath);
     this.executor = options.executor;
     this.model = options.model;
-    this.database.recoverInterruptedTurns();
+    try {
+      this.database.acquireOwnership();
+      this.database.recoverInterruptedTurns();
+    } catch (error) {
+      this.database.close();
+      throw error;
+    }
   }
 
   createConversation() {
@@ -105,7 +111,12 @@ export class ConversationService {
     }
 
     const controller = new AbortController();
-    const task = Promise.resolve().then(() => this.executeTurn(turnId, conversationId, controller.signal));
+    const task = Promise.resolve()
+      .then(() => this.executeTurn(turnId, conversationId, controller.signal))
+      .catch((error) => {
+        this.active.delete(turnId);
+        console.error('Unexpected conversation execution failure', error);
+      });
     this.active.set(turnId, { controller, task });
     return this.getTurn(conversationId, turnId);
   }
@@ -162,28 +173,22 @@ export class ConversationService {
   }
 
   private async executeTurn(turnId: string, conversationId: string, signal: AbortSignal) {
-    if (this.databaseClosed) {
-      this.active.delete(turnId);
-      return;
-    }
     const startedAt = now();
-    const started = this.database.connection.prepare(
-      "UPDATE turns SET status='running', started_at=? WHERE id=? AND status='queued'",
-    ).run(startedAt, turnId);
-    if (started.changes !== 1) {
-      this.active.delete(turnId);
-      return;
-    }
-    this.database.appendEvent(turnId, 'started', { status: 'running' });
-
-    const history = this.database.connection.prepare(
-      "SELECT role, content FROM messages WHERE conversation_id=? AND turn_id<>? AND content<>'' ORDER BY rowid",
-    ).all(conversationId, turnId) as ChatMessage[];
-    const current = this.database.connection.prepare(
-      "SELECT role, content FROM messages WHERE conversation_id=? AND turn_id=? AND role='user' ORDER BY rowid",
-    ).all(conversationId, turnId) as ChatMessage[];
-
     try {
+      if (this.databaseClosed) return;
+      const started = this.database.connection.prepare(
+        "UPDATE turns SET status='running', started_at=? WHERE id=? AND status='queued'",
+      ).run(startedAt, turnId);
+      if (started.changes !== 1) return;
+      this.database.appendEvent(turnId, 'started', { status: 'running' });
+
+      const history = this.database.connection.prepare(
+        "SELECT role, content FROM messages WHERE conversation_id=? AND turn_id<>? AND content<>'' ORDER BY rowid",
+      ).all(conversationId, turnId) as ChatMessage[];
+      const current = this.database.connection.prepare(
+        "SELECT role, content FROM messages WHERE conversation_id=? AND turn_id=? AND role='user' ORDER BY rowid",
+      ).all(conversationId, turnId) as ChatMessage[];
+
       const usage = await this.executor.run([...history, ...current], (delta) => {
         if (!delta || signal.aborted || this.databaseClosed) return;
         const state = this.database.connection.prepare('SELECT status FROM turns WHERE id=?').get(turnId) as { status: TurnStatus } | undefined;
@@ -204,13 +209,17 @@ export class ConversationService {
       this.finishTurn(turnId, 'completed', usage);
     } catch (error) {
       if (this.databaseClosed) return;
-      const currentStatus = this.database.connection.prepare('SELECT status FROM turns WHERE id=?').get(turnId) as { status: TurnStatus } | undefined;
-      if (currentStatus?.status === 'running') {
-        const message = error instanceof Error ? error.message : String(error);
-        const usage = error instanceof AgentExecutionError
-          ? { ...error.usage, usage_status: 'partial' as const }
-          : { ...emptyUsage, elapsed_ms: Date.now() - Date.parse(startedAt) };
-        this.finishTurn(turnId, 'failed', usage, message);
+      try {
+        const currentStatus = this.database.connection.prepare('SELECT status FROM turns WHERE id=?').get(turnId) as { status: TurnStatus } | undefined;
+        if (currentStatus?.status === 'queued' || currentStatus?.status === 'running') {
+          const message = error instanceof Error ? error.message : String(error);
+          const usage = error instanceof AgentExecutionError
+            ? { ...error.usage, usage_status: 'partial' as const }
+            : { ...emptyUsage, elapsed_ms: Date.now() - Date.parse(startedAt) };
+          this.finishTurn(turnId, 'failed', usage, message);
+        }
+      } catch (persistenceError) {
+        console.error('Unable to persist failed conversation turn', persistenceError);
       }
     } finally {
       this.active.delete(turnId);
@@ -222,8 +231,9 @@ export class ConversationService {
     const timestamp = now();
     this.database.connection.exec('BEGIN IMMEDIATE');
     try {
+      const eligibleStatus = status === 'failed' ? "status IN ('queued','running')" : "status='running'";
       const update = this.database.connection.prepare(
-        "UPDATE turns SET status=?, error=?, completed_at=?, usage_json=?, usage_status=? WHERE id=? AND status='running'",
+        `UPDATE turns SET status=?, error=?, completed_at=?, usage_json=?, usage_status=? WHERE id=? AND ${eligibleStatus}`,
       ).run(status, error ?? null, timestamp, JSON.stringify(usage), usage.usage_status, turnId);
       if (update.changes !== 1) {
         this.database.connection.exec('ROLLBACK');

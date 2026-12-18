@@ -149,6 +149,68 @@ test('persists conversations, completed history, resumable context and usage acr
   assert.ok(databasePath.endsWith('persist.sqlite'));
 });
 
+test('refuses a second database owner without interrupting the running owner', async () => {
+  const started = deferred();
+  const release = deferred();
+  const databasePath = join(tempDirectory, 'single-owner.sqlite');
+  const executor: AgentExecutor = {
+    async run() {
+      started.resolve();
+      await release.promise;
+      return completeUsage;
+    },
+  };
+  const service = new ConversationService({ databasePath, executor, model: 'test-model' });
+  const conversation = service.createConversation();
+  const turn = service.submitMessage(conversation.id, 'stay active');
+  await started.promise;
+
+  assert.throws(
+    () => new ConversationService({ databasePath, executor, model: 'test-model' }),
+    /already owned/,
+  );
+  assert.equal(service.getTurn(conversation.id, turn.id).status, 'running');
+  release.resolve();
+  for (let count = 0; count < 100 && service.getTurn(conversation.id, turn.id).status !== 'completed'; count++) {
+    await delay(10);
+  }
+  assert.equal(service.getTurn(conversation.id, turn.id).status, 'completed');
+  await service.close();
+
+  const nextOwner = new ConversationService({ databasePath, executor, model: 'test-model' });
+  await nextOwner.close();
+});
+
+test('marks a turn failed when database setup fails before agent execution', async () => {
+  const databasePath = join(tempDirectory, 'execution-setup-failure.sqlite');
+  const executor: AgentExecutor = { async run() { assert.fail('executor must not run'); } };
+  const service = new ConversationService({ databasePath, executor, model: 'test-model' });
+  const conversation = service.createConversation();
+  const turn = service.submitMessage(conversation.id, 'setup failure');
+  const database = (service as unknown as { database: FactoryDatabase }).database;
+  const connection = database.connection as unknown as {
+    prepare: (sql: string) => ReturnType<typeof database.connection.prepare>;
+  };
+  const originalPrepare = connection.prepare.bind(database.connection);
+  let failNextStart = true;
+  connection.prepare = (sql) => {
+    if (failNextStart && sql.startsWith("UPDATE turns SET status='running'")) {
+      failNextStart = false;
+      throw new Error('simulated database setup failure');
+    }
+    return originalPrepare(sql);
+  };
+
+  for (let count = 0; count < 100 && service.getTurn(conversation.id, turn.id).status !== 'failed'; count++) {
+    await delay(10);
+  }
+  const failed = service.getTurn(conversation.id, turn.id);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.error, 'simulated database setup failure');
+  connection.prepare = originalPrepare;
+  await service.close();
+});
+
 test('isolates conversation contexts, runs different conversations concurrently, and rejects a second active turn', async () => {
   const entered: string[] = [];
   const gates = new Map<string, ReturnType<typeof deferred>>();

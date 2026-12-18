@@ -1,6 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { hostname } from 'node:os';
 
 export type Role = 'user' | 'assistant';
 export type TurnStatus = 'queued' | 'running' | 'completed' | 'failed' | 'interrupted';
@@ -37,6 +39,7 @@ export type StoredEvent = { id: number; event: string; data: string };
 
 export class FactoryDatabase {
   readonly connection: DatabaseSync;
+  private ownerId: string | undefined;
 
   constructor(path: string) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
@@ -44,6 +47,12 @@ export class FactoryDatabase {
     this.connection.exec(`
       PRAGMA foreign_keys = ON;
       PRAGMA busy_timeout = 5000;
+      CREATE TABLE IF NOT EXISTS application_owner (
+        id INTEGER PRIMARY KEY CHECK(id=1),
+        owner_id TEXT NOT NULL,
+        pid INTEGER NOT NULL,
+        host TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS conversations (
         id TEXT PRIMARY KEY,
         created_at TEXT NOT NULL,
@@ -85,8 +94,46 @@ export class FactoryDatabase {
     `);
   }
 
+  acquireOwnership() {
+    const ownerId = randomUUID();
+    const host = hostname();
+    this.connection.exec('BEGIN IMMEDIATE');
+    try {
+      const owner = this.connection.prepare(
+        'SELECT owner_id, pid, host FROM application_owner WHERE id=1',
+      ).get() as { owner_id: string; pid: number; host: string } | undefined;
+      if (owner) {
+        let alive = owner.host !== host || owner.pid === process.pid;
+        if (!alive) {
+          try {
+            process.kill(owner.pid, 0);
+            alive = true;
+          } catch (error) {
+            alive = (error as NodeJS.ErrnoException).code !== 'ESRCH';
+          }
+        }
+        if (alive) throw new Error(`Factory database is already owned by process ${owner.pid} on ${owner.host}`);
+      }
+      this.connection.prepare(
+        'INSERT OR REPLACE INTO application_owner(id, owner_id, pid, host) VALUES (1, ?, ?, ?)',
+      ).run(ownerId, process.pid, host);
+      this.connection.exec('COMMIT');
+      this.ownerId = ownerId;
+    } catch (error) {
+      this.connection.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   close() {
-    this.connection.close();
+    try {
+      if (this.ownerId) {
+        this.connection.prepare('DELETE FROM application_owner WHERE id=1 AND owner_id=?').run(this.ownerId);
+        this.ownerId = undefined;
+      }
+    } finally {
+      this.connection.close();
+    }
   }
 
   recoverInterruptedTurns() {

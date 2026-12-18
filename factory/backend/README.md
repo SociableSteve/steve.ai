@@ -65,6 +65,9 @@ Errors use `{ "error": "..." }`; common statuses are `400` for invalid input,
 - SQLite (`node:sqlite`) is the authoritative store for conversation metadata,
   ordered messages, turn status, SSE event cursors, and per-turn resource usage.
   The default database is in `factory/backend/data/` (ignored by Git).
+  Only one live backend process may own a database; startup refuses a second
+  owner before recovering turns, and a crashed process's stale ownership is
+  reclaimed on the next start.
 - Each accepted turn is scheduled independently in the process and builds its
   model context from that conversation's persisted history. Different
   conversations can execute concurrently, while a SQLite partial unique index
