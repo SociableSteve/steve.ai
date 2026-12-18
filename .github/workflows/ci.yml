@@ -16,3 +16,9 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      - run: npm ci
+        working-directory: factory/backend
+      - run: npm run typecheck
+        working-directory: factory/backend
+      - run: npm test
+        working-directory: factory/backend

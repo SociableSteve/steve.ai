@@ -1,0 +1,728 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { request as httpRequest, ServerResponse } from 'node:http';
+import { Writable } from 'node:stream';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import type { AddressInfo } from 'node:net';
+import { FactoryDatabase } from '../src/database.ts';
+import { AgentExecutionError } from '../src/agent.ts';
+import type { AgentExecutor, AgentUsage, ChatMessage } from '../src/agent.ts';
+import { createApp, writeEvent } from '../src/app.ts';
+import { ConversationService } from '../src/service.ts';
+
+const completeUsage: AgentUsage = {
+  requests: 1,
+  input_tokens: 12,
+  cached_input_tokens: 2,
+  output_tokens: 7,
+  reasoning_tokens: 3,
+  total_tokens: 19,
+  elapsed_ms: 8,
+  usage_status: 'complete',
+};
+const delay = (ms = 25) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function deferred<T = void>() {
+  let resolve!: (value?: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = (value) => res(value as T); reject = rej; });
+  return { promise, resolve, reject };
+}
+
+async function startApp(directory: string, executor: AgentExecutor, filename = 'factory.sqlite') {
+  const databasePath = join(directory, filename);
+  const service = new ConversationService({ databasePath, executor, model: 'test-model' });
+  const app = createApp(service);
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  const address = app.server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  return { app, baseUrl, databasePath };
+}
+
+async function json<T>(response: Response): Promise<T> {
+  return await response.json() as T;
+}
+
+async function createConversation(baseUrl: string) {
+  const response = await fetch(`${baseUrl}/conversations`, { method: 'POST' });
+  assert.equal(response.status, 201);
+  return (await json<{ conversation: { id: string } }>(response)).conversation.id;
+}
+
+async function submit(baseUrl: string, conversationId: string, content: string) {
+  const response = await fetch(`${baseUrl}/conversations/${conversationId}/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ content }),
+  });
+  return { response, body: await json<{ turn: { id: string; status: string } }>(response) };
+}
+
+async function waitForStatus(baseUrl: string, conversationId: string, turnId: string, statuses: string[]) {
+  for (let count = 0; count < 100; count++) {
+    const response = await fetch(`${baseUrl}/conversations/${conversationId}/turns/${turnId}`);
+    const { turn } = await json<{ turn: { status: string } }>(response);
+    if (statuses.includes(turn.status)) return turn.status;
+    await delay(20);
+  }
+  assert.fail(`Turn ${turnId} did not reach ${statuses.join(', ')}`);
+}
+
+async function readEventsUntil(reader: ReadableStreamDefaultReader<Uint8Array>, predicate: (event: string) => boolean) {
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const events: { id?: string; event: string; data: unknown }[] = [];
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let boundary = buffer.indexOf('\n\n');
+    while (boundary >= 0) {
+      const frame = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      if (!frame.startsWith(':')) {
+        let id: string | undefined;
+        let event = 'message';
+        let data = '';
+        for (const line of frame.split('\n')) {
+          if (line.startsWith('id: ')) id = line.slice(4);
+          if (line.startsWith('event: ')) event = line.slice(7);
+          if (line.startsWith('data: ')) data += line.slice(6);
+        }
+        events.push({ id, event, data: JSON.parse(data) });
+        if (predicate(event)) return events;
+      }
+      boundary = buffer.indexOf('\n\n');
+    }
+  }
+  return events;
+}
+
+let tempDirectory: string;
+before(async () => { tempDirectory = await mkdtemp(join(tmpdir(), 'steve-factory-')); });
+after(async () => { await rm(tempDirectory, { recursive: true, force: true }); });
+
+test('persists conversations, completed history, resumable context and usage across restart', async () => {
+  const seen: ChatMessage[][] = [];
+  const executor: AgentExecutor = {
+    async run(history, onDelta) {
+      seen.push(history);
+      onDelta('answer');
+      return completeUsage;
+    },
+  };
+  const { app, baseUrl, databasePath } = await startApp(tempDirectory, executor, 'persist.sqlite');
+  const conversationId = await createConversation(baseUrl);
+  const first = await submit(baseUrl, conversationId, 'first question');
+  assert.equal(first.response.status, 202);
+  assert.equal(await waitForStatus(baseUrl, conversationId, first.body.turn.id, ['completed']), 'completed');
+
+  const messagesResponse = await fetch(`${baseUrl}/conversations/${conversationId}/messages`);
+  const messages = await json<{ messages: { role: string; content: string }[] }>(messagesResponse);
+  assert.deepEqual(messages.messages.map(({ role, content }) => [role, content]), [
+    ['user', 'first question'], ['assistant', 'answer'],
+  ]);
+  const usageResponse = await fetch(`${baseUrl}/conversations/${conversationId}/usage`);
+  const usage = await json<{ usage: { totals: AgentUsage; usage_status: string } }>(usageResponse);
+  assert.equal(usage.usage.usage_status, 'complete');
+  assert.equal(usage.usage.totals.input_tokens, 12);
+  assert.equal(usage.usage.totals.cached_input_tokens, 2);
+  assert.equal(usage.usage.totals.reasoning_tokens, 3);
+  await app.close();
+
+  const resumed = await startApp(tempDirectory, executor, 'persist.sqlite');
+  const second = await submit(resumed.baseUrl, conversationId, 'follow up');
+  assert.equal(second.response.status, 202);
+  assert.equal(await waitForStatus(resumed.baseUrl, conversationId, second.body.turn.id, ['completed']), 'completed');
+  assert.deepEqual(seen[1].map(({ role, content }) => [role, content]), [
+    ['user', 'first question'], ['assistant', 'answer'], ['user', 'follow up'],
+  ]);
+  const list = await json<{ conversations: { id: string; message_count: number }[] }>(
+    await fetch(`${resumed.baseUrl}/conversations`),
+  );
+  assert.equal(list.conversations.find(({ id }) => id === conversationId)?.message_count, 4);
+  await resumed.app.close();
+  assert.ok(databasePath.endsWith('persist.sqlite'));
+});
+
+test('refuses a second database owner without interrupting the running owner', async () => {
+  const started = deferred();
+  const release = deferred();
+  const databasePath = join(tempDirectory, 'single-owner.sqlite');
+  const executor: AgentExecutor = {
+    async run() {
+      started.resolve();
+      await release.promise;
+      return completeUsage;
+    },
+  };
+  const service = new ConversationService({ databasePath, executor, model: 'test-model' });
+  const conversation = service.createConversation();
+  const turn = service.submitMessage(conversation.id, 'stay active');
+  await started.promise;
+
+  assert.throws(
+    () => new ConversationService({ databasePath, executor, model: 'test-model' }),
+    /already owned/,
+  );
+  assert.equal(service.getTurn(conversation.id, turn.id).status, 'running');
+  release.resolve();
+  for (let count = 0; count < 100 && service.getTurn(conversation.id, turn.id).status !== 'completed'; count++) {
+    await delay(10);
+  }
+  assert.equal(service.getTurn(conversation.id, turn.id).status, 'completed');
+  await service.close();
+
+  const nextOwner = new ConversationService({ databasePath, executor, model: 'test-model' });
+  await nextOwner.close();
+});
+
+test('reclaims database ownership when a PID is reused by another process instance', {
+  skip: process.platform !== 'linux',
+}, async () => {
+  const databasePath = join(tempDirectory, 'reused-pid.sqlite');
+  const executor: AgentExecutor = { async run() { return completeUsage; } };
+  const formerOwner = new ConversationService({ databasePath, executor, model: 'test-model' });
+  const database = (formerOwner as unknown as { database: FactoryDatabase }).database;
+  const owner = database.connection.prepare(
+    'SELECT process_start FROM application_owner WHERE id=1',
+  ).get() as { process_start: string | null };
+  assert.ok(owner.process_start, 'Linux process start identity should be recorded');
+  database.connection.prepare('UPDATE application_owner SET process_start=? WHERE id=1').run('old-process-instance');
+
+  const replacement = new ConversationService({ databasePath, executor, model: 'test-model' });
+  await formerOwner.close();
+  await replacement.close();
+});
+
+test('marks a turn failed when database setup fails before agent execution', async () => {
+  const databasePath = join(tempDirectory, 'execution-setup-failure.sqlite');
+  const executor: AgentExecutor = { async run() { assert.fail('executor must not run'); } };
+  const service = new ConversationService({ databasePath, executor, model: 'test-model' });
+  const conversation = service.createConversation();
+  const turn = service.submitMessage(conversation.id, 'setup failure');
+  const database = (service as unknown as { database: FactoryDatabase }).database;
+  const connection = database.connection as unknown as {
+    prepare: (sql: string) => ReturnType<typeof database.connection.prepare>;
+  };
+  const originalPrepare = connection.prepare.bind(database.connection);
+  let failNextStart = true;
+  connection.prepare = (sql) => {
+    if (failNextStart && sql.startsWith("UPDATE turns SET status='running'")) {
+      failNextStart = false;
+      throw new Error('simulated database setup failure');
+    }
+    return originalPrepare(sql);
+  };
+
+  for (let count = 0; count < 100 && service.getTurn(conversation.id, turn.id).status !== 'failed'; count++) {
+    await delay(10);
+  }
+  const failed = service.getTurn(conversation.id, turn.id);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.error, 'simulated database setup failure');
+  connection.prepare = originalPrepare;
+  await service.close();
+});
+
+test('isolates conversation contexts, runs different conversations concurrently, and rejects a second active turn', async () => {
+  const entered: string[] = [];
+  const gates = new Map<string, ReturnType<typeof deferred>>();
+  let running = 0;
+  let peak = 0;
+  const executor: AgentExecutor = {
+    async run(history, onDelta) {
+      const prompt = history.at(-1)!.content;
+      entered.push(`${prompt}:${history.slice(0, -1).map((message) => message.content).join(',')}`);
+      running++;
+      peak = Math.max(peak, running);
+      try {
+        await gates.get(prompt)!.promise;
+        onDelta(`${prompt} response`);
+        return completeUsage;
+      } finally {
+        running--;
+      }
+    },
+  };
+  const { app, baseUrl } = await startApp(tempDirectory, executor, 'concurrent.sqlite');
+  const firstConversation = await createConversation(baseUrl);
+  const secondConversation = await createConversation(baseUrl);
+  gates.set('conversation-one', deferred());
+  gates.set('conversation-two', deferred());
+  const first = await submit(baseUrl, firstConversation, 'conversation-one');
+  const conflict = await submit(baseUrl, firstConversation, 'must not run');
+  assert.equal(conflict.response.status, 409);
+  const second = await submit(baseUrl, secondConversation, 'conversation-two');
+
+  for (let i = 0; i < 100 && entered.length < 2; i++) await delay(10);
+  assert.equal(entered.length, 2);
+  assert.equal(peak, 2);
+  assert.deepEqual(entered.sort(), ['conversation-one:', 'conversation-two:']);
+  gates.get('conversation-one')!.resolve();
+  gates.get('conversation-two')!.resolve();
+  assert.equal(await waitForStatus(baseUrl, firstConversation, first.body.turn.id, ['completed']), 'completed');
+  assert.equal(await waitForStatus(baseUrl, secondConversation, second.body.turn.id, ['completed']), 'completed');
+  await app.close();
+});
+
+test('SSE reconnect replays only events after the last event id without interrupting execution', async () => {
+  const secondChunk = deferred();
+  const executor: AgentExecutor = {
+    async run(_history, onDelta) {
+      onDelta('first-');
+      await secondChunk.promise;
+      onDelta('second');
+      return completeUsage;
+    },
+  };
+  const { app, baseUrl } = await startApp(tempDirectory, executor, 'stream.sqlite');
+  const conversationId = await createConversation(baseUrl);
+  const submission = await submit(baseUrl, conversationId, 'stream response');
+  const eventsUrl = `${baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}/events?after=2`;
+  const firstResponse = await fetch(eventsUrl);
+  assert.equal(firstResponse.status, 200);
+  const firstReader = firstResponse.body!.getReader();
+  const firstEvents = await readEventsUntil(firstReader, (event) => event === 'delta');
+  const firstDelta = firstEvents.find((event) => event.event === 'delta');
+  assert.equal((firstDelta!.data as { text: string }).text, 'first-');
+  await firstReader.cancel();
+
+  secondChunk.resolve();
+  assert.equal(await waitForStatus(baseUrl, conversationId, submission.body.turn.id, ['completed']), 'completed');
+  const reconnect = await fetch(eventsUrl, { headers: { 'last-event-id': firstDelta!.id! } });
+  const reconnectEvents = await readEventsUntil(reconnect.body!.getReader(), (event) => event === 'completed');
+  const deltas = reconnectEvents.filter(({ event }) => event === 'delta');
+  assert.deepEqual(deltas.map(({ data }) => (data as { text: string }).text), ['second']);
+  assert.equal(reconnectEvents.at(-1)?.event, 'completed');
+  await app.close();
+});
+
+test('marks active turns interrupted at shutdown and recovers persisted active turns after restart', async () => {
+  const executor: AgentExecutor = {
+    run(_history, _onDelta, signal) {
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
+      });
+    },
+  };
+  const first = await startApp(tempDirectory, executor, 'interrupted.sqlite');
+  const conversationId = await createConversation(first.baseUrl);
+  const submission = await submit(first.baseUrl, conversationId, 'never complete');
+  await delay(40);
+  await first.app.close();
+
+  const restarted = await startApp(tempDirectory, executor, 'interrupted.sqlite');
+  const status = await json<{ turn: { status: string; usage_status: string; error: string } }>(
+    await fetch(`${restarted.baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}`),
+  );
+  assert.equal(status.turn.status, 'interrupted');
+  assert.equal(status.turn.usage_status, 'partial');
+  assert.match(status.turn.error, /stopped/);
+  const messages = await json<{ messages: { role: string; content: string }[] }>(
+    await fetch(`${restarted.baseUrl}/conversations/${conversationId}/messages`),
+  );
+  assert.deepEqual(messages.messages.map(({ role }) => role), ['user', 'assistant']);
+  await restarted.app.close();
+});
+
+test('shutdown closes active SSE streams and records only one terminal event if cancellation resolves', async () => {
+  const entered = deferred();
+  const executor: AgentExecutor = {
+    run(_history, _onDelta, signal) {
+      entered.resolve();
+      return new Promise((resolve) => {
+        signal.addEventListener('abort', () => resolve(completeUsage), { once: true });
+      });
+    },
+  };
+  const first = await startApp(tempDirectory, executor, 'sse-shutdown.sqlite');
+  const conversationId = await createConversation(first.baseUrl);
+  const submission = await submit(first.baseUrl, conversationId, 'finish during shutdown');
+  await entered.promise;
+
+  const eventsUrl = `${first.baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}/events`;
+  const response = await fetch(eventsUrl);
+  const reader = response.body!.getReader();
+  await readEventsUntil(reader, (event) => event === 'started');
+  const streamedEvents = (async () => {
+    const events = await readEventsUntil(reader, (event) => event === 'interrupted' || event === 'completed');
+    await reader.read();
+    return events;
+  })();
+  const closing = first.app.close();
+  const closed = await Promise.race([closing.then(() => true), delay(2000).then(() => false)]);
+  assert.equal(closed, true, 'app.close should interrupt turns before waiting for SSE responses');
+  const streamed = await streamedEvents;
+  assert.equal(streamed.at(-1)?.event, 'interrupted');
+
+  const restarted = await startApp(tempDirectory, { async run() { return completeUsage; } }, 'sse-shutdown.sqlite');
+  const turn = await json<{ turn: { status: string } }>(
+    await fetch(`${restarted.baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}`),
+  );
+  assert.equal(turn.turn.status, 'interrupted');
+  const events = await (await fetch(`${restarted.baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}/events`)).text();
+  assert.equal((events.match(/event: interrupted/g) ?? []).length, 1);
+  assert.doesNotMatch(events, /event: completed/);
+  await restarted.app.close();
+});
+
+test('does not emit completed after shutdown interrupts an abort-ignoring executor', async () => {
+  const executor: AgentExecutor = {
+    run(_history, _onDelta, signal) {
+      return new Promise((resolve) => {
+        signal.addEventListener('abort', () => delay(40).then(() => resolve(completeUsage)), { once: true });
+      });
+    },
+  };
+  const first = await startApp(tempDirectory, executor, 'ignore-abort.sqlite');
+  const conversationId = await createConversation(first.baseUrl);
+  const submission = await submit(first.baseUrl, conversationId, 'ignore cancellation');
+  await delay(40);
+  await first.app.close();
+
+  const restarted = await startApp(tempDirectory, executor, 'ignore-abort.sqlite');
+  const status = await json<{ turn: { status: string } }>(
+    await fetch(`${restarted.baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}`),
+  );
+  assert.equal(status.turn.status, 'interrupted');
+  const events = await (await fetch(
+    `${restarted.baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}/events`,
+  )).text();
+  assert.doesNotMatch(events, /event: completed/);
+  await restarted.app.close();
+});
+
+test('rejects a message whose request body completes after shutdown begins', async () => {
+  const { app, baseUrl } = await startApp(
+    tempDirectory,
+    { async run() { return completeUsage; } },
+    'post-during-shutdown.sqlite',
+  );
+  const conversationId = await createConversation(baseUrl);
+  const payload = JSON.stringify({ content: 'late submission' });
+  let closing: Promise<void> | undefined;
+  const responsePromise = new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const request = httpRequest(new URL(`/conversations/${conversationId}/messages`, baseUrl), {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(payload),
+        connection: 'close',
+      },
+    }, (response) => {
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', (chunk: string) => { body += chunk; });
+      response.on('end', () => resolve({ status: response.statusCode!, body }));
+    });
+    request.on('error', reject);
+    request.write('{"content":');
+    setTimeout(() => {
+      closing = app.close();
+      setTimeout(() => request.end('"late submission"}'), 30);
+      void closing.catch(reject);
+    }, 30);
+  });
+  const response = await responsePromise;
+  await closing;
+  assert.equal(response.status, 503);
+  assert.match(response.body, /shutting down/);
+
+  const restarted = await startApp(
+    tempDirectory,
+    { async run() { return completeUsage; } },
+    'post-during-shutdown.sqlite',
+  );
+  assert.deepEqual((await json<{ messages: unknown[] }>(
+    await fetch(`${restarted.baseUrl}/conversations/${conversationId}/messages`),
+  )).messages, []);
+  await restarted.app.close();
+});
+
+test('bounds shutdown when a POST body is never completed', async () => {
+  const { app, baseUrl } = await startApp(
+    tempDirectory,
+    { async run() { return completeUsage; } },
+    'incomplete-post-shutdown.sqlite',
+  );
+  const conversationId = await createConversation(baseUrl);
+  let socketClosed!: () => void;
+  const closed = new Promise<void>((resolve) => { socketClosed = resolve; });
+  const request = httpRequest(new URL(`/conversations/${conversationId}/messages`, baseUrl), {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'content-length': '100',
+      connection: 'close',
+    },
+  });
+  request.on('error', () => {});
+  request.on('socket', (socket) => socket.once('close', socketClosed));
+  request.write('{"content":"partial');
+  await delay(50);
+
+  const started = Date.now();
+  await app.close();
+  await closed;
+  assert.ok(Date.now() - started < 2_500, 'an incomplete HTTP request must not block shutdown');
+});
+
+test('bounds shutdown and ignores an executor that finishes after SQLite closes', async () => {
+  const started = deferred();
+  const executor: AgentExecutor = {
+    run(_history, onDelta, signal) {
+      onDelta('partial-');
+      started.resolve();
+      return new Promise((resolve) => {
+        signal.addEventListener('abort', () => {
+          setTimeout(() => {
+            onDelta('late');
+            resolve(completeUsage);
+          }, 1200);
+        }, { once: true });
+      });
+    },
+  };
+  const first = await startApp(tempDirectory, executor, 'bounded-shutdown.sqlite');
+  const conversationId = await createConversation(first.baseUrl);
+  const submission = await submit(first.baseUrl, conversationId, 'slow executor');
+  await started.promise;
+  const shutdownStarted = Date.now();
+  await first.app.close();
+  assert.ok(Date.now() - shutdownStarted < 1800, 'shutdown should not wait for an uncooperative executor');
+  await delay(300);
+
+  const restarted = await startApp(tempDirectory, { async run() { return completeUsage; } }, 'bounded-shutdown.sqlite');
+  const turn = await json<{ turn: { status: string } }>(
+    await fetch(`${restarted.baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}`),
+  );
+  assert.equal(turn.turn.status, 'interrupted');
+  const messages = await json<{ messages: { role: string; content: string }[] }>(
+    await fetch(`${restarted.baseUrl}/conversations/${conversationId}/messages`),
+  );
+  assert.equal(messages.messages[1].content, 'partial-');
+  await restarted.app.close();
+});
+
+test('keeps known provider usage when a streamed execution fails', async () => {
+  const knownUsage: AgentUsage = {
+    requests: 2,
+    input_tokens: 14,
+    cached_input_tokens: 4,
+    output_tokens: 6,
+    reasoning_tokens: 2,
+    total_tokens: 20,
+    elapsed_ms: 40,
+    usage_status: 'partial',
+  };
+  const executor: AgentExecutor = {
+    async run(_history, onDelta) {
+      onDelta('partial answer');
+      throw new AgentExecutionError('stream failed after response usage arrived', knownUsage);
+    },
+  };
+  const { app, baseUrl } = await startApp(tempDirectory, executor, 'failed-usage.sqlite');
+  const conversationId = await createConversation(baseUrl);
+  const submission = await submit(baseUrl, conversationId, 'question');
+  const status = await waitForStatus(baseUrl, conversationId, submission.body.turn.id, ['failed']);
+  assert.equal(status, 'failed');
+  const turn = await json<{ turn: { usage: AgentUsage; usage_status: string } }>(
+    await fetch(`${baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}`),
+  );
+  assert.equal(turn.turn.usage_status, 'partial');
+  assert.equal(turn.turn.usage.input_tokens, 14);
+  assert.equal(turn.turn.usage.requests, 2);
+  const usage = await json<{ usage: { totals: AgentUsage } }>(
+    await fetch(`${baseUrl}/conversations/${conversationId}/usage`),
+  );
+  assert.equal(usage.usage.totals.total_tokens, 20);
+  await app.close();
+});
+
+test('bounds shutdown when an SSE client stops reading while backpressured', async () => {
+  const started = deferred();
+  const emitLargeEvent = deferred();
+  const executor: AgentExecutor = {
+    run(_history, onDelta, signal) {
+      started.resolve();
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
+        void emitLargeEvent.promise.then(() => onDelta('x'.repeat(32_000_000)));
+      });
+    },
+  };
+  const { app, baseUrl } = await startApp(tempDirectory, executor, 'stalled-sse.sqlite');
+  const conversationId = await createConversation(baseUrl);
+  const submission = await submit(baseUrl, conversationId, 'large event');
+  await started.promise;
+
+  const serverResponseClosed = deferred();
+  const responsePrototype = ServerResponse.prototype as unknown as { write: (...args: unknown[]) => boolean };
+  const originalWrite = responsePrototype.write;
+  let blockedResponse = false;
+  responsePrototype.write = function (this: ServerResponse, chunk: unknown, ...args: unknown[]) {
+    const writable = originalWrite.call(this, chunk, ...args);
+    if (!writable && String(chunk).startsWith('id: ')) {
+      blockedResponse = true;
+      this.once('close', () => serverResponseClosed.resolve());
+    }
+    return writable;
+  };
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const request = httpRequest(
+        `${baseUrl}/conversations/${conversationId}/turns/${submission.body.turn.id}/events`,
+        { headers: { connection: 'close' } },
+        (response) => {
+          response.pause();
+          resolve();
+        },
+      );
+      request.on('error', reject);
+      request.end();
+    });
+    emitLargeEvent.resolve();
+    for (let count = 0; count < 100 && !blockedResponse; count++) await delay(10);
+    assert.equal(blockedResponse, true, 'the paused client should cause SSE write backpressure');
+
+    const shutdownStarted = Date.now();
+    await app.close();
+    assert.ok(Date.now() - shutdownStarted < 2_500, 'a stalled SSE reader must not block shutdown');
+    await serverResponseClosed.promise;
+  } finally {
+    responsePrototype.write = originalWrite;
+    if (app.server.listening) await app.close();
+  }
+});
+
+test('waits for SSE response drain before writing further events', async () => {
+  class DelayedWritable extends Writable {
+    readonly chunks: string[] = [];
+    private pendingWrite: ((error?: Error | null) => void) | undefined;
+
+    constructor() {
+      super({ highWaterMark: 1 });
+    }
+
+    _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void) {
+      this.chunks.push(chunk.toString());
+      this.pendingWrite = callback;
+    }
+
+    release() {
+      const callback = this.pendingWrite;
+      this.pendingWrite = undefined;
+      callback?.();
+    }
+  }
+
+  const response = new DelayedWritable();
+  const pending = writeEvent(response as unknown as import('node:http').ServerResponse, {
+    id: 1,
+    event: 'delta',
+    data: JSON.stringify({ text: 'slow' }),
+  });
+  await delay(10);
+  assert.equal(response.chunks.length, 1);
+  response.release();
+  assert.equal(await pending, true);
+  assert.match(response.chunks[0], /event: delta/);
+  response.end();
+});
+test('preserves Fastify client error statuses for unsupported and oversized requests', async () => {
+  const { app, baseUrl } = await startApp(tempDirectory, { async run() { return completeUsage; } }, 'client-errors.sqlite');
+  const conversationId = await createConversation(baseUrl);
+  const unsupported = await fetch(`${baseUrl}/conversations/${conversationId}/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/octet-stream' },
+    body: 'not json',
+  });
+  assert.equal(unsupported.status, 415);
+
+  const oversized = await fetch(`${baseUrl}/conversations/${conversationId}/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ content: 'x'.repeat(1_100_000) }),
+  });
+  assert.equal(oversized.status, 413);
+  await app.close();
+});
+
+test('indexes message updates by turn and role for streamed deltas', () => {
+  const database = new FactoryDatabase(':memory:');
+  try {
+    const plan = database.connection.prepare(
+      "EXPLAIN QUERY PLAN SELECT rowid FROM messages WHERE turn_id=? AND role='assistant'",
+    ).all('turn') as { detail: string }[];
+    assert.match(plan.map(({ detail }) => detail).join(' '), /messages_by_turn_role/);
+  } finally {
+    database.close();
+  }
+});
+
+test('server handles SIGINT and SIGTERM through Fastify graceful shutdown', async () => {
+  for (const [signal, expectedCode] of [['SIGINT', 130], ['SIGTERM', 143]] as const) {
+    const child = spawn(process.execPath, ['--import', 'tsx', 'src/server.ts'], {
+      cwd: new URL('..', import.meta.url),
+      env: {
+        ...process.env,
+        HOST: '127.0.0.1',
+        PORT: '0',
+        FACTORY_DATABASE_PATH: join(tempDirectory, `signal-${signal}.sqlite`),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
+    child.stderr.resume();
+    const started = new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('Factory server did not start')), 5000);
+      child.stdout.on('data', (chunk: string) => {
+        if (stdout.includes('Factory API listening')) {
+          clearTimeout(timeout);
+          resolve();
+        }
+      });
+      child.once('error', (error) => {
+        clearTimeout(timeout);
+        reject(error);
+      });
+    });
+    await started;
+    const closed = once(child, 'close');
+    child.kill(signal);
+    const exit = await Promise.race([
+      closed,
+      delay(5000).then(() => { child.kill('SIGKILL'); throw new Error(`Server did not close on ${signal}`); }),
+    ]) as [number | null, NodeJS.Signals | null];
+    assert.equal(exit[0], expectedCode, `${signal} child output: ${stdout}`);
+    assert.equal(exit[1], null);
+  }
+});
+
+test('startup recovery accurately marks an uncleanly interrupted SQLite turn', async () => {
+  const path = join(tempDirectory, 'unclean.sqlite');
+  const database = new FactoryDatabase(path);
+  const timestamp = new Date().toISOString();
+  database.connection.prepare('INSERT INTO conversations(id, created_at, updated_at) VALUES (?, ?, ?)')
+    .run('conversation', timestamp, timestamp);
+  database.connection.prepare(
+    'INSERT INTO turns(id, conversation_id, status, model, created_at) VALUES (?, ?, ?, ?, ?)',
+  ).run('turn', 'conversation', 'running', 'test-model', timestamp);
+  database.close();
+
+  const { app, baseUrl } = await startApp(tempDirectory, { async run() { return completeUsage; } }, 'unclean.sqlite');
+  const response = await fetch(`${baseUrl}/conversations/conversation/turns/turn`);
+  const { turn } = await json<{ turn: { status: string; error: string } }>(response);
+  assert.equal(turn.status, 'interrupted');
+  assert.match(turn.error, /restarted/);
+  const eventsResponse = await fetch(`${baseUrl}/conversations/conversation/turns/turn/events`);
+  const events = await eventsResponse.text();
+  assert.match(events, /event: interrupted/);
+  await app.close();
+});

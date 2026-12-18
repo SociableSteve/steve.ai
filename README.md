@@ -4,6 +4,14 @@ A command-line coding agent that works in the directory where you run it. Set
 `OPENAI_API_KEY` before sending requests. Set `OPENAI_MODEL` to override the
 default model.
 
+## AI-native software factory
+
+The Phase 1 conversational factory backend is a separate application under
+[`factory/backend`](factory/backend/README.md), with its own package and lockfile.
+It does not use the bootstrap CLI. The repository-root CLI and tests below remain
+independent and operational. `factory/frontend/` is reserved for a future UI;
+there is no frontend or monorepo workspace tooling in this phase.
+
 ## Interactive conversation
 
 ```sh

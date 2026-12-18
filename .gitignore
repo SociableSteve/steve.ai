@@ -1,1 +1,4 @@
 node_modules/
+factory/backend/data/
+*.sqlite-shm
+*.sqlite-wal
