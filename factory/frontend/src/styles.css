@@ -371,7 +371,7 @@ summary:focus-visible {
     sans-serif;
   color: #9995a9;
 }
-.total-usage > span:last-child {
+.total-usage > .usage-models {
   display: block;
   max-width: 240px;
   overflow: hidden;
@@ -930,7 +930,7 @@ summary:focus-visible {
   .total-usage strong {
     font-size: 14px;
   }
-  .total-usage > span:last-child {
+  .total-usage > .usage-models {
     max-width: 145px;
     font-size: 9px;
   }
@@ -1047,8 +1047,13 @@ summary:focus-visible {
   .conversation-copy small {
     display: none;
   }
+  .app-shell {
+    height: 100dvh;
+    min-height: 0;
+  }
   .main-panel {
-    height: calc(100dvh - 58px);
+    height: auto;
+    min-height: 0;
     flex: 1;
   }
 }

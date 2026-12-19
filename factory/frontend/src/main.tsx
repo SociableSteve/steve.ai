@@ -78,38 +78,53 @@ async function readSnapshot(
   conversationId: string,
   signal?: AbortSignal,
 ): Promise<Snapshot> {
-  const [messageResponse, usageResponse] = await Promise.all([
-    request<{ messages: Message[] }>(
-      `/conversations/${conversationId}/messages`,
-      { signal },
-    ),
-    request<{ usage: ConversationUsage }>(
-      `/conversations/${conversationId}/usage`,
-      { signal },
-    ),
-  ]);
-  const messages = messageResponse.messages;
-  const turnIds = [
-    ...new Set(
-      messages
-        .filter((message) => message.role === 'assistant' && message.turn_id)
-        .map((message) => message.turn_id!),
-    ),
-  ];
-  const turnResults = await Promise.all(
-    turnIds.map(
-      async (turnId) =>
-        (
-          await request<{ turn: Turn }>(
-            `/conversations/${conversationId}/turns/${turnId}`,
-            { signal },
-          )
-        ).turn,
-    ),
-  );
-  const turns = Object.fromEntries(turnResults.map((item) => [item.id, item]));
-  const latestTurn = turnIds.length ? turns[turnIds.at(-1)!] : null;
-  return { messages, latestTurn, turns, usage: usageResponse.usage };
+  const load = async () => {
+    const [messageResponse, usageResponse] = await Promise.all([
+      request<{ messages: Message[] }>(
+        `/conversations/${conversationId}/messages`,
+        { signal },
+      ),
+      request<{ usage: ConversationUsage }>(
+        `/conversations/${conversationId}/usage`,
+        { signal },
+      ),
+    ]);
+    const messages = messageResponse.messages;
+    const turnIds = [
+      ...new Set(
+        messages
+          .filter((message) => message.role === 'assistant' && message.turn_id)
+          .map((message) => message.turn_id!),
+      ),
+    ];
+    const turnResults = await Promise.all(
+      turnIds.map(
+        async (turnId) =>
+          (
+            await request<{ turn: Turn }>(
+              `/conversations/${conversationId}/turns/${turnId}`,
+              { signal },
+            )
+          ).turn,
+      ),
+    );
+    const turns = Object.fromEntries(
+      turnResults.map((item) => [item.id, item]),
+    );
+    return {
+      messages,
+      latestTurn: turnIds.length ? turns[turnIds.at(-1)!] : null,
+      turns,
+      usage: usageResponse.usage,
+    };
+  };
+
+  const snapshot = await load();
+  // Terminal status and its final delta/usage are committed atomically. If a
+  // turn completed between the message read and turn lookup, reload afterward.
+  return snapshot.latestTurn && terminal(snapshot.latestTurn.status)
+    ? load()
+    : snapshot;
 }
 
 function StatusPill({
@@ -188,11 +203,12 @@ export function ConversationApp() {
   const [turn, setTurn] = useState<Turn | null>(null);
   const [turns, setTurns] = useState<Record<string, Turn>>({});
   const [usage, setUsage] = useState<ConversationUsage | null>(null);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [recoveryIds, setRecoveryIds] = useState<string[]>([]);
   const [loadingList, setLoadingList] = useState(true);
   const [loadingConversation, setLoadingConversation] = useState(false);
   const [creating, setCreating] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [draft, setDraft] = useState('');
+  const [submittingIds, setSubmittingIds] = useState<string[]>([]);
   const [pageError, setPageError] = useState('');
   const [connection, setConnection] = useState<
     'connecting' | 'connected' | 'reconnecting'
@@ -204,6 +220,18 @@ export function ConversationApp() {
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
   const loadedConversationRef = useRef<string | null>(null);
+  const selectionGenerationRef = useRef(0);
+  const reconnectAttemptRef = useRef(0);
+  const shouldAutoScrollRef = useRef(true);
+  const draft = selectedId ? drafts[selectedId] ?? '' : '';
+  const isSubmitting = Boolean(selectedId && submittingIds.includes(selectedId));
+  const isRecovering = Boolean(selectedId && recoveryIds.includes(selectedId));
+
+  const selectConversation = (conversationId: string) => {
+    selectionGenerationRef.current += 1;
+    shouldAutoScrollRef.current = true;
+    setSelectedId(conversationId);
+  };
 
   const refreshList = useCallback(async (signal?: AbortSignal) => {
     const result = await request<{ conversations: Conversation[] }>(
@@ -256,6 +284,7 @@ export function ConversationApp() {
         setTurn(snapshot.latestTurn);
         setTurns(snapshot.turns);
         setUsage(snapshot.usage);
+        setRecoveryIds((current) => current.filter((id) => id !== selectedId));
       })
       .catch((error: Error) => {
         if (!controller.signal.aborted) setPageError(error.message);
@@ -269,6 +298,7 @@ export function ConversationApp() {
   useEffect(() => {
     if (
       !selectedId ||
+      loadingConversation ||
       !turn ||
       turn.conversation_id !== selectedId ||
       terminal(turn.status)
@@ -282,16 +312,40 @@ export function ConversationApp() {
         (message) =>
           message.turn_id === turn.id && message.role === 'assistant',
       );
+    if (!assistant) {
+      setConnection('connecting');
+      return;
+    }
     const after = assistant?.last_event_id ?? 0;
     const source = new EventSource(
       `${api}/conversations/${selectedId}/turns/${turn.id}/events?after=${after}`,
     );
     eventSourceRef.current = source;
     setConnection('connecting');
-    source.onopen = () => setConnection('connected');
-    source.onerror = () => setConnection('reconnecting');
+    source.onopen = () => {
+      reconnectAttemptRef.current = 0;
+      setConnection('connected');
+    };
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    source.onerror = () => {
+      if (eventSourceRef.current !== source) return;
+      setConnection('reconnecting');
+      if (source.readyState === EventSource.CLOSED) {
+        if (reconnectTimer) return;
+        const delay = Math.min(500 * 2 ** reconnectAttemptRef.current, 10_000);
+        reconnectAttemptRef.current += 1;
+        reconnectTimer = setTimeout(() => {
+          if (eventSourceRef.current !== source) return;
+          source.close();
+          eventSourceRef.current = null;
+          setLoadingConversation(true);
+          setRefreshVersion((version) => version + 1);
+        }, delay);
+      }
+    };
 
     const handle = (event: MessageEvent<string>) => {
+      if (eventSourceRef.current !== source) return;
       const data = JSON.parse(event.data) as {
         text?: string;
         status?: TurnStatus;
@@ -335,6 +389,7 @@ export function ConversationApp() {
           event.type === 'interrupted'
         ) {
           source.close();
+          eventSourceRef.current = null;
           setRefreshVersion((version) => version + 1);
           void refreshList().catch(() => undefined);
         }
@@ -359,6 +414,7 @@ export function ConversationApp() {
       source.addEventListener(type, handle as EventListener);
     }
     return () => {
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       source.close();
       if (eventSourceRef.current === source) eventSourceRef.current = null;
     };
@@ -367,13 +423,22 @@ export function ConversationApp() {
     // EventSource itself resumes from its Last-Event-ID after a transport drop;
     // leaving the effect keyed to the conversation/turn avoids replaying the
     // initial snapshot cursor during an ordinary status update.
-  }, [selectedId, turn?.id, messages.length, refreshList]);
+  }, [
+    selectedId,
+    turn?.id,
+    messages.length,
+    loadingConversation,
+    refreshVersion,
+    refreshList,
+  ]);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    if (shouldAutoScrollRef.current)
+      endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages]);
 
   const createConversation = async () => {
+    if (loadingList) return;
     setCreating(true);
     setPageError('');
     try {
@@ -382,7 +447,7 @@ export function ConversationApp() {
         { method: 'POST' },
       );
       setConversations((current) => [result.conversation, ...current]);
-      setSelectedId(result.conversation.id);
+      selectConversation(result.conversation.id);
     } catch (error) {
       setPageError((error as Error).message);
     } finally {
@@ -392,11 +457,15 @@ export function ConversationApp() {
 
   const retry = async () => {
     setPageError('');
+    eventSourceRef.current?.close();
+    eventSourceRef.current = null;
+    setLoadingConversation(Boolean(selectedId));
     try {
       const items = await refreshList();
-      if (!selectedId && items.length) setSelectedId(items[0].id);
+      if (!selectedId && items.length) selectConversation(items[0].id);
       else if (selectedId) setRefreshVersion((version) => version + 1);
     } catch (error) {
+      if (selectedId) setLoadingConversation(false);
       setPageError((error as Error).message);
     }
   };
@@ -408,11 +477,13 @@ export function ConversationApp() {
     if (
       !conversationId ||
       !content ||
-      submitting ||
-      (turn && !terminal(turn.status))
+      submittingIds.includes(conversationId) ||
+      (turn?.conversation_id === conversationId && !terminal(turn.status))
     )
       return;
-    setSubmitting(true);
+    const generation = selectionGenerationRef.current;
+    setSubmittingIds((current) => [...current, conversationId]);
+    let accepted = false;
     setPageError('');
     try {
       const result = await request<{ turn: Turn }>(
@@ -423,21 +494,50 @@ export function ConversationApp() {
           body: JSON.stringify({ content }),
         },
       );
-      setDraft('');
-      const snapshot = await readSnapshot(conversationId);
+      accepted = true;
+      setRecoveryIds((current) =>
+        current.includes(conversationId)
+          ? current
+          : [...current, conversationId],
+      );
+      if (selectedIdRef.current === conversationId)
+        setLoadingConversation(true);
+      setDrafts((current) => ({ ...current, [conversationId]: '' }));
       if (selectedIdRef.current === conversationId) {
+        setTurn(result.turn);
+        setTurns((current) => ({ ...current, [result.turn.id]: result.turn }));
+      }
+      const snapshot = await readSnapshot(conversationId);
+      if (
+        selectedIdRef.current === conversationId &&
+        selectionGenerationRef.current === generation
+      ) {
         setMessages(snapshot.messages);
         setTurn(snapshot.latestTurn ?? result.turn);
         setTurns(snapshot.turns);
         setUsage(snapshot.usage);
+        setRecoveryIds((current) =>
+          current.filter((id) => id !== conversationId),
+        );
+        setLoadingConversation(false);
         void refreshList().catch(() => undefined);
       }
     } catch (error) {
-      if (selectedIdRef.current === conversationId)
+      if (
+        selectedIdRef.current === conversationId &&
+        selectionGenerationRef.current === generation
+      ) {
+        if (accepted) setLoadingConversation(true);
         setPageError((error as Error).message);
+      }
     } finally {
-      setSubmitting(false);
-      if (selectedIdRef.current === conversationId)
+      setSubmittingIds((current) =>
+        current.filter((id) => id !== conversationId),
+      );
+      if (
+        selectedIdRef.current === conversationId &&
+        selectionGenerationRef.current === generation
+      )
         textAreaRef.current?.focus();
     }
   };
@@ -445,7 +545,9 @@ export function ConversationApp() {
   const selected = conversations.find(
     (conversation) => conversation.id === selectedId,
   );
-  const isActive = Boolean(turn && !terminal(turn.status));
+  const isActive = Boolean(
+    turn && turn.conversation_id === selectedId && !terminal(turn.status),
+  );
   const busy = loadingList || loadingConversation;
 
   return (
@@ -462,7 +564,7 @@ export function ConversationApp() {
           className="new-chat"
           type="button"
           onClick={createConversation}
-          disabled={creating}
+          disabled={creating || loadingList}
         >
           <span aria-hidden="true">＋</span>
           {creating ? 'Creating…' : 'New conversation'}
@@ -477,7 +579,7 @@ export function ConversationApp() {
               type="button"
               className={`conversation-item ${selectedId === conversation.id ? 'selected' : ''}`}
               aria-current={selectedId === conversation.id ? 'page' : undefined}
-              onClick={() => setSelectedId(conversation.id)}
+              onClick={() => selectConversation(conversation.id)}
             >
               <span className="conversation-icon" aria-hidden="true">
                 ▤
@@ -492,6 +594,7 @@ export function ConversationApp() {
               </span>
               {selectedId === conversation.id &&
                 turn &&
+                turn.conversation_id === conversation.id &&
                 !terminal(turn.status) && (
                   <span
                     className="sidebar-pulse"
@@ -570,7 +673,7 @@ export function ConversationApp() {
               className="primary-button"
               type="button"
               onClick={createConversation}
-              disabled={creating}
+              disabled={creating || loadingList}
             >
               ＋ Start a conversation
             </button>
@@ -599,7 +702,7 @@ export function ConversationApp() {
                   <strong>
                     {number(usage.totals.total_tokens)} <small>tokens</small>
                   </strong>
-                  <span>
+                  <span className="usage-models">
                     {usage.models.join(', ') || 'No model yet'}
                     {usage.usage_status === 'partial' ? ' · partial data' : ''}
                   </span>
@@ -638,6 +741,11 @@ export function ConversationApp() {
             <section
               className="message-scroll"
               aria-label="Conversation messages"
+              onScroll={(event) => {
+                const element = event.currentTarget;
+                shouldAutoScrollRef.current =
+                  element.scrollHeight - element.scrollTop - element.clientHeight < 80;
+              }}
               aria-live="polite"
             >
               {busy && !messages.length && (
@@ -745,18 +853,31 @@ export function ConversationApp() {
                   id="message-input"
                   ref={textAreaRef}
                   value={draft}
-                  onChange={(event) => setDraft(event.target.value)}
+                  onChange={(event) => {
+                    if (selectedId)
+                      setDrafts((current) => ({
+                        ...current,
+                        [selectedId]: event.target.value,
+                      }));
+                  }}
                   placeholder={
                     isActive ? 'Response in progress…' : 'Message Factory…'
                   }
                   rows={1}
                   onKeyDown={(event) => {
                     if (event.key === 'Enter' && !event.shiftKey) {
+                      if (event.nativeEvent.isComposing || event.keyCode === 229)
+                        return;
                       event.preventDefault();
                       void submit(event);
                     }
                   }}
-                  disabled={isActive || submitting || loadingConversation}
+                  disabled={
+                    isActive ||
+                    isSubmitting ||
+                    isRecovering ||
+                    loadingConversation
+                  }
                 />
                 <div className="composer-bottom">
                   <span>Enter to send · Shift + Enter for a new line</span>
@@ -767,11 +888,12 @@ export function ConversationApp() {
                     disabled={
                       !draft.trim() ||
                       isActive ||
-                      submitting ||
+                      isSubmitting ||
+                      isRecovering ||
                       loadingConversation
                     }
                   >
-                    {submitting ? (
+                    {isSubmitting ? (
                       <span className="spinner small" />
                     ) : (
                       <span aria-hidden="true">↑</span>

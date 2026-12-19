@@ -1,13 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ConversationApp } from '../src/main';
 
 type Listener = (event: MessageEvent<string>) => void;
 class MockEventSource {
+  static CLOSED = 2;
   static instances: MockEventSource[] = [];
   readonly listeners = new Map<string, Listener[]>();
   closed = false;
+  readyState = 1;
   onopen: (() => void) | null = null;
   onerror: (() => void) | null = null;
   constructor(readonly url: string) {
@@ -424,6 +426,487 @@ describe('conversation workspace', () => {
     expect(submitted).toBe(1);
     expect(input).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
+  });
+
+  it('reloads persisted content and final usage when a snapshot observes a terminal turn', async () => {
+    let messageReads = 0;
+    let usageReads = 0;
+    const completedTurn = {
+      ...activeTurn,
+      status: 'completed',
+      completed_at: '2025-01-01',
+      usage_status: 'complete',
+    };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith('/conversations'))
+        return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages')) {
+        messageReads += 1;
+        return jsonResponse({
+          messages: [
+            userMessage(conversationA.id, 'turn-a', 'Question'),
+            assistantMessage(
+              conversationA.id,
+              'turn-a',
+              messageReads === 1 ? 'Partial' : 'Final answer',
+              messageReads === 1 ? 3 : 5,
+            ),
+          ],
+        });
+      }
+      if (path.endsWith('/conversations/conversation-a/turns/turn-a'))
+        return jsonResponse({ turn: completedTurn });
+      if (path.endsWith('/conversations/conversation-a/usage')) {
+        usageReads += 1;
+        return jsonResponse({
+          usage: {
+            turn_count: 1,
+            models: ['test-model'],
+            usage_status: 'complete',
+            totals: { ...totals, total_tokens: usageReads === 1 ? 0 : 18 },
+          },
+        });
+      }
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    render(<ConversationApp />);
+    expect(await screen.findByText('Final answer')).toBeInTheDocument();
+    expect(messageReads).toBe(2);
+    expect(usageReads).toBe(2);
+    expect(
+      screen.getByLabelText('Cumulative conversation usage').textContent,
+    ).toContain('18');
+    expect(MockEventSource.instances).toHaveLength(0);
+  });
+
+  it('allows a separate conversation to submit while the first history snapshot is pending', async () => {
+    let resolveA!: (response: Response) => void;
+    const pendingASnapshot = new Promise<Response>((resolve) => {
+      resolveA = resolve;
+    });
+    let postedA = false;
+    let postedB = false;
+    let aSnapshotStarted = false;
+    let aMessageReads = 0;
+    let oldSnapshotResolved = false;
+    const queuedA = { ...activeTurn, status: 'queued', started_at: null };
+    const queuedB = {
+      ...queuedA,
+      id: 'turn-b',
+      conversation_id: conversationB.id,
+    };
+    fetchMock.mockImplementation(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        if (path.endsWith('/conversations'))
+          return jsonResponse({ conversations: [conversationA, conversationB] });
+        if (path.endsWith('/conversations/conversation-a/messages')) {
+          if (init?.method === 'POST') {
+            postedA = true;
+            return jsonResponse({ turn: queuedA }, 202);
+          }
+          aMessageReads += 1;
+          if (aMessageReads === 2) {
+            aSnapshotStarted = true;
+            return pendingASnapshot;
+          }
+          if (aMessageReads > 2)
+            return jsonResponse({
+              messages: [
+                userMessage(conversationA.id, 'turn-a', 'Message for A'),
+                assistantMessage(conversationA.id, 'turn-a', 'Current A answer', 4),
+              ],
+            });
+          return jsonResponse({ messages: [] });
+        }
+        if (path.endsWith('/conversations/conversation-b/messages')) {
+          if (init?.method === 'POST') {
+            postedB = true;
+            return jsonResponse({ turn: queuedB }, 202);
+          }
+          return jsonResponse({
+            messages: postedB
+              ? [
+                  userMessage(conversationB.id, 'turn-b', 'Message for B'),
+                  assistantMessage(conversationB.id, 'turn-b', '', 1),
+                ]
+              : [],
+          });
+        }
+        if (path.endsWith('/turns/turn-a'))
+          return jsonResponse({
+            turn: oldSnapshotResolved
+              ? queuedA
+              : { ...queuedA, status: 'completed', completed_at: '2025-01-01' },
+          });
+        if (path.endsWith('/turns/turn-b'))
+          return jsonResponse({ turn: queuedB });
+        if (path.endsWith('/usage'))
+          return jsonResponse({
+            usage: {
+              turn_count: postedA || postedB ? 1 : 0,
+              models: ['test-model'],
+              usage_status: 'partial',
+              totals: { ...totals, total_tokens: 0 },
+            },
+          });
+        return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+      },
+    );
+
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    const input = await screen.findByRole('textbox', {
+      name: 'Message the assistant',
+    });
+    await user.type(input, 'Message for A');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    await waitFor(() => expect(aSnapshotStarted).toBe(true));
+
+    await user.click(screen.getByRole('button', { name: /New conversation 2/ }));
+    await screen.findByText('What would you like to explore?');
+    await user.type(input, 'Message for B');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(await screen.findByText('Message for B')).toBeInTheDocument();
+    expect(postedB).toBe(true);
+
+    await user.click(screen.getByRole('button', { name: /New conversation 1/ }));
+    expect(await screen.findByText('Current A answer')).toBeInTheDocument();
+    oldSnapshotResolved = true;
+    resolveA(
+      new Response(
+        JSON.stringify({
+          messages: [
+            userMessage(conversationA.id, 'turn-a', 'Message for A'),
+            assistantMessage(conversationA.id, 'turn-a', 'Stale A answer', 2),
+          ],
+        }),
+        { headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.filter(([path]) =>
+          String(path).endsWith('/turns/turn-a'),
+        ).length,
+      ).toBeGreaterThanOrEqual(2),
+    );
+    expect(screen.getByText('Current A answer')).toBeInTheDocument();
+    expect(screen.queryByText('Stale A answer')).not.toBeInTheDocument();
+  });
+
+  it('keeps unsent drafts isolated to each conversation', async () => {
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    const input = await screen.findByRole('textbox', {
+      name: 'Message the assistant',
+    });
+    await user.type(input, 'Draft for A');
+    await user.click(screen.getByRole('button', { name: /New conversation 2/ }));
+    expect(input).toHaveValue('');
+    await user.type(input, 'Draft for B');
+    await user.click(screen.getByRole('button', { name: /New conversation 1/ }));
+    expect(input).toHaveValue('Draft for A');
+    await user.click(screen.getByRole('button', { name: /New conversation 2/ }));
+    expect(input).toHaveValue('Draft for B');
+  });
+
+  it('waits for the initial conversation list before allowing creation', async () => {
+    let resolveInitialList!: (response: Response) => void;
+    const initialList = new Promise<Response>((resolve) => {
+      resolveInitialList = resolve;
+    });
+    const created = { ...conversationB, message_count: 0 };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path.endsWith('/conversations') && init?.method === 'POST')
+        return jsonResponse({ conversation: created }, 201);
+      if (path.endsWith('/conversations')) return initialList;
+      if (path.endsWith('/conversations/conversation-a/messages'))
+        return jsonResponse({ messages: [] });
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({
+          usage: {
+            turn_count: 0,
+            models: [],
+            usage_status: 'complete',
+            totals: { ...totals, total_tokens: 0 },
+          },
+        });
+      if (path.endsWith('/conversations/conversation-b/messages'))
+        return jsonResponse({ messages: [] });
+      if (path.endsWith('/conversations/conversation-b/usage'))
+        return jsonResponse({
+          usage: {
+            turn_count: 0,
+            models: [],
+            usage_status: 'complete',
+            totals: { ...totals, total_tokens: 0 },
+          },
+        });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    expect(
+      screen.getByRole('button', { name: /Start a conversation/ }),
+    ).toBeDisabled();
+    resolveInitialList(
+      new Response(JSON.stringify({ conversations: [conversationA] }), {
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    await screen.findByRole('button', { name: /New conversation 1/ });
+    await user.click(screen.getByRole('button', { name: 'New conversation' }));
+    expect(
+      await screen.findByRole('button', { name: /New conversation 1/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: /New conversation 2/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { name: 'New conversation 1' }),
+    ).toBeInTheDocument();
+  });
+
+  it('does not submit when Enter is used to confirm an IME composition', async () => {
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    const input = await screen.findByRole('textbox', {
+      name: 'Message the assistant',
+    });
+    await user.type(input, '候補');
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', isComposing: true });
+    expect(input).toHaveValue('候補');
+    expect(
+      fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST'),
+    ).toHaveLength(0);
+  });
+
+  it('reconciles an active stream from the refreshed snapshot when retry is used', async () => {
+    let resolveRetrySnapshot!: (response: Response) => void;
+    let messageReads = 0;
+    const retrySnapshot = new Promise<Response>((resolve) => {
+      resolveRetrySnapshot = resolve;
+    });
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path.endsWith('/conversations') && init?.method === 'POST')
+        return jsonResponse({ error: 'Creation failed' }, 503);
+      if (path.endsWith('/conversations'))
+        return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages')) {
+        messageReads += 1;
+        if (messageReads === 2) return retrySnapshot;
+        return jsonResponse({
+          messages: [
+            userMessage(conversationA.id, 'turn-a', 'Continue'),
+            assistantMessage(
+              conversationA.id,
+              'turn-a',
+              messageReads === 1 ? 'Hello ' : 'Hello world',
+              messageReads === 1 ? 3 : 4,
+            ),
+          ],
+        });
+      }
+      if (path.endsWith('/conversations/conversation-a/turns/turn-a'))
+        return jsonResponse({ turn: activeTurn });
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({
+          usage: {
+            turn_count: 1,
+            models: ['test-model'],
+            usage_status: 'partial',
+            totals,
+          },
+        });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    await screen.findByText('Hello');
+    const first = await waitFor(() => MockEventSource.instances[0]);
+    await user.click(screen.getByRole('button', { name: 'New conversation' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Creation failed');
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(messageReads).toBe(2));
+    expect(first.closed).toBe(true);
+    act(() => first.emit('delta', { text: 'stale' }, '4'));
+    resolveRetrySnapshot(
+      new Response(
+        JSON.stringify({
+          messages: [
+            userMessage(conversationA.id, 'turn-a', 'Continue'),
+            assistantMessage(conversationA.id, 'turn-a', 'Hello world', 4),
+          ],
+        }),
+        { headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    expect(await screen.findByText('Hello world')).toBeInTheDocument();
+    const resumed = await waitFor(() => {
+      expect(MockEventSource.instances).toHaveLength(2);
+      return MockEventSource.instances[1];
+    });
+    expect(resumed.url).toContain('after=4');
+    act(() => resumed.emit('delta', { text: '!' }, '5'));
+    expect(screen.getByText('Hello world!')).toBeInTheDocument();
+    expect(screen.queryByText('Hello worldstale')).not.toBeInTheDocument();
+  });
+
+  it('reopens a stream after EventSource becomes permanently closed', async () => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith('/conversations'))
+        return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages'))
+        return jsonResponse({
+          messages: [
+            userMessage(conversationA.id, 'turn-a', 'Continue'),
+            assistantMessage(conversationA.id, 'turn-a', 'Partial', 3),
+          ],
+        });
+      if (path.endsWith('/conversations/conversation-a/turns/turn-a'))
+        return jsonResponse({ turn: activeTurn });
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({
+          usage: {
+            turn_count: 1,
+            models: ['test-model'],
+            usage_status: 'partial',
+            totals,
+          },
+        });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    render(<ConversationApp />);
+    await screen.findByText('Partial');
+    const first = await waitFor(() => {
+      expect(MockEventSource.instances).toHaveLength(1);
+      return MockEventSource.instances[0];
+    });
+    first.readyState = MockEventSource.CLOSED;
+    act(() => first.onerror?.());
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(2), {
+      timeout: 2_000,
+    });
+    expect(first.closed).toBe(true);
+    expect(MockEventSource.instances[1].url).toContain('after=3');
+  });
+
+  it('does not scroll the transcript when the reader has scrolled away from the bottom', async () => {
+    const scrollIntoView = vi.spyOn(Element.prototype, 'scrollIntoView');
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith('/conversations'))
+        return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages'))
+        return jsonResponse({
+          messages: [
+            userMessage(conversationA.id, 'turn-a', 'Continue'),
+            assistantMessage(conversationA.id, 'turn-a', 'Partial', 3),
+          ],
+        });
+      if (path.endsWith('/conversations/conversation-a/turns/turn-a'))
+        return jsonResponse({ turn: activeTurn });
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({
+          usage: {
+            turn_count: 1,
+            models: ['test-model'],
+            usage_status: 'partial',
+            totals,
+          },
+        });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    render(<ConversationApp />);
+    await screen.findByText('Partial');
+    const stream = await waitFor(() => MockEventSource.instances[0]);
+    const transcript = screen.getByLabelText('Conversation messages');
+    Object.defineProperties(transcript, {
+      scrollHeight: { configurable: true, value: 800 },
+      clientHeight: { configurable: true, value: 300 },
+      scrollTop: { configurable: true, value: 100 },
+    });
+    fireEvent.scroll(transcript);
+    scrollIntoView.mockClear();
+    act(() => stream.emit('delta', { text: ' more' }, '4'));
+    expect(scrollIntoView).not.toHaveBeenCalled();
+  });
+
+  it('keeps an acknowledged turn locked until a failed history snapshot is recovered', async () => {
+    let accepted = false;
+    let failSnapshot = false;
+    const queued = { ...activeTurn, status: 'queued', started_at: null };
+    fetchMock.mockImplementation(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        if (path.endsWith('/conversations') && init?.method === 'POST')
+          return jsonResponse({ conversation: conversationA }, 201);
+        if (path.endsWith('/conversations'))
+          return jsonResponse({ conversations: accepted ? [conversationA] : [] });
+        if (path.endsWith('/conversations/conversation-a/messages') && init?.method === 'POST') {
+          accepted = true;
+          failSnapshot = true;
+          return jsonResponse({ turn: queued }, 202);
+        }
+        if (path.endsWith('/conversations/conversation-a/messages')) {
+          if (failSnapshot) {
+            failSnapshot = false;
+            return jsonResponse({ error: 'Snapshot unavailable' }, 503);
+          }
+          return jsonResponse({
+            messages: accepted
+              ? [
+                  userMessage(conversationA.id, 'turn-a', 'Accepted question'),
+                  assistantMessage(conversationA.id, 'turn-a', '', 1),
+                ]
+              : [],
+          });
+        }
+        if (path.endsWith('/conversations/conversation-a/turns/turn-a'))
+          return jsonResponse({ turn: queued });
+        if (path.endsWith('/conversations/conversation-a/usage'))
+          return jsonResponse({
+            usage: {
+              turn_count: accepted ? 1 : 0,
+              models: accepted ? ['test-model'] : [],
+              usage_status: 'partial',
+              totals: { ...totals, total_tokens: 0 },
+            },
+          });
+        return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+      },
+    );
+
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    await user.click(
+      await screen.findByRole('button', { name: /Start a conversation/ }),
+    );
+    const input = await screen.findByRole('textbox', {
+      name: 'Message the assistant',
+    });
+    await user.type(input, 'Accepted question');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Snapshot unavailable',
+    );
+    expect(input).toBeDisabled();
+    expect(MockEventSource.instances).toHaveLength(0);
+
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('Accepted question')).toBeInTheDocument();
+    expect(input).toBeDisabled();
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
   });
 
   it('shows API failures and retries the conversation list', async () => {
