@@ -286,7 +286,8 @@ export function ConversationApp() {
   const [loadingConversation, setLoadingConversation] = useState(false);
   const [creating, setCreating] = useState(false);
   const [submittingIds, setSubmittingIds] = useState<string[]>([]);
-  const [pageError, setPageError] = useState('');
+  const [conversationError, setConversationError] = useState('');
+  const [missionError, setMissionError] = useState('');
   const [connection, setConnection] = useState<
     'connecting' | 'connected' | 'reconnecting'
   >('connecting');
@@ -311,7 +312,6 @@ export function ConversationApp() {
   const reconnectAttemptRef = useRef(0);
   const shouldAutoScrollRef = useRef(true);
   const missionRequestGenerationRef = useRef(0);
-  const pageErrorSourceRef = useRef<'conversation' | 'missions'>('conversation');
   const draft = selectedId ? drafts[selectedId] ?? '' : '';
   const isSubmitting = Boolean(selectedId && submittingIds.includes(selectedId));
   const isRecovering = Boolean(selectedId && recoveryIds.includes(selectedId));
@@ -324,14 +324,13 @@ export function ConversationApp() {
   };
 
   const showPageError = (message: string, source: 'conversation' | 'missions' = 'conversation') => {
-    pageErrorSourceRef.current = source;
-    setPageError(message);
+    if (source === 'missions') setMissionError(message);
+    else setConversationError(message);
   };
 
-  const clearPageError = (source?: 'conversation' | 'missions') => {
-    if (source && pageErrorSourceRef.current !== source) return;
-    pageErrorSourceRef.current = 'conversation';
-    setPageError('');
+  const clearPageError = (source: 'conversation' | 'missions' = 'conversation') => {
+    if (source === 'missions') setMissionError('');
+    else setConversationError('');
   };
 
   const refreshMissions = useCallback(async () => {
@@ -342,7 +341,7 @@ export function ConversationApp() {
       setMissions(result.missions);
       setSelectedMissionId((current) => current && result.missions.some(({ id }) => id === current)
         ? current : result.missions[0]?.id ?? null);
-      if (pageErrorSourceRef.current === 'missions') clearPageError('missions');
+      clearPageError('missions');
     } catch (error) {
       if (generation === missionRequestGenerationRef.current) throw error;
     }
@@ -593,8 +592,11 @@ export function ConversationApp() {
   }, [messages]);
 
   useLayoutEffect(() => {
-    if (workspace === 'conversation' && transcriptRef.current)
-      transcriptRef.current.scrollTop = transcriptScrollTopRef.current;
+    if (workspace === 'conversation' && transcriptRef.current) {
+      if (shouldAutoScrollRef.current)
+        endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      else transcriptRef.current.scrollTop = transcriptScrollTopRef.current;
+    }
   }, [workspace]);
 
   const createConversation = async () => {
@@ -617,7 +619,7 @@ export function ConversationApp() {
   };
 
   const retry = async () => {
-    if (pageErrorSourceRef.current === 'missions') {
+    if (workspace === 'missions') {
       try {
         await refreshMissions();
       } catch (error) {
@@ -965,9 +967,9 @@ export function ConversationApp() {
           </div>
         </header>
 
-        {pageError && (
+        {(workspace === 'missions' ? missionError : conversationError) && (
           <div className="error-banner" role="alert">
-            <span>{pageError}</span>
+            <span>{workspace === 'missions' ? missionError : conversationError}</span>
             <button type="button" onClick={retry}>
               Try again
             </button>

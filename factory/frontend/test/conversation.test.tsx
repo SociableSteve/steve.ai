@@ -1395,6 +1395,87 @@ describe('conversation workspace', () => {
     expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/conversations'))).toHaveLength(1);
   });
 
+  it('keeps conversation recovery errors available across mission retries', async () => {
+    let missionReads = 0;
+    let messageReads = 0;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith('/missions')) {
+        missionReads += 1;
+        return missionReads === 2
+          ? jsonResponse({ error: 'Mission refresh failed' }, 503)
+          : jsonResponse({ missions: [] });
+      }
+      if (path.endsWith('/conversations')) return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages')) {
+        messageReads += 1;
+        return messageReads === 1
+          ? jsonResponse({ error: 'Conversation recovery failed' }, 503)
+          : jsonResponse({ messages: [], turns: [] });
+      }
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({ usage: { turn_count: 0, models: [], usage_status: 'complete', totals } });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    const input = await screen.findByRole('textbox', { name: 'Message the assistant' });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Conversation recovery failed');
+    expect(input).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: /Missions/ }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Mission refresh failed');
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(missionReads).toBe(3));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Conversations' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Conversation recovery failed');
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    const recoveredInput = screen.getByRole('textbox', { name: 'Message the assistant' });
+    await waitFor(() => expect(recoveredInput).toBeEnabled());
+    expect(messageReads).toBe(2);
+  });
+
+  it('scrolls to new response text after returning from Missions when following the response', async () => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith('/missions')) return jsonResponse({ missions: [] });
+      if (path.endsWith('/conversations')) return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages'))
+        return jsonResponse({
+          messages: [
+            userMessage(conversationA.id, activeTurn.id, 'Continue'),
+            assistantMessage(conversationA.id, activeTurn.id, 'Partial', 3),
+          ],
+        });
+      if (path.endsWith('/conversations/conversation-a/turns/turn-a'))
+        return jsonResponse({ turn: activeTurn });
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({ usage: { turn_count: 1, models: ['test-model'], usage_status: 'partial', totals } });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+    const scrollIntoView = vi.spyOn(Element.prototype, 'scrollIntoView');
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    await screen.findByText('Partial');
+    const stream = await waitFor(() => {
+      const active = MockEventSource.instances[0];
+      expect(active).toBeDefined();
+      return active!;
+    });
+    await user.click(screen.getByRole('button', { name: /Missions/ }));
+    await screen.findByRole('heading', { name: 'Missions' });
+    scrollIntoView.mockClear();
+    act(() => stream.emit('delta', { text: ' response' }, '4'));
+    expect(scrollIntoView).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: 'Conversations' }));
+    expect(await screen.findByText('Partial response')).toBeInTheDocument();
+    expect(scrollIntoView).toHaveBeenCalled();
+  });
+
   it('restores the conversation transcript scroll position after switching workspaces', async () => {
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
       const path = String(input);
