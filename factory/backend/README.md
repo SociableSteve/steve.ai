@@ -9,7 +9,7 @@ tested independently.
 ## Local setup
 
 Requires Node.js 22.13 or newer (for the built-in `node:sqlite` module), an
-OpenAI API key, and Linux `bubblewrap` (`bwrap`) plus `iproute2` for isolated
+OpenAI API key, and Linux `bubblewrap` (`bwrap`) for isolated
 engineering commands. Engineering is fail-closed when bubblewrap is unavailable.
 
 ```sh
@@ -119,8 +119,9 @@ a fresh engineering-agent context with the authoritative mission brief and
 current worktree; Product Owner conversation history is never supplied. For
 remediation, the platform also supplies the existing PR reference and current
 outstanding review feedback. Review findings are read with platform-managed,
-read-only GitHub API operations; engineering tools do not expose `gh` or Git
-mutation commands. Agents inspect the repository, address valid findings, add
+read-only GitHub API operations; engineering tools have no platform GitHub
+credentials or Git metadata. Agents inspect the repository (including a
+platform-provided Git status and diff summary), address valid findings, add
 regression coverage, verify changes and call `finish_engineering`. The platform
 prepares worktrees, commits and pushes changes to the same PR. Initial execution
 creates the PR; remediation is pinned to its existing PR/branch/worktree and
@@ -132,16 +133,17 @@ configured base branch must exist on `origin`. Authenticate Git and `gh` for the
 backend process so the platform can fetch, push and create/view pull requests.
 The backend creates a `factory/mission/<mission-uuid>` branch and one worktree
 per mission beneath `FACTORY_WORKTREE_ROOT` (by default a sibling
-`.factory-worktrees` directory). Keep that root outside the checkout. Agent file
-tools canonicalize paths and reject traversal, Git metadata, and symlink escapes.
-Project commands run in a bubblewrap filesystem, process, and network namespace.
+`.factory-worktrees` directory). Keep that root outside the checkout and use a
+dedicated checkout and worktree root for each factory instance. File tools and
+shell commands run in the same bubblewrap filesystem, process, and network
+boundary; model-supplied paths are never opened by host file tools.
 The assigned worktree is the only writable host mount; `/etc` is synthesized
 from minimal account/network files and public CA certificates, rather than
 mounting host configuration or credentials. Project commands receive no Git
 metadata at all; `.git` is hidden, not made read-only. Every command gets a
 private temporary home and a minimal environment.
 The namespace has no host network interface. A per-command Unix-socket broker
-provides outbound HTTP(S) CONNECT only to public IPv4 addresses on ports 80/443;
+provides outbound HTTPS CONNECT only to public IPv4 addresses on port 443;
 loopback, private/link-local/metadata IPs, host interface addresses, and other
 ports are rejected. This preserves ordinary registry-backed dependency
 installation (`npm ci`, etc.) without exposing localhost services or host
@@ -150,9 +152,12 @@ available inside project commands. The package manifests explicitly approve
 only the pinned esbuild install scripts required by the frontend/backend
 toolchains; other dependency scripts follow the package manager's default
 policy. Repository scripts and hooks are untrusted: they cannot write Git refs,
-the index, hooks, or the `.git` worktree pointer. Install bubblewrap, iproute2,
-and enable unprivileged user namespaces on the Linux host; engineering fails
-closed when required isolation is unavailable.
+the index, hooks, or the `.git` worktree pointer. Install bubblewrap and enable
+unprivileged user namespaces on the Linux host; engineering fails closed when
+isolation is unavailable. Treat mounted system software and the Node install
+prefix as trusted and non-secret. The egress proxy is not a data-loss prevention
+boundary for repository contents: the sandbox can connect to public HTTPS
+destinations. Keep sensitive internal services off publicly routed addresses.
 
 Platform Git/GitHub operations use bounded, cancellable subprocesses, a minimal
 credential environment, explicit GitHub credential helpers, and disabled
@@ -165,27 +170,38 @@ and external diff commands are rejected because Git could otherwise redirect
 publication or execute repository-controlled code during a privileged checkout,
 rebase, stage, or verification step.
 
-Before publication, the platform stages the candidate tree, rejects unresolved
-rebase conflicts, and re-runs every recorded successful test/build/lint/typecheck
-command through the same isolated command runner against that exact staged tree.
-It refuses publication if a check fails or changes tracked content, commits only
-that verified tree, then confirms the commit tree hash before pushing. A resumed
-rebase is verified after conflict resolution/rebase, never published merely
-because it was previously checked. Commit/PR references are persisted at each
-recoverable boundary; retries reuse the mission branch/worktree and discover a
-PR if creation succeeded before a process interruption.
+The general shell tool is for navigation, editing, setup, and exploratory work;
+its exit status is not publication evidence. `verify_command` runs a single
+test/build/lint/typecheck command as argv (for example
+`["npm", "--prefix", "factory/backend", "test"]`). `finish_engineering` supplies
+any setup commands necessary to reproduce those checks, also as argv arrays
+(for example `[["npm", "--prefix", "factory/backend", "ci"]]`).
+
+Before publication, the platform completes any paused rebase, stages the
+candidate tree, and materializes that tree in a disposable clean workspace.
+It runs explicit setup and checks there, without the development worktree's
+ignored artifacts, dependencies, or either Git index. Failure or changes to
+tracked content fail the gate. The platform records final checks with the
+candidate's commit SHA, advances the local branch only after verification, and
+pushes that exact SHA without force. This gives reproducibility, not independent
+proof of adequacy: the engineering agent selects the checks and repository code
+defines what they do. Commit/PR references are persisted at recoverable
+boundaries. Retries reconcile an existing same-repository open PR even if its
+creation response was lost. Cancellation stops local work; it cannot undo a
+push or PR creation that GitHub already accepted.
 
 Engineering executions are scheduled independently of chat turns and browser
 connections, with configurable concurrency and a database-enforced limit of one
 active execution per mission. SQLite preserves each execution and prior failed
-attempt evidence (usage, verification, outcome) separately, plus mission-level
+attempt evidence (model, usage, verification, outcome) separately, plus mission-level
 cumulative usage. On restart or recoverable error, the existing branch and
 worktree are preserved. Failed or budget-exhausted attempts can resume there;
 a completed execution means changes were published for review, not that the
 mission was accepted or delivered. The Product Owner may commission further
 independent remediation executions while retaining the same mission and PR.
-Startup repairs only an unreferenced partial worktree left before execution
-state was committed; persisted agent edits and paused rebase state are preserved.
+Preparation resets an unreferenced worktree only when its checkout and branch
+are proven to belong to the assigned mission. An unknown nonempty directory is
+never deleted. Persisted agent edits and paused rebase state are preserved.
 `FACTORY_ENGINEERING_MODEL` is independent from `OPENAI_MODEL`, and the token
 budget and maximum concurrent executions can be configured as shown above.
 The token budget applies per attempt; cumulative usage remains attached to the
@@ -193,5 +209,9 @@ mission, so a budget-exhausted execution can continue with a fresh attempt
 budget and its existing worktree.
 
 This phase does not add automatic review detection, webhooks, autonomous merging, deployment, dynamic teams, or automatic model selection. Review remediation is explicitly commissioned by the Product Owner or from the mission view. The frontend shows live execution progress, per-execution and cumulative usage, attempt/execution history, verification evidence, and pull-request links. Tests cover initial implementation followed by review remediation, existing PR/worktree reuse, independent contexts, cumulative accounting, concurrency, recovery, budgets and tool boundaries.
+
+Run `FACTORY_TEST_REGISTRY=1 npm test` on a Linux host with bubblewrap to also
+exercise a real package download and install through the sandbox proxy (enabled
+in CI).
 
 The React conversation frontend lives in [`../frontend/README.md`](../frontend/README.md).

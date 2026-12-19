@@ -89,6 +89,10 @@ export class FactoryDatabase {
     executionColumns = columns('engineering_executions');
     if (!executionColumns.some(({ name }) => name === 'attempts_json'))
       this.connection.exec("ALTER TABLE engineering_executions ADD COLUMN attempts_json TEXT NOT NULL DEFAULT '[]'");
+    if (!executionColumns.some(({ name }) => name === 'model'))
+      this.connection.exec('ALTER TABLE engineering_executions ADD COLUMN model TEXT');
+    if (!executionColumns.some(({ name }) => name === 'attempt_usage_json'))
+      this.connection.exec('ALTER TABLE engineering_executions ADD COLUMN attempt_usage_json TEXT');
     if (legacyExists) this.restoreLegacyEngineeringExecutions(columns('engineering_executions_legacy').map(({ name }) => name));
     this.connection.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS one_active_engineering_execution ON engineering_executions(mission_id)
@@ -102,7 +106,7 @@ export class FactoryDatabase {
     const id = columns.includes('execution_id') ? 'execution_id' : "'legacy-' || mission_id";
     const attempts = columns.includes('attempts_json') ? 'attempts_json' : "'[]'";
     this.connection.exec(`
-      INSERT OR IGNORE INTO engineering_executions(execution_id,mission_id,status,progress_json,usage_json,verification_json,attempts_json,
+      INSERT INTO engineering_executions(execution_id,mission_id,status,progress_json,usage_json,verification_json,attempts_json,
         repository_url,branch,worktree_path,commit_sha,pull_request_number,pull_request_url,pull_request_title,error,
         attempt,created_at,updated_at,started_at,completed_at)
       SELECT ${id},mission_id,status,progress_json,usage_json,verification_json,${attempts},repository_url,branch,

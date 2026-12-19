@@ -6,6 +6,7 @@ export type EngineeringUsage = {
 };
 export type EngineeringAttempt = {
   attempt: number;
+  model: string | null;
   status: EngineeringStatus;
   usage: EngineeringUsage;
   verification: { command: string; exit_code: number; summary: string }[];
@@ -20,6 +21,7 @@ export type EngineeringExecution = {
   usage: EngineeringUsage;
   verification: { command: string; exit_code: number; summary: string }[];
   attempt_history: EngineeringAttempt[];
+  attempt_usage: EngineeringUsage;
   repository_url: string | null;
   branch: string | null;
   worktree_path: string | null;
@@ -29,6 +31,7 @@ export type EngineeringExecution = {
   pull_request_title: string | null;
   error: string | null;
   attempt: number;
+  model: string | null;
   created_at: string;
   updated_at: string;
   started_at: string | null;

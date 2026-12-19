@@ -1,6 +1,7 @@
 import { lookup } from 'node:dns/promises';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { createConnection, createServer, isIP, type Socket } from 'node:net';
+import { createServer } from 'node:http';
+import { createConnection, isIP, type Socket } from 'node:net';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -25,44 +26,8 @@ async function publicAddress(host: string, localAddresses: Set<string>) {
   return addresses[0].address;
 }
 
-function proxyRequest(socket: Socket, localAddresses: Set<string>) {
-  let header = '';
-  let timer: NodeJS.Timeout;
-  const reject = () => { clearTimeout(timer); socket.end('DENIED\n'); };
-  timer = setTimeout(reject, 10_000);
-  socket.on('error', () => clearTimeout(timer));
-  const onData = (chunk: Buffer) => {
-    header += chunk.toString('utf8');
-    if (header.length > 2048) { socket.off('data', onData); reject(); return; }
-    const newline = header.indexOf('\n');
-    if (newline < 0) return;
-    socket.off('data', onData);
-    clearTimeout(timer);
-    const match = header.slice(0, newline).match(/^CONNECT ([a-z0-9.-]+|(?:\d{1,3}\.){3}\d{1,3}):(\d{1,5})$/i);
-    const port = Number(match?.[2]);
-    if (!match || ![80, 443].includes(port)) { reject(); return; }
-    void publicAddress(match[1], localAddresses).then((address) => {
-      if (!address || socket.destroyed) { reject(); return; }
-      const upstream = createConnection({ host: address, port });
-      const connectTimer = setTimeout(() => upstream.destroy(new Error('Egress connection timed out')), 15_000);
-      upstream.once('error', () => { clearTimeout(connectTimer); reject(); });
-      upstream.once('connect', () => {
-        clearTimeout(connectTimer);
-        const remainder = header.slice(newline + 1);
-        socket.write('OK\n');
-        if (remainder) upstream.write(remainder);
-        socket.pipe(upstream);
-        upstream.pipe(socket);
-      });
-      socket.once('close', () => upstream.destroy());
-    }).catch(reject);
-  };
-  socket.on('data', onData);
-}
-
-/** A per-command Unix-socket egress broker. The sandbox has no host network; only
- * public IPv4 HTTP(S) destinations on ports 80/443 can be reached through it. */
-export async function createEgressBroker() {
+/** A per-command Unix-socket HTTPS CONNECT proxy. No host network is mounted. */
+export async function createEgressBroker(network = true) {
   const localAddresses = new Set(Object.values(networkInterfaces()).flatMap((items) =>
     (items ?? []).filter(({ family }) => family === 'IPv4').map(({ address }) => address)));
   const directory = await mkdtemp(join(tmpdir(), 'factory-egress-'));
@@ -77,16 +42,53 @@ export async function createEgressBroker() {
     writeFile(join(etcPath, 'nsswitch.conf'), 'passwd: files\ngroup: files\nhosts: files\n', { mode: 0o444 }),
     writeFile(join(etcPath, 'resolv.conf'), 'nameserver 127.0.0.1\n', { mode: 0o444 }),
   ]);
-  const server = createServer((socket) => proxyRequest(socket, localAddresses));
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(socketPath, () => { server.off('error', reject); resolve(); });
+  async function cleanup() { await rm(directory, { recursive: true, force: true }); }
+  if (!network) return { socketPath, etcPath, close: cleanup };
+
+  const sockets = new Set<Socket>();
+  const server = createServer({ maxHeaderSize: 4096, headersTimeout: 10_000, requestTimeout: 10_000 },
+    (_request, response) => response.writeHead(403, { Connection: 'close' }).end());
+  server.maxConnections = 64;
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('error', () => socket.destroy());
+    socket.on('close', () => sockets.delete(socket));
+    socket.setTimeout(15_000, () => socket.destroy());
   });
+  server.on('connect', (request, client, head) => {
+    const match = request.url?.match(/^([a-z0-9.-]+):443$/i);
+    const deny = () => { if (!client.destroyed) client.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); };
+    if (!match) { deny(); return; }
+    client.pause();
+    void publicAddress(match[1], localAddresses).then((address) => {
+      if (client.destroyed) return;
+      if (!address) { deny(); return; }
+      const upstream = createConnection({ host: address, port: 443 });
+      upstream.setTimeout(15_000, () => upstream.destroy());
+      upstream.once('error', () => client.destroy());
+      upstream.once('close', () => client.destroy());
+      client.once('close', () => upstream.destroy());
+      upstream.once('connect', () => {
+        upstream.setTimeout(0);
+        (client as Socket).setTimeout(0);
+        client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (head.length) upstream.write(head);
+        client.pipe(upstream).pipe(client);
+      });
+    }).catch(deny);
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, () => { server.off('error', reject); resolve(); });
+    });
+  } catch (error) { await cleanup(); throw error; }
   return {
-    socketPath, etcPath, directory,
+    socketPath, etcPath,
     async close() {
+      for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      await rm(directory, { recursive: true, force: true });
+      await cleanup();
     },
   };
 }

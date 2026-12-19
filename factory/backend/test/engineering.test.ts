@@ -6,34 +6,27 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { createProductOwnerTools, type AgentExecutor, type AgentUsage } from '../src/agent.ts';
-import { isVerificationCommand, parseEngineeringCommand, runCommand } from '../src/command.ts';
-import { createEngineeringTools, isPathInside, usageFromRaw, type EngineeringExecutor, type EngineeringWorkspace, type RepositoryOperations, type VerificationEvidence } from '../src/engineering.ts';
+import { runCommand } from '../src/command.ts';
+import { assertVerificationArgv, createEngineeringTools, isPathInside, usageFromRaw, type EngineeringExecutor, type EngineeringWorkspace, type RepositoryOperations, type VerificationEvidence } from '../src/engineering.ts';
 import { ConversationService, HttpError } from '../src/service.ts';
 import { GitHubRepositoryOperations } from '../src/repository.ts';
 import { createEgressBroker, isPublicIpv4 } from '../src/egress.ts';
 
 const completeUsage: AgentUsage = { requests: 1, input_tokens: 10, cached_input_tokens: 2, output_tokens: 5,
   reasoning_tokens: 1, total_tokens: 15, elapsed_ms: 20, usage_status: 'complete' };
-const passed = [{ command: 'npm test', exit_code: 0, summary: 'All tests passed' }];
+const passed = [{ argv: ['npm', 'test'], command: 'npm test', exit_code: 0, summary: 'All tests passed' }];
 let directory: string;
 before(async () => { directory = await mkdtemp(join(tmpdir(), 'factory-engineering-')); });
 after(async () => { await rm(directory, { recursive: true, force: true }); });
 const delay = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
 
-test('verification classification recognizes package manager options without restricting sandboxed commands', () => {
-  assert.deepEqual(parseEngineeringCommand(`npm --prefix 'factory/backend' run typecheck`), ['npm', '--prefix', 'factory/backend', 'run', 'typecheck']);
-  assert.equal(isVerificationCommand(['npm', 'run', 'test']), true);
-  assert.equal(isVerificationCommand(['npm', 'run', 'typecheck']), true);
-  assert.equal(isVerificationCommand(parseEngineeringCommand('npm --prefix factory/backend test')), true);
-  assert.equal(isVerificationCommand(parseEngineeringCommand('pnpm -C factory/backend test')), true);
-  assert.equal(isVerificationCommand(parseEngineeringCommand('npm --version test')), false);
-  assert.equal(isVerificationCommand(parseEngineeringCommand('npx test')), false);
-  assert.equal(isVerificationCommand(['ls', '-la']), false);
-  assert.equal(isVerificationCommand(['git', 'status']), false);
-  assert.deepEqual(parseEngineeringCommand("g''it status"), ['git', 'status']);
-  assert.throws(() => parseEngineeringCommand('npm test; gh pr merge 42'), /single command/i);
-  assert.throws(() => parseEngineeringCommand('npm test\ngh pr merge 42'), /single command/i);
-  assert.equal(isVerificationCommand(parseEngineeringCommand('grep -n -C 3 needle src/value.ts')), false);
+test('verification accepts explicit check argv, not shell snippets or inspection', () => {
+  assert.doesNotThrow(() => assertVerificationArgv(['npm', '--prefix', 'factory/backend', 'run', 'typecheck']));
+  assert.doesNotThrow(() => assertVerificationArgv(['pnpm', '-C', 'factory/backend', 'test']));
+  assert.doesNotThrow(() => assertVerificationArgv(['python3', '-m', 'pytest']));
+  for (const argv of [['ls', '-la'], ['npm', '--version', 'test'], ['npm', 'view', 'test'],
+    ['npm', 'test\ntrue'], ['/bin/sh', '-c', 'npm test; true'], ['npm', 'test', '--if-present']])
+    assert.throws(() => assertVerificationArgv(argv), /actual test, build/);
 });
 
 test('isolated egress refuses loopback and private host services', async () => {
@@ -50,9 +43,9 @@ test('isolated egress refuses loopback and private host services', async () => {
       socket.on('data', (chunk) => { output += chunk.toString(); });
       socket.on('error', reject);
       socket.on('close', () => resolve(output));
-      socket.on('connect', () => socket.write('CONNECT 127.0.0.1:3000\n'));
+      socket.on('connect', () => socket.write('CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n'));
     });
-    assert.equal(denied, 'DENIED\n');
+    assert.match(denied, /^HTTP\/1.1 403/);
   } finally { await broker.close(); }
 });
 
@@ -106,7 +99,7 @@ test('isolated command runner hides Git metadata and confines symlinks, credenti
     const port = (hostService.address() as { port: number }).port;
     const hostAccess = await runCommand(`node -e "require('node:net').connect(${port},'127.0.0.1').on('connect',()=>{console.log('host-service');process.exit(0)}).on('error',()=>process.exit(3))"`,
       { cwd: root, timeoutMs: 10_000 });
-    assert.ok(hostAccess.exitCode === 3 || (hostAccess.exitCode === 126 && /loopback capability/.test(hostAccess.stderr)));
+    assert.equal(hostAccess.exitCode, 3, hostAccess.stderr);
     assert.doesNotMatch(hostAccess.stdout, /host-service-secret|host-service/);
   } finally { await new Promise<void>((resolve) => hostService.close(() => resolve())); }
   const escape = await isolated('cat outside-link');
@@ -135,6 +128,19 @@ test('streamed response_done raw usage accumulates snake_case token details', ()
   assert.deepEqual({ requests: usage.requests, input_tokens: usage.input_tokens, cached_input_tokens: usage.cached_input_tokens,
     output_tokens: usage.output_tokens, reasoning_tokens: usage.reasoning_tokens, total_tokens: usage.total_tokens },
   { requests: 1, input_tokens: 100, cached_input_tokens: 5, output_tokens: 30, reasoning_tokens: 7, total_tokens: 130 });
+});
+
+test('the engineering namespace installs a public dependency in a clean workspace', async (context) => {
+  if (process.env.FACTORY_TEST_REGISTRY !== '1') { context.skip('enable external registry smoke with FACTORY_TEST_REGISTRY=1'); return; }
+  const root = join(directory, 'registry-smoke');
+  await mkdir(root);
+  await writeFile(join(root, '.git'), '');
+  const install = await runCommand(['npm', 'install', '--no-save', '--ignore-scripts', '--no-audit',
+    '--registry=https://registry.npmjs.org', '--fetch-retries=0', 'zod@4.6.7'], { cwd: root, timeoutMs: 60_000 });
+  assert.equal(install.exitCode, 0, install.stderr || install.error);
+  const requireDependency = await runCommand(['node', '-e', 'require("zod").z.string().parse("ok")'],
+    { cwd: root, timeoutMs: 10_000, network: false });
+  assert.equal(requireDependency.exitCode, 0, requireDependency.stderr || requireDependency.error);
 });
 
 function readyMission(service: ConversationService, title: string) {
@@ -286,7 +292,7 @@ test('failed executions retain incremental usage and resume on the same worktree
   const calls: { prepared: Partial<EngineeringWorkspace>[] } = { prepared: [] };
   const repository = fakeRepository(directory, calls);
   let attempt = 0;
-  const executor: EngineeringExecutor = { async run(_mission, _workspace, _progress, usage, verification) {
+  const executor: EngineeringExecutor = { get model() { return `engineering-model-${attempt + 1}`; }, async run(_mission, _workspace, _progress, usage, verification) {
     attempt++;
     usage({ ...completeUsage, requests: 2, total_tokens: 31, usage_status: 'partial' });
     if (attempt !== 2) verification([{ command: 'npm test', exit_code: attempt < 3 ? 1 : 0, summary: attempt < 3 ? `Attempt ${attempt} test failure` : 'Tests pass after fix' }]);
@@ -298,6 +304,7 @@ test('failed executions retain incremental usage and resume on the same worktree
     const mission = readyMission(service, 'Recovery');
     service.commissionMission(mission.id);
     const failed = await waitFor(service, mission.id, ['failed']);
+    assert.equal(failed.model, 'engineering-model-1');
     assert.equal(failed.usage.total_tokens, 31);
     assert.equal(failed.verification[0].exit_code, 1);
     service.commissionMission(mission.id);
@@ -307,6 +314,8 @@ test('failed executions retain incremental usage and resume on the same worktree
     service.commissionMission(mission.id);
     const done = await waitFor(service, mission.id, ['completed']);
     assert.equal(done.attempt, 3);
+    assert.equal(done.model, 'engineering-model-3');
+    assert.deepEqual(done.attempt_history.map(({ model }) => model), ['engineering-model-1', 'engineering-model-2']);
     assert.equal(done.usage.total_tokens, 93);
     assert.equal(done.attempt_history.length, 2);
     assert.equal(done.attempt_history[0].status, 'failed');
@@ -412,9 +421,11 @@ test('GitHub repository operations create isolated mission worktrees without cha
 
   const verificationRuns: string[] = [];
   let alterDuringVerification = false;
+  let checkStarted: (() => void) | undefined;
   const operations = new GitHubRepositoryOperations({ repositoryPath: checkout, worktreeRoot: worktrees, gitRemoteUrl: remote,
     commandRunner: async (command, options) => {
-      verificationRuns.push(command);
+      verificationRuns.push(Array.isArray(command) ? command.join(' ') : command);
+      checkStarted?.();
       const checked = await runCommand(command, { ...options, network: false });
       if (alterDuringVerification) await writeFile(join(options.cwd, 'implementation.txt'), 'changed after check\n');
       return checked;
@@ -468,7 +479,7 @@ test('GitHub repository operations create isolated mission worktrees without cha
     const gh = join(bin, 'gh');
     const ghScript = `#!/bin/sh
 if [ "$1 $2" = "pr list" ]; then
-  if [ -f "$TEST_GH_PR_FILE" ]; then printf '[{"number":42,"url":"https://github.com/example/repo/pull/42","title":"Mission PR","state":"OPEN","headRefName":"%s","baseRefName":"main"}]\\n' "$TEST_GH_HEAD"; else echo '[]'; fi
+  if [ -f "$TEST_GH_PR_FILE" ]; then printf '[{"number":42,"url":"https://github.com/example/repo/pull/42","title":"Mission PR","state":"OPEN","headRefName":"%s","baseRefName":"main","isCrossRepository":false}]\\n' "$TEST_GH_HEAD"; else echo '[]'; fi
   exit 0
 fi
 if [ "$1 $2" = "api graphql" ]; then
@@ -487,7 +498,7 @@ if [ "$1 $2" = "api graphql" ]; then
   exit 0
 fi
 if [ "$1 $2" = "pr view" ]; then
-  if [ "$3" = "42" ]; then printf '{"number":42,"url":"https://github.com/example/repo/pull/42","title":"Mission PR","headRefName":"%s","baseRefName":"main","state":"%s"}\n' "$TEST_GH_HEAD" "$TEST_GH_STATE"; exit 0; fi
+  if [ "$3" = "42" ]; then printf '{"number":42,"url":"https://github.com/example/repo/pull/42","title":"Mission PR","headRefName":"%s","baseRefName":"main","isCrossRepository":false,"state":"%s"}\n' "$TEST_GH_HEAD" "$TEST_GH_STATE"; exit 0; fi
   if [ -f "$TEST_GH_PR_FILE" ]; then echo '{"number":42,"url":"https://github.com/example/repo/pull/42","title":"Mission PR"}'; exit 0; fi
   exit 1
 fi
@@ -514,11 +525,13 @@ exit 2
     try {
       const updates: Record<string, unknown>[] = [];
       const result = await operations.publish(firstMission, first,
-        { summary: 'Implemented the mission.', verification: [{ command: 'npm test', exit_code: 0, summary: 'Passed' }], finished: true },
+        { summary: 'Implemented the mission.', verification: passed, finished: true },
         (reference) => updates.push(reference));
       assert.deepEqual(verificationRuns, ['npm test']);
       assert.equal(result.pullRequestUrl, 'https://github.com/example/repo/pull/42');
-      assert.equal(updates[0].commit_sha, result.commitSha);
+      assert.equal(updates.find((update) => update.commit_sha)?.commit_sha, result.commitSha);
+      const finalChecks = updates.filter((update) => update.verification).at(-1)?.verification as VerificationEvidence[];
+      assert.equal(finalChecks[0].commit_sha, result.commitSha);
       assert.equal(updates.at(-1)?.pull_request_number, 42);
       await assert.rejects(readFile(process.env.TEST_HOOK_MARKER!));
       const feedback = await operations.reviewFeedback(firstMission, { ...first, pullRequestNumber: 42 });
@@ -541,9 +554,31 @@ exit 2
         { summary: 'Must not publish mutation during verification.', verification: passed, finished: true }), /changed while verification/i);
       alterDuringVerification = false;
       assert.equal(execFileSync('git', ['--git-dir', remote, 'rev-parse', `refs/heads/${first.branch}`], { encoding: 'utf8' }).trim(), publishedBeforeMutation);
+      const cancel = new AbortController();
+      checkStarted = () => cancel.abort();
+      await assert.rejects(operations.publish(firstMission, first,
+        { summary: 'Cancel during check.', verification: passed, finished: true }, undefined, cancel.signal), /Verification failed/);
+      checkStarted = undefined;
+      assert.equal(execFileSync('git', ['--git-dir', remote, 'rev-parse', `refs/heads/${first.branch}`], { encoding: 'utf8' }).trim(), publishedBeforeMutation);
+
+      // A green check in the mutable workspace is insufficient. The ignored
+      // artifact must be recreated by explicit setup of the candidate snapshot.
+      await writeFile(join(first.worktreePath, '.gitignore'), 'generated.txt\n');
+      await writeFile(join(first.worktreePath, 'generated.txt'), 'generated');
+      await writeFile(join(first.worktreePath, 'test', 'generated.test.js'),
+        "require('node:assert/strict').equal(require('node:fs').readFileSync('generated.txt', 'utf8'), 'generated')\n");
+      assert.equal((await runCommand(['npm', 'test'], { cwd: first.worktreePath, network: false, timeoutMs: 10_000 })).exitCode, 0);
+      await assert.rejects(operations.publish(firstMission, first,
+        { summary: 'Cannot use ignored artifacts.', verification: passed, finished: true }), /publication snapshot/);
+      const setup = [['node', '-e', `require('node:fs').writeFileSync('generated.txt', 'generated')`]];
+      const withSetup = await operations.publish(firstMission, first,
+        { summary: 'Reproducible setup.', verification: passed, finished: true, setup });
+      assert.notEqual(withSetup.commitSha, publishedBeforeMutation);
+      await rm(join(first.worktreePath, 'test', 'generated.test.js'));
       await writeFile(join(first.worktreePath, 'implementation.txt'),
         execFileSync('git', ['show', 'HEAD:implementation.txt'], { cwd: first.worktreePath, encoding: 'utf8' }));
       const recoveredPrWorkspace = { ...first, pullRequestNumber: undefined, pullRequestUrl: undefined };
+      assert.equal((await operations.prepare(firstMission, recoveredPrWorkspace)).pullRequestNumber, 42);
       await writeFile(join(first.worktreePath, 'recovered-pr.txt'), 'recover the saved PR reference\n', 'utf8');
       const recoveredPr = await operations.publish(firstMission, recoveredPrWorkspace,
         { summary: 'Recover PR after lost response.', verification: passed, finished: true });

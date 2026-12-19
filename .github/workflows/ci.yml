@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Install engineering isolation runtime
-        run: sudo apt-get update && sudo apt-get install --yes bubblewrap iproute2
+        run: sudo apt-get update && sudo apt-get install --yes bubblewrap
       - uses: actions/setup-node@v5
         with:
           node-version: 22
@@ -24,6 +24,8 @@ jobs:
         working-directory: factory/backend
       - run: npm test
         working-directory: factory/backend
+        env:
+          FACTORY_TEST_REGISTRY: '1'
       - run: npm ci
         working-directory: factory/frontend
       - run: npm run build

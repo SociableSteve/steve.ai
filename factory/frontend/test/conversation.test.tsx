@@ -1304,8 +1304,8 @@ describe('conversation workspace', () => {
       updated_at: '2025-01-02',
       engineering_execution: {
         mission_id: 'mission-1', status: 'completed', progress: [{ at: '2025-01-02', message: 'Implementation complete' }],
-        usage: { ...totals, requests: 2, usage_status: 'complete' },
-        verification: [{ command: 'npm test', exit_code: 0, summary: '32 tests passed' }],
+        usage: { ...totals, requests: 2, usage_status: 'complete' }, model: 'engineering-model-1',
+        verification: [{ command: 'npm test', exit_code: 0, summary: '32 tests passed', commit_sha: '0123456789abcdef' }],
         repository_url: 'https://github.com/example/repo', branch: 'factory/mission/mission-1',
         worktree_path: '/tmp/worktree', commit_sha: '0123456789abcdef', pull_request_number: 42,
         pull_request_url: 'https://github.com/example/repo/pull/42', pull_request_title: 'Implement search',
@@ -1334,6 +1334,8 @@ describe('conversation workspace', () => {
     expect(screen.getByRole('article', { name: 'Mission detail' })).toHaveTextContent('Ready for engineering');
     expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('PR open');
     expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('18 tokens');
+    expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('engineering-model-1');
+    expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('Candidate 0123456789ab');
     expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('Implementation complete');
     expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('32 tests passed');
     expect(screen.getByRole('link', { name: /Pull request #42/ })).toHaveAttribute('href', 'https://github.com/example/repo/pull/42');

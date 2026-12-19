@@ -25,8 +25,9 @@ type EngineeringExecution = {
   status: 'queued' | 'preparing' | 'implementing' | 'verifying' | 'publishing' | 'completed' | 'failed' | 'budget_exhausted';
   progress: { at: string; message: string }[];
   usage: Usage & { requests: number; usage_status: 'complete' | 'partial' };
-  verification: { command: string; exit_code: number; summary: string }[];
-  attempt_history: { attempt: number; status: EngineeringExecution['status']; usage: Usage; verification: { command: string; exit_code: number; summary: string }[]; outcome: string }[];
+  verification: { command: string; exit_code: number; summary: string; commit_sha?: string }[];
+  model?: string | null;
+  attempt_history: { model?: string | null; attempt: number; status: EngineeringExecution['status']; usage: Usage; verification: { command: string; exit_code: number; summary: string }[]; outcome: string }[];
   repository_url: string | null;
   branch: string | null;
   worktree_path: string | null;
@@ -1371,6 +1372,7 @@ function EngineeringDetails({ execution, history, cumulativeUsage }: {
       {execution.error && <p className="engineering-error" role="status">{execution.error}</p>}
       <dl className="engineering-meta">
         <div><dt>Attempt</dt><dd>{execution.attempt}</dd></div>
+        {execution.model && <div><dt>Model</dt><dd>{execution.model}</dd></div>}
         <div><dt>Execution usage</dt><dd>{number(usage.total_tokens)} tokens · {usage.usage_status}</dd></div>
         {cumulativeUsage && <div><dt>Mission total</dt><dd>{number(cumulativeUsage.total_tokens)} tokens · {cumulativeUsage.usage_status}</dd></div>}
         <div><dt>Requests</dt><dd>{number(usage.requests)}</dd></div>
@@ -1385,17 +1387,17 @@ function EngineeringDetails({ execution, history, cumulativeUsage }: {
         {execution.progress.slice(-8).map((item, index) => <li key={`${item.at}-${index}`}><span>{item.message}</span><time>{new Date(item.at).toLocaleTimeString()}</time></li>)}
       </ol></div>}
       {execution.verification.length > 0 && <div className="engineering-progress"><h4>Verification evidence</h4><ul className="verification-list">
-        {execution.verification.map((item, index) => <li key={`${item.command}-${index}`}><strong className={item.exit_code === 0 ? 'verification-pass' : 'verification-fail'}>{item.exit_code === 0 ? 'PASS' : `FAIL (${item.exit_code})`}</strong><code>{item.command}</code><p>{item.summary}</p></li>)}
+        {execution.verification.map((item, index) => <li key={`${item.command}-${index}`}><strong className={item.exit_code === 0 ? 'verification-pass' : 'verification-fail'}>{item.exit_code === 0 ? 'PASS' : `FAIL (${item.exit_code})`}</strong><code>{item.command}</code>{item.commit_sha && <small>Candidate {item.commit_sha.slice(0, 12)}</small>}<p>{item.summary}</p></li>)}
       </ul></div>}
       {(execution.attempt_history ?? []).length > 0 && <details className="engineering-progress"><summary>Earlier attempt evidence ({execution.attempt_history.length})</summary>
         <ol>{(execution.attempt_history ?? []).map((attempt) => <li key={attempt.attempt}>
-          <strong>Attempt {attempt.attempt}: {executionLabel(attempt.status)}</strong> · {number(attempt.usage.total_tokens)} tokens · {attempt.outcome}
+          <strong>Attempt {attempt.attempt}: {executionLabel(attempt.status)}</strong>{attempt.model && ` · ${attempt.model}`} · {number(attempt.usage.total_tokens)} tokens · {attempt.outcome}
           {attempt.verification.map((check, index) => <p key={`${attempt.attempt}-${index}`}>{check.exit_code === 0 ? 'PASS' : `FAIL (${check.exit_code})`} <code>{check.command}</code> — {check.summary}</p>)}
         </li>)}</ol>
       </details>}
       {history.length > 1 && <details className="engineering-progress"><summary>Execution history ({history.length})</summary>
         <ol>{history.slice(0, -1).map((item) => <li key={item.execution_id}>
-          <strong>Execution {item.attempt}: {executionLabel(item.status)}</strong> · {number(item.usage.total_tokens)} tokens · {item.verification.length} checks
+          <strong>Execution {item.execution_id.slice(0, 8)}: {executionLabel(item.status)}</strong>{item.model && ` · ${item.model}`} · {number(item.usage.total_tokens)} tokens · {item.verification.length} checks
           {item.error && <p>{item.error}</p>}
           {item.verification.map((check, index) => <p key={`${item.execution_id}-${index}`}>{check.exit_code === 0 ? 'PASS' : `FAIL (${check.exit_code})`} <code>{check.command}</code> — {check.summary}</p>)}
         </li>)}</ol>

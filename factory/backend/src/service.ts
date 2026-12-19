@@ -25,6 +25,7 @@ export class HttpError extends Error {
 }
 
 type ActiveExecution = { controller: AbortController; task: Promise<void> };
+const engineeringUsageKeys = ['requests', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens', 'elapsed_ms'] as const;
 const emptyEngineeringUsage: EngineeringUsage = { requests: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0,
   reasoning_tokens: 0, total_tokens: 0, elapsed_ms: 0, usage_status: 'partial' };
 
@@ -133,7 +134,7 @@ export class ConversationService implements MissionOperations {
       { execution_id: string; mission_id: string; status: EngineeringExecution['status']; progress_json: string; usage_json: string; verification_json: string; attempts_json: string;
         repository_url: string | null; branch: string | null; worktree_path: string | null; commit_sha: string | null;
         pull_request_number: number | null; pull_request_url: string | null; pull_request_title: string | null; error: string | null;
-        attempt: number; created_at: string; updated_at: string; started_at: string | null; completed_at: string | null } | undefined;
+        attempt: number; model: string | null; attempt_usage_json: string | null; created_at: string; updated_at: string; started_at: string | null; completed_at: string | null } | undefined;
     if (!row) return null;
     return this.mapEngineeringExecution(row);
   }
@@ -143,19 +144,26 @@ export class ConversationService implements MissionOperations {
       { execution_id: string; mission_id: string; status: EngineeringExecution['status']; progress_json: string; usage_json: string; verification_json: string; attempts_json: string;
         repository_url: string | null; branch: string | null; worktree_path: string | null; commit_sha: string | null;
         pull_request_number: number | null; pull_request_url: string | null; pull_request_title: string | null; error: string | null;
-        attempt: number; created_at: string; updated_at: string; started_at: string | null; completed_at: string | null }[])
+        attempt: number; model: string | null; attempt_usage_json: string | null; created_at: string; updated_at: string; started_at: string | null; completed_at: string | null }[])
       .map((row) => this.mapEngineeringExecution(row));
   }
 
   private mapEngineeringExecution(row: { execution_id: string; mission_id: string; status: EngineeringExecution['status']; progress_json: string; usage_json: string; verification_json: string; attempts_json: string;
     repository_url: string | null; branch: string | null; worktree_path: string | null; commit_sha: string | null;
     pull_request_number: number | null; pull_request_url: string | null; pull_request_title: string | null; error: string | null;
-    attempt: number; created_at: string; updated_at: string; started_at: string | null; completed_at: string | null }): EngineeringExecution {
+    attempt: number; model: string | null; attempt_usage_json: string | null; created_at: string; updated_at: string; started_at: string | null; completed_at: string | null }): EngineeringExecution {
+    const usage = { ...emptyEngineeringUsage, ...JSON.parse(row.usage_json) as Partial<EngineeringUsage> };
+    const history = JSON.parse(row.attempts_json) as EngineeringExecution['attempt_history'];
+    const attemptUsage: EngineeringUsage = row.attempt_usage_json ? { ...emptyEngineeringUsage, ...JSON.parse(row.attempt_usage_json) } : { ...usage };
+    if (!row.attempt_usage_json) {
+      for (const entry of history) for (const key of engineeringUsageKeys)
+        attemptUsage[key] = Math.max(0, attemptUsage[key] - entry.usage[key]);
+    }
     return { execution_id: row.execution_id, mission_id: row.mission_id, status: row.status,
       progress: JSON.parse(row.progress_json) as EngineeringExecution['progress'],
-      usage: { ...emptyEngineeringUsage, ...JSON.parse(row.usage_json) as Partial<EngineeringUsage> },
+      usage, attempt_usage: attemptUsage, model: row.model,
       verification: JSON.parse(row.verification_json) as VerificationEvidence[], repository_url: row.repository_url,
-      attempt_history: JSON.parse(row.attempts_json) as EngineeringExecution['attempt_history'],
+      attempt_history: history,
       branch: row.branch, worktree_path: row.worktree_path, commit_sha: row.commit_sha,
       pull_request_number: row.pull_request_number, pull_request_url: row.pull_request_url,
       pull_request_title: row.pull_request_title, error: row.error, attempt: row.attempt,
@@ -165,7 +173,7 @@ export class ConversationService implements MissionOperations {
   private engineeringUsage(missionId: string): EngineeringUsage {
     const totals: EngineeringUsage = { ...emptyEngineeringUsage, usage_status: 'complete' };
     for (const execution of this.getEngineeringExecutions(missionId)) {
-      for (const key of ['requests', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens', 'elapsed_ms'] as const)
+      for (const key of engineeringUsageKeys)
         totals[key] += execution.usage[key];
       if (execution.usage.usage_status === 'partial') totals.usage_status = 'partial';
     }
@@ -186,6 +194,7 @@ export class ConversationService implements MissionOperations {
       throw new HttpError(503, 'Engineering is not configured; set FACTORY_REPOSITORY_PATH and GitHub CLI authentication');
     const mission = this.getMission(id);
     if (mission.status !== 'ready') throw new HttpError(409, 'Only ready missions can be commissioned');
+    if (this.activeEngineering.has(id)) throw new HttpError(409, 'Mission already has an active engineering execution');
     const previous = this.getEngineeringExecution(id);
     if (remediation && (!previous || previous.status !== 'completed' || !previous.pull_request_number))
       throw new HttpError(409, 'Review remediation requires a completed execution with an existing pull request');
@@ -202,17 +211,10 @@ export class ConversationService implements MissionOperations {
           .run(executionId, id, JSON.stringify(progress), JSON.stringify(emptyEngineeringUsage), '[]', previous!.repository_url, previous!.branch,
             previous!.worktree_path, previous!.commit_sha, previous!.pull_request_number, previous!.pull_request_url, previous!.pull_request_title, timestamp, timestamp);
       } else if (previous) {
-        const earlier = previous.attempt_history.reduce((sum, entry) => {
-          for (const key of ['requests', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens', 'elapsed_ms'] as const)
-            sum[key] += entry.usage[key];
-          return sum;
-        }, { requests: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_tokens: 0, total_tokens: 0, elapsed_ms: 0 });
-        const attemptUsage: EngineeringUsage = { ...previous.usage };
-        for (const key of Object.keys(earlier) as (keyof typeof earlier)[]) attemptUsage[key] = Math.max(0, previous.usage[key] - earlier[key]);
         const attemptHistory = [...previous.attempt_history, { attempt: previous.attempt, status: previous.status,
-          usage: attemptUsage, verification: previous.verification, outcome: previous.error ?? previous.status,
+          model: previous.model, usage: previous.attempt_usage, verification: previous.verification, outcome: previous.error ?? previous.status,
           completed_at: previous.completed_at }];
-        this.database.connection.prepare("UPDATE engineering_executions SET status='queued', progress_json=?, attempts_json=?, verification_json='[]', error=NULL, attempt=attempt+1, updated_at=?, started_at=NULL, completed_at=NULL WHERE execution_id=? AND status IN ('failed','budget_exhausted')")
+        this.database.connection.prepare("UPDATE engineering_executions SET status='queued', progress_json=?, attempts_json=?, verification_json='[]', attempt_usage_json='{}', model=NULL, error=NULL, attempt=attempt+1, updated_at=?, started_at=NULL, completed_at=NULL WHERE execution_id=? AND status IN ('failed','budget_exhausted')")
           .run(JSON.stringify(progress), JSON.stringify(attemptHistory), timestamp, executionId);
       } else {
         this.database.connection.prepare("INSERT INTO engineering_executions(execution_id,mission_id,status,progress_json,usage_json,verification_json,attempt,created_at,updated_at) VALUES (?,?,'queued',?,?,?,1,?,?)")
@@ -255,10 +257,10 @@ export class ConversationService implements MissionOperations {
     const row = this.getEngineeringExecution(missionId);
     if (!row) return;
     const next = { ...row, ...changes, updated_at: now() };
-    this.database.connection.prepare('UPDATE engineering_executions SET status=?,progress_json=?,usage_json=?,verification_json=?,repository_url=?,branch=?,worktree_path=?,commit_sha=?,pull_request_number=?,pull_request_url=?,pull_request_title=?,error=?,attempt=?,updated_at=?,started_at=?,completed_at=? WHERE execution_id=?')
+    this.database.connection.prepare('UPDATE engineering_executions SET status=?,progress_json=?,usage_json=?,verification_json=?,repository_url=?,branch=?,worktree_path=?,commit_sha=?,pull_request_number=?,pull_request_url=?,pull_request_title=?,error=?,attempt=?,model=?,attempt_usage_json=?,updated_at=?,started_at=?,completed_at=? WHERE execution_id=?')
       .run(next.status, JSON.stringify(next.progress), JSON.stringify(next.usage), JSON.stringify(next.verification), next.repository_url,
         next.branch, next.worktree_path, next.commit_sha, next.pull_request_number, next.pull_request_url, next.pull_request_title,
-        next.error, next.attempt, next.updated_at, next.started_at, next.completed_at, next.execution_id);
+        next.error, next.attempt, next.model, JSON.stringify(next.attempt_usage), next.updated_at, next.started_at, next.completed_at, next.execution_id);
   }
 
   private addEngineeringProgress(missionId: string, message: string) {
@@ -273,6 +275,7 @@ export class ConversationService implements MissionOperations {
     const mission = this.getMission(missionId);
     const usageAtStart = execution.usage;
     let budgetExhausted = false;
+    let collectingUsage = false;
     const controller = new AbortController();
     const abort = () => controller.abort();
     if (signal.aborted) return;
@@ -283,13 +286,17 @@ export class ConversationService implements MissionOperations {
         branch: execution.branch ?? undefined, worktreePath: execution.worktree_path ?? undefined,
         pullRequestNumber: execution.pull_request_number ?? undefined, pullRequestUrl: execution.pull_request_url ?? undefined }, controller.signal);
       if (controller.signal.aborted) return;
-      if (execution.pull_request_number) {
+      this.updateEngineering(missionId, { status: 'implementing', repository_url: workspace.repositoryUrl,
+        branch: workspace.branch, worktree_path: workspace.worktreePath,
+        pull_request_number: workspace.pullRequestNumber ?? execution.pull_request_number,
+        pull_request_url: workspace.pullRequestUrl ?? execution.pull_request_url });
+      if (workspace.pullRequestNumber) {
         workspace.reviewFeedback = await repository.reviewFeedback(mission, workspace, controller.signal);
         if (controller.signal.aborted) return;
-        this.addEngineeringProgress(missionId, `Loaded outstanding review feedback for pull request #${execution.pull_request_number}.`);
+        this.addEngineeringProgress(missionId, `Loaded outstanding review feedback for pull request #${workspace.pullRequestNumber}.`);
       }
-      this.updateEngineering(missionId, { status: 'implementing', repository_url: workspace.repositoryUrl,
-        branch: workspace.branch, worktree_path: workspace.worktreePath });
+      this.updateEngineering(missionId, { model: executor.model ?? null });
+      collectingUsage = true;
       this.addEngineeringProgress(missionId, `Prepared isolated worktree on ${workspace.branch}.`);
       const result = await executor.run(mission, workspace,
         (message) => { if (!controller.signal.aborted) this.addEngineeringProgress(missionId, message); },
@@ -302,7 +309,7 @@ export class ConversationService implements MissionOperations {
             reasoning_tokens: usageAtStart.reasoning_tokens + usage.reasoning_tokens,
             total_tokens: usageAtStart.total_tokens + usage.total_tokens, elapsed_ms: usageAtStart.elapsed_ms + usage.elapsed_ms,
             usage_status: (execution.attempt > 1 && usageAtStart.usage_status === 'partial') || usage.usage_status === 'partial' ? 'partial' : 'complete' };
-          this.updateEngineering(missionId, { usage: combined });
+          this.updateEngineering(missionId, { usage: combined, attempt_usage: usage });
           // The configured budget applies to one execution attempt. Keep cumulative
           // usage for mission accounting, but allow a resumed attempt a fresh budget.
           if (usage.total_tokens >= this.engineeringMaxTokens) { budgetExhausted = true; controller.abort(); }
@@ -317,6 +324,7 @@ export class ConversationService implements MissionOperations {
           this.updateEngineering(missionId, { verification: merged });
         },
         controller.signal);
+      collectingUsage = false;
       if (budgetExhausted) throw new Error(`Engineering token budget exhausted (${this.engineeringMaxTokens} tokens)`);
       if (controller.signal.aborted) return;
       if (!result.finished) throw new Error('Engineering agent did not complete finish_engineering; worktree is preserved for recovery');
@@ -324,10 +332,10 @@ export class ConversationService implements MissionOperations {
       this.updateEngineering(missionId, { status: 'verifying', verification: result.verification });
       if (result.verification.some(({ exit_code }) => exit_code !== 0)) throw new Error('One or more verification commands failed');
       if (controller.signal.aborted) return;
-      this.updateEngineering(missionId, { status: 'publishing' });
-      this.addEngineeringProgress(missionId, 'Verification complete; preparing commit and pull request.');
+      this.addEngineeringProgress(missionId, 'Checking a clean publication snapshot before pushing.');
       const published = await repository.publish(mission, workspace, result,
-        (references) => { if (!controller.signal.aborted) this.updateEngineering(missionId, references); }, controller.signal);
+        (references) => { if (!controller.signal.aborted) this.updateEngineering(missionId,
+          references.commit_sha ? { ...references, status: 'publishing' } : references); }, controller.signal);
       if (controller.signal.aborted) return;
       this.updateEngineering(missionId, { status: 'completed', commit_sha: published.commitSha,
         pull_request_number: published.pullRequestNumber, pull_request_url: published.pullRequestUrl,
@@ -338,9 +346,11 @@ export class ConversationService implements MissionOperations {
       const message = error instanceof Error ? error.message : String(error);
       const current = this.getEngineeringExecution(missionId)!;
       this.updateEngineering(missionId, { status: budgetExhausted ? 'budget_exhausted' : 'failed', error: message,
-        completed_at: now(), usage: { ...current.usage, usage_status: 'partial' } });
+        completed_at: now(), ...(collectingUsage || budgetExhausted ? { usage: { ...current.usage, usage_status: 'partial' },
+          attempt_usage: { ...current.attempt_usage, usage_status: 'partial' } } : {}) });
       this.addEngineeringProgress(missionId, `${budgetExhausted ? 'Budget exhausted' : 'Execution failed'}: ${message}. Worktree and branch are preserved for recovery.`);
     } finally {
+      controller.abort(); // Ignore late executor callbacks, including across retries.
       signal.removeEventListener('abort', abort);
     }
   }
