@@ -1,4 +1,4 @@
-# AI-native software factory — Phase 1 backend
+# AI-native software factory — API backend
 
 This is a standalone conversational API application. It is intentionally separate
 from the repository-root `src/` CLI bootstrapper: this package has its own
@@ -38,7 +38,7 @@ API; deploy it only in a trusted environment.
 | `POST /conversations` | Create a conversation; returns `201 { conversation }`. |
 | `GET /conversations` | List conversations with message counts. |
 | `GET /conversations/:conversationId` | Retrieve conversation metadata. |
-| `GET /conversations/:conversationId/messages` | Retrieve persisted user and assistant messages in order, including any partial response. |
+| `GET /conversations/:conversationId/messages` | Retrieve persisted user and assistant messages in order, including any partial response and each message's `last_event_id` cursor for exactly-once stream recovery. |
 | `POST /conversations/:conversationId/messages` | Submit `{ "content": "..." }`; returns `202 { turn }` immediately. A second queued/running turn in the same conversation returns `409`. |
 | `GET /conversations/:conversationId/turns/:turnId` | Retrieve status, model, error and per-turn usage. Status is `queued`, `running`, `completed`, `failed` or `interrupted`. |
 | `GET /conversations/:conversationId/usage` | Retrieve aggregated per-conversation resource usage, models used, and completeness status. |
@@ -88,6 +88,6 @@ Errors use `{ "error": "..." }`; common statuses are `400` for invalid input,
 Execution state is in memory only for the lifetime of the process; no distributed
 queue, worker service, or persistent agent session is used.
 
-The repository reserves `factory/frontend/` for a future UI. No frontend,
-engineering agents, tool access, delegation, orchestration, authentication, or
-repository access is included in this phase.
+The React conversation frontend lives in [`../frontend/README.md`](../frontend/README.md).
+No engineering agents, tool access, delegation, orchestration, authentication,
+or repository access is included.

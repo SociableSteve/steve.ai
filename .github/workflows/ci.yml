@@ -22,3 +22,9 @@ jobs:
         working-directory: factory/backend
       - run: npm test
         working-directory: factory/backend
+      - run: npm ci
+        working-directory: factory/frontend
+      - run: npm run build
+        working-directory: factory/frontend
+      - run: npm test
+        working-directory: factory/frontend

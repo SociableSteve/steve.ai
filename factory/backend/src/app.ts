@@ -61,6 +61,7 @@ export function createApp(service: ConversationService) {
 
   app.get<{ Params: { conversationId: string } }>('/conversations/:conversationId/messages', async (request) => ({
     messages: service.getMessages(request.params.conversationId),
+    turns: service.getTurns(request.params.conversationId),
   }));
 
   app.post<{ Params: { conversationId: string }; Body: { content: string } }>(
@@ -78,7 +79,10 @@ export function createApp(service: ConversationService) {
     async (request, reply) => {
       const content = request.body.content.trim();
       if (!content) return reply.code(400).send({ error: 'Message content must not be empty' });
-      const turn = service.submitMessage(request.params.conversationId, content);
+      const keyHeader = request.headers['idempotency-key'];
+      if (Array.isArray(keyHeader) || (keyHeader && keyHeader.length > 128))
+        return reply.code(400).send({ error: 'Idempotency key must be a single value of at most 128 characters' });
+      const turn = service.submitMessage(request.params.conversationId, content, keyHeader);
       return reply.code(202).send({ turn });
     },
   );

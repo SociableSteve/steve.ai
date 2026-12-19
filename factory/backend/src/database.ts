@@ -22,6 +22,7 @@ export type ConversationMessage = {
   role: Role;
   content: string;
   created_at: string;
+  last_event_id: number;
 };
 export type Turn = {
   id: string;
@@ -83,6 +84,13 @@ export class FactoryDatabase {
       CREATE UNIQUE INDEX IF NOT EXISTS one_active_turn_per_conversation
         ON turns(conversation_id) WHERE status IN ('queued','running');
       CREATE INDEX IF NOT EXISTS turns_by_conversation ON turns(conversation_id, created_at);
+      CREATE TABLE IF NOT EXISTS turn_submissions (
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        idempotency_key TEXT NOT NULL,
+        content TEXT NOT NULL,
+        turn_id TEXT NOT NULL UNIQUE REFERENCES turns(id) ON DELETE CASCADE,
+        PRIMARY KEY(conversation_id, idempotency_key)
+      );
       CREATE TABLE IF NOT EXISTS messages (
         id TEXT PRIMARY KEY,
         conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
