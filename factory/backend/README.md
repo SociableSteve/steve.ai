@@ -190,6 +190,19 @@ boundaries. Retries reconcile an existing same-repository open PR even if its
 creation response was lost. Cancellation stops local work; it cannot undo a
 push or PR creation that GitHub already accepted.
 
+Verification command recognition is a best-effort guard against accidentally
+recording an inspection command as a check, not an exhaustive interpreter of
+test-runner behavior or independent QA. Independent assurance belongs to Phase 5.
+
+A review remediation can complete without changing code. The engineering agent
+must investigate every supplied finding, explain its disposition and why no
+change is justified, set `noChangesJustified=true`, and run appropriate
+verification. The platform accepts that disposition only for an existing PR
+when the candidate tree is unchanged and exactly matches the current PR head;
+it verifies that commit and retains the no-op disposition and check evidence in
+the completed execution history. Initial implementation cannot use this
+outcome, and a no-op claim with changed files is rejected.
+
 Engineering executions are scheduled independently of chat turns and browser
 connections, with configurable concurrency and a database-enforced limit of one
 active execution per mission. SQLite preserves each execution and prior failed
@@ -212,6 +225,7 @@ This phase does not add automatic review detection, webhooks, autonomous merging
 
 Run `FACTORY_TEST_REGISTRY=1 npm test` on a Linux host with bubblewrap to also
 exercise a real package download and install through the sandbox proxy (enabled
-in CI).
+in CI). Bubblewrap-dependent tests skip on local hosts without `bwrap`; CI installs
+it and continues to execute the actual sandbox confinement and registry checks.
 
 The React conversation frontend lives in [`../frontend/README.md`](../frontend/README.md).

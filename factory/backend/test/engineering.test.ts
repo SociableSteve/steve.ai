@@ -135,6 +135,8 @@ test('streamed response_done raw usage accumulates snake_case token details', ()
 
 test('the engineering namespace installs a locked public dependency in a clean workspace', async (context) => {
   if (process.env.FACTORY_TEST_REGISTRY !== '1') { context.skip('enable external registry smoke with FACTORY_TEST_REGISTRY=1'); return; }
+  try { execFileSync('bwrap', ['--version'], { stdio: 'ignore' }); }
+  catch { context.skip('bubblewrap is not installed on this test host'); return; }
   const root = join(directory, 'registry-smoke');
   await mkdir(root);
   await writeFile(join(root, '.git'), '');
@@ -385,6 +387,30 @@ test('commit references are persisted before pull-request creation can fail', as
   } finally { await service.close(); }
 });
 
+test('a justified no-op remediation completes with a durable disposition and verification evidence', async () => {
+  let attempt = 0;
+  const executor: EngineeringExecutor = { async run(_mission, _workspace, _progress, usage, verification) {
+    attempt++;
+    usage(completeUsage);
+    verification(passed);
+    return { summary: attempt === 1 ? 'Implemented the mission.'
+      : 'Reviewed each finding: the change is already present or the request is not applicable. No code change is justified.',
+      verification: passed, finished: true, noChangesJustified: attempt === 2 };
+  } };
+  const service = makeService('no-op-remediation.sqlite', executor);
+  try {
+    const mission = readyMission(service, 'No-op remediation');
+    service.commissionMission(mission.id);
+    await waitFor(service, mission.id, ['completed']);
+    service.remediateMission(mission.id);
+    const done = await waitFor(service, mission.id, ['completed']);
+    assert.equal(done.pull_request_number, 42);
+    assert.deepEqual(done.verification, passed);
+    assert.ok(done.progress.some(({ message }) => message.includes('No-op remediation completed: no code changes were justified')));
+    assert.ok(done.progress.some(({ message }) => message.includes('each finding')));
+  } finally { await service.close(); }
+});
+
 test('shutdown holds database ownership until cancelled publication drains', async () => {
   let started!: () => void;
   const entered = new Promise<void>((resolve) => { started = resolve; });
@@ -452,7 +478,9 @@ test('engineering file tools reject traversal, symlink escapes, and git metadata
   assert.equal(await readFile(outside, 'utf8'), 'secret');
 });
 
-test('GitHub repository operations create isolated mission worktrees without changing the base branch', async () => {
+test('GitHub repository operations create isolated mission worktrees without changing the base branch', async (context) => {
+  try { execFileSync('bwrap', ['--version'], { stdio: 'ignore' }); }
+  catch { context.skip('bubblewrap is not installed on this test host'); return; }
   const remote = join(directory, 'origin.git');
   const checkout = join(directory, 'authorized-checkout');
   const worktrees = join(directory, 'mission-worktrees');
@@ -715,12 +743,31 @@ exit 2
       await assert.rejects(operations.publish(firstMission, recoveredConflict,
         { summary: 'Unresolved markers must not publish.', verification: passed, finished: true }), /conflict markers/i);
       await writeFile(join(recoveredConflict.worktreePath, 'implementation.txt'), 'human and mission work reconciled\n');
+      // Mission edits outside the conflict paths must survive rebase --continue.
+      await writeFile(join(recoveredConflict.worktreePath, 'README.md'), 'Mission work retained during conflict recovery\n');
+      const rebaseUpdates: Record<string, unknown>[] = [];
       const recoveredRebase = await operations.publish(firstMission, recoveredConflict,
-        { summary: 'Resolved the updated PR branch conflict.', verification: passed, finished: true });
+        { summary: 'Resolved the updated PR branch conflict.', verification: passed, finished: true },
+        (reference) => rebaseUpdates.push(reference));
       assert.equal(recoveredRebase.pullRequestNumber, 42);
       assert.equal(replayedFile, 'second saved commit\n');
+      assert.equal(execFileSync('git', ['show', `${recoveredRebase.commitSha}:README.md`], { cwd: checkout, encoding: 'utf8' }),
+        'Mission work retained during conflict recovery\n');
+      const rebasedEvidence = rebaseUpdates.filter((item) => item.verification).at(-1)?.verification as VerificationEvidence[];
+      assert.equal(rebasedEvidence[0].commit_sha, recoveredRebase.commitSha);
       assert.equal(localGit(['show', '-s', '--format=%cn <%ce>', recoveredRebase.commitSha]), 'Factory Engineering Agent <engineering-agent@users.noreply.github.com>');
       assert.equal(localGit(['ls-remote', remote, `refs/heads/${first.branch}`]).split('\t')[0], recoveredRebase.commitSha);
+      const noOpUpdates: Record<string, unknown>[] = [];
+      const noOp = await operations.publish(firstMission, recoveredConflict,
+        { summary: 'Reviewed all findings; each is already resolved or does not justify changing code. No code changes were made.',
+          verification: passed, finished: true, noChangesJustified: true },
+        (reference) => noOpUpdates.push(reference));
+      assert.equal(noOp.commitSha, recoveredRebase.commitSha);
+      const noOpEvidence = noOpUpdates.filter((item) => item.verification).at(-1)?.verification as VerificationEvidence[];
+      assert.equal(noOpEvidence[0].commit_sha, noOp.commitSha);
+      assert.equal(localGit(['ls-remote', remote, `refs/heads/${first.branch}`]).split('\t')[0], noOp.commitSha);
+      await assert.rejects(operations.publish(firstMission, recoveredConflict,
+        { summary: 'An unsubstantiated no-op.', verification: passed, finished: true }), /produced no changes/i);
       assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: recoveredConflict.worktreePath, encoding: 'utf8' }).trim(), '');
     } finally {
       if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath;

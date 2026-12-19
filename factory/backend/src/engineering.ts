@@ -20,7 +20,8 @@ export type EngineeringWorkspace = {
   inspectChanges?: () => Promise<string>;
 };
 export type VerificationEvidence = { command: string; exit_code: number; summary: string; argv?: string[]; commit_sha?: string };
-export type EngineeringResult = { summary: string; verification: VerificationEvidence[]; finished: boolean; setup?: string[][] };
+export type EngineeringResult = { summary: string; verification: VerificationEvidence[]; finished: boolean; setup?: string[][];
+  noChangesJustified?: boolean };
 export type EngineeringExecutor = {
   readonly model?: string;
   run(mission: Mission, workspace: EngineeringWorkspace, onProgress: (message: string) => void,
@@ -68,7 +69,7 @@ async function runIsolatedFileOperation(root: string, request: { operation: 'rea
 
 export function createEngineeringTools(workspace: EngineeringWorkspace, onProgress: (message: string) => void,
   signal: AbortSignal, recordVerification: (evidence: VerificationEvidence) => void,
-  onFinish: (summary: string, setup: string[][]) => void = () => {}) {
+  onFinish: (summary: string, setup: string[][], noChangesJustified: boolean) => void = () => {}) {
   const root = resolve(workspace.worktreePath);
   const read = tool({
     name: 'read_file', description: 'Read a UTF-8 file in the assigned repository worktree.',
@@ -143,10 +144,12 @@ export function createEngineeringTools(workspace: EngineeringWorkspace, onProgre
     execute: async ({ message }) => { onProgress(message); return 'Progress recorded.'; },
   });
   const finish = tool({
-    name: 'finish_engineering', description: 'Record an implementation summary after changes and verification are complete. Verification evidence is captured directly from executed commands.',
-    parameters: z.object({ summary: z.string().min(1).max(4000), setup: z.array(argvSchema).max(12) }),
-    execute: async ({ summary, setup }) => {
-      onFinish(summary, setup);
+    name: 'finish_engineering', description: 'Record an implementation summary after changes and verification are complete. For a remediation with no justified code changes, set noChangesJustified=true and explain each finding disposition in the summary.',
+    parameters: z.object({ summary: z.string().min(1).max(4000), setup: z.array(argvSchema).max(12), noChangesJustified: z.boolean().default(false) }),
+    execute: async ({ summary, setup, noChangesJustified }) => {
+      if (noChangesJustified && !workspace.pullRequestNumber)
+        throw new Error('No-change completion is available only for remediation of an existing pull request.');
+      onFinish(summary, setup, noChangesJustified);
       onProgress(`Implementation ready to publish: ${summary}`);
       return 'Implementation report recorded. The platform will commit, push, and open the pull request.';
     },
@@ -154,8 +157,9 @@ export function createEngineeringTools(workspace: EngineeringWorkspace, onProgre
   return [read, write, patch, command, verify, inspect, progress, finish];
 }
 
-// This is a guard against accidental non-checks, not independent QA. A project
-// script or test target can be changed by the implementation being verified.
+// Best-effort protection against accidentally recording an inspection command,
+// not exhaustive interpretation of test-runner semantics or independent QA.
+// Independent assurance belongs to Phase 5.
 const verboseShortFlagPrograms = new Set(['go', 'python', 'python3', 'pytest', 'jest', 'ctest', 'vitest', 'cargo', 'dotnet']);
 const inspectionFlags: Record<string, string[]> = {
   ctest: ['-N', '--show-only'],
@@ -243,6 +247,7 @@ export class OpenAIEngineeringExecutor implements EngineeringExecutor {
     let finished = false;
     let finishSummary = '';
     let setup: string[][] = [];
+    let noChangesJustified = false;
     const run = new Runner({ tracingDisabled: true, modelSettings: { preserveRawUsage: true, parallelToolCalls: false } });
     const agent = new Agent({
       name: 'Factory Engineering Agent',
@@ -250,6 +255,8 @@ export class OpenAIEngineeringExecutor implements EngineeringExecutor {
       instructions: `You are the AI-native software factory's autonomous engineering agent. Implement only the assigned ready mission in the configured repository worktree. Investigate the existing code and project instructions before editing; choose and explain a minimal appropriate approach; implement the objective, requirements and acceptance criteria while honoring every constraint. Run relevant tests/builds through verify_command (one argv per check, from the repository root); investigate failures and rerun those checks. Use execute_command for interactive shell work and dependency installation. The platform repeats verification in a fresh checkout of the candidate commit, without your ignored files or installed dependencies. In finish_engineering, list the required reproducible setup commands as argv arrays (for example [["npm","ci"],["npm","--prefix","factory/backend","ci"]]); use an empty list if setup is not required. Use report_progress for meaningful milestones. When the work and verification are complete call finish_engineering with a concise summary and evidence. Do not switch branches, commit, push, open a pull request, merge, deploy, modify outside this worktree, or access other repositories: the platform manages repository lifecycle and publication. Do not claim a check passed unless its command returned exit code zero. If blocked or unable to satisfy criteria, explain this in your final response and do not claim success.
 
 ${workspace.pullRequestNumber ? 'This is a fresh review-remediation execution for an existing pull request. Independently inspect the current worktree and authoritative mission brief. Assess every supplied review finding: address valid actionable feedback, explain why any finding is invalid or already resolved, and add regression coverage for fixes. The platform will publish your changes to this existing pull request.' : 'This is an initial implementation execution.'}
+
+A no-op remediation is legitimate only after investigating every review finding, concluding no code change is justified, and recording each finding's disposition in the summary. Set noChangesJustified=true in finish_engineering and run appropriate verification; do not use this for an initial implementation.
 
 AUTHORITATIVE MISSION
 Title: ${mission.title}
@@ -275,7 +282,7 @@ ${workspace.pullRequestNumber ? `\nEXISTING PULL REQUEST\nNumber: #${workspace.p
         else verification[previous] = item;
         onVerification([...verification]);
         onProgress(`Verification ${item.exit_code === 0 ? 'passed' : 'failed'}: ${item.command}`);
-      }, (summary, commands) => { finished = true; finishSummary = summary; setup = commands; }),
+      }, (summary, commands, noChanges) => { finished = true; finishSummary = summary; setup = commands; noChangesJustified = noChanges; }),
     });
     const initialUsage: AgentUsage = { requests: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0,
       reasoning_tokens: 0, total_tokens: 0, elapsed_ms: 0, usage_status: 'partial' };
@@ -317,7 +324,7 @@ ${workspace.pullRequestNumber ? `\nEXISTING PULL REQUEST\nNumber: #${workspace.p
       throw error;
     }
     if (!summary) summary = String(result.finalOutput ?? 'Engineering agent completed without a text summary.');
-    return { summary: finishSummary || summary, verification, finished, setup };
+    return { summary: finishSummary || summary, verification, finished, setup, noChangesJustified };
   }
 }
 

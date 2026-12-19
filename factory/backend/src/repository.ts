@@ -373,7 +373,9 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     if (pr) onUpdate({ pull_request_number: pr.number, pull_request_url: pr.url, pull_request_title: pr.title });
     throwIfAborted(signal);
     // Resolve and stage only paths in the conflict index before continuing a
-    // rebase. Other edits stay outside the replayed commit.
+    // rebase. Conflict resolutions are checked above before staging anything;
+    // then stage the complete worktree so valid edits outside conflict files
+    // are preserved in the replayed commit.
     const unmerged = (await runGit(canonicalWorktree, ['diff', '--name-only', '--diff-filter=U', '-z'])).split('\0').filter(Boolean);
     for (const path of unmerged) {
       const target = resolve(canonicalWorktree, path);
@@ -395,8 +397,10 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
           throw new Error(`Resolve the remaining conflict markers before publishing: ${path}`);
       }
     }
-    if (unmerged.length) await runGit(canonicalWorktree, ['--literal-pathspecs', 'add', '-A', '--', ...unmerged]);
     if (rebaseInProgress) {
+      await runGit(canonicalWorktree, ['add', '-A']);
+      if (await runGit(canonicalWorktree, ['ls-files', '-u']))
+        throw new Error('Rebase recovery still has unresolved conflict paths; worktree state is preserved');
       await runGit(canonicalWorktree, ['-c', 'core.editor=true', 'rebase', '--continue']);
       if (await runGit(canonicalWorktree, ['branch', '--show-current']) !== workspace.branch ||
           await runGit(canonicalWorktree, ['ls-files', '-u']))
@@ -410,7 +414,17 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     await runGit(canonicalWorktree, ['add', '-A']);
     const tree = await runGit(canonicalWorktree, ['write-tree']);
     const parent = await runGit(canonicalWorktree, ['rev-parse', 'HEAD']);
-    const commitSha = await runGit(workspace.repositoryPath, ['rev-parse', `${parent}^{tree}`]) === tree ? parent
+    const noTreeChanges = await runGit(workspace.repositoryPath, ['rev-parse', `${parent}^{tree}`]) === tree;
+    const upstream = `refs/factory/${mission.id}/upstream`;
+    if (pr) await runGit(workspace.repositoryPath, ['fetch', '--no-tags', '--no-write-fetch-head', '--no-auto-maintenance',
+      this.gitRemoteUrl ?? workspace.repositoryUrl, `+refs/heads/${workspace.branch}:${upstream}`]);
+    const currentPullRequestHead = pr ? await runGit(workspace.repositoryPath, ['rev-parse', upstream]) : undefined;
+    const noOp = noTreeChanges && Boolean(pr) && parent === currentPullRequestHead;
+    if (result.noChangesJustified && !noOp)
+      throw new Error('No-op disposition requires an unchanged candidate tree at the current existing pull-request head');
+    if (noTreeChanges && !noOp && (!pr || parent === currentPullRequestHead))
+      throw new Error('Engineering execution produced no changes to publish');
+    const commitSha = noTreeChanges ? parent
       : await runGit(workspace.repositoryPath, ['commit-tree', tree, '-p', parent, '-m', `Implement mission: ${mission.title}`]);
 
     // Check the candidate in a clean checkout with its own temporary index, not
@@ -452,13 +466,20 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
       await rm(scratch, { recursive: true, force: true });
     }
     throwIfAborted(signal);
-    if (commitSha !== parent) await runGit(workspace.repositoryPath, ['update-ref', `refs/heads/${workspace.branch}`, commitSha, parent]);
+    if (noOp) {
+      await runGit(workspace.repositoryPath, ['fetch', '--no-tags', '--no-write-fetch-head', '--no-auto-maintenance',
+        this.gitRemoteUrl ?? workspace.repositoryUrl, `+refs/heads/${workspace.branch}:${upstream}`]);
+      if (await runGit(workspace.repositoryPath, ['rev-parse', upstream]) !== commitSha)
+        throw new Error('The pull-request branch changed during no-op remediation; retry to reassess its current head');
+    } else {
+      await runGit(workspace.repositoryPath, ['update-ref', `refs/heads/${workspace.branch}`, commitSha, parent]);
+    }
     onUpdate({ commit_sha: commitSha });
     const delta = await runGit(workspace.worktreePath, ['rev-list', '--count', `refs/factory/${mission.id}/base..${commitSha}`]);
     if (delta === '0') throw new Error('Engineering execution produced no changes to publish');
     throwIfAborted(signal);
     if (pr) await this.pullRequest(repo, workspace.branch, workspace.baseBranch, pr.number, signal);
-    await runGit(workspace.repositoryPath, ['push', this.gitRemoteUrl ?? workspace.repositoryUrl,
+    if (!noOp) await runGit(workspace.repositoryPath, ['push', this.gitRemoteUrl ?? workspace.repositoryUrl,
       `${commitSha}:refs/heads/${workspace.branch}`]);
 
     if (!pr) {

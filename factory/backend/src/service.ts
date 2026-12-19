@@ -347,6 +347,10 @@ export class ConversationService implements MissionOperations {
       this.updateEngineering(missionId, { status: 'completed', commit_sha: published.commitSha,
         pull_request_number: published.pullRequestNumber, pull_request_url: published.pullRequestUrl,
         pull_request_title: published.pullRequestTitle, error: null, completed_at: now() });
+      if (result.noChangesJustified)
+        this.addEngineeringProgress(missionId, `No-op remediation completed: no code changes were justified. ${result.summary}`);
+      else
+        this.addEngineeringProgress(missionId, `Engineering disposition: changes published and verified. ${result.summary}`);
       this.addEngineeringProgress(missionId, `Pull request opened: ${published.pullRequestUrl}`);
     } catch (error) {
       if (signal.aborted) return;
