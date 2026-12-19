@@ -132,7 +132,7 @@ export class ConversationService implements MissionOperations {
 
   private validateMission(title: string, objective: string, acceptanceCriteria: string[], status: MissionStatus) {
     if (!title || !objective) throw new HttpError(400, 'Mission title and objective must not be empty');
-    if (status === 'ready' && acceptanceCriteria.length === 0)
+    if (status === 'ready' && !acceptanceCriteria.some((criterion) => criterion.trim()))
       throw new HttpError(400, 'A ready mission must include acceptance criteria');
   }
 

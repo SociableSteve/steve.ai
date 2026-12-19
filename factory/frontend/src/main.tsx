@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -292,6 +292,8 @@ export function ConversationApp() {
   >('connecting');
   const [refreshVersion, setRefreshVersion] = useState(0);
   const endRef = useRef<HTMLDivElement>(null);
+  const transcriptRef = useRef<HTMLElement>(null);
+  const transcriptScrollTopRef = useRef(0);
   const textAreaRef = useRef<HTMLTextAreaElement>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
   const selectedIdRef = useRef(selectedId);
@@ -308,6 +310,8 @@ export function ConversationApp() {
   );
   const reconnectAttemptRef = useRef(0);
   const shouldAutoScrollRef = useRef(true);
+  const missionRequestGenerationRef = useRef(0);
+  const pageErrorSourceRef = useRef<'conversation' | 'missions'>('conversation');
   const draft = selectedId ? drafts[selectedId] ?? '' : '';
   const isSubmitting = Boolean(selectedId && submittingIds.includes(selectedId));
   const isRecovering = Boolean(selectedId && recoveryIds.includes(selectedId));
@@ -319,11 +323,29 @@ export function ConversationApp() {
     setSelectedId(conversationId);
   };
 
+  const showPageError = (message: string, source: 'conversation' | 'missions' = 'conversation') => {
+    pageErrorSourceRef.current = source;
+    setPageError(message);
+  };
+
+  const clearPageError = (source?: 'conversation' | 'missions') => {
+    if (source && pageErrorSourceRef.current !== source) return;
+    pageErrorSourceRef.current = 'conversation';
+    setPageError('');
+  };
+
   const refreshMissions = useCallback(async () => {
-    const result = await request<{ missions: Mission[] }>('/missions');
-    setMissions(result.missions);
-    setSelectedMissionId((current) => current && result.missions.some(({ id }) => id === current)
-      ? current : result.missions[0]?.id ?? null);
+    const generation = ++missionRequestGenerationRef.current;
+    try {
+      const result = await request<{ missions: Mission[] }>('/missions');
+      if (generation !== missionRequestGenerationRef.current) return;
+      setMissions(result.missions);
+      setSelectedMissionId((current) => current && result.missions.some(({ id }) => id === current)
+        ? current : result.missions[0]?.id ?? null);
+      if (pageErrorSourceRef.current === 'missions') clearPageError('missions');
+    } catch (error) {
+      if (generation === missionRequestGenerationRef.current) throw error;
+    }
   }, []);
 
   useEffect(() => {
@@ -355,7 +377,7 @@ export function ConversationApp() {
           selectConversation(items[0].id);
       })
       .catch((error: Error) => {
-        if (!controller.signal.aborted) setPageError(error.message);
+        if (!controller.signal.aborted) showPageError(error.message);
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoadingList(false);
@@ -382,7 +404,7 @@ export function ConversationApp() {
     const snapshotSequence = ++snapshotSequenceRef.current;
     const generation = selectionGenerationRef.current;
     setLoadingConversation(true);
-    if (!uncertainSubmissionsRef.current.has(selectedId)) setPageError('');
+    if (!uncertainSubmissionsRef.current.has(selectedId)) clearPageError('conversation');
     setConnection('connecting');
     readSnapshot(selectedId, controller.signal)
       .then((snapshot) => {
@@ -397,7 +419,7 @@ export function ConversationApp() {
         setTurns(snapshot.turns);
         setUsage(snapshot.usage);
         if (uncertainSubmissionsRef.current.has(selectedId)) {
-          setPageError(
+          showPageError(
             'A message submission may have been accepted. Retry to safely confirm it before sending another message.',
           );
         } else {
@@ -414,7 +436,7 @@ export function ConversationApp() {
           setRecoveryIds((current) =>
             current.includes(selectedId) ? current : [...current, selectedId],
           );
-          setPageError(error.message);
+          showPageError(error.message);
         }
       })
       .finally(() => {
@@ -570,10 +592,15 @@ export function ConversationApp() {
       endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages]);
 
+  useLayoutEffect(() => {
+    if (workspace === 'conversation' && transcriptRef.current)
+      transcriptRef.current.scrollTop = transcriptScrollTopRef.current;
+  }, [workspace]);
+
   const createConversation = async () => {
     if (loadingList) return;
     setCreating(true);
-    setPageError('');
+    clearPageError();
     try {
       const result = await request<{ conversation: Conversation }>(
         '/conversations',
@@ -583,14 +610,22 @@ export function ConversationApp() {
       setConversations((current) => [result.conversation, ...current]);
       selectConversation(result.conversation.id);
     } catch (error) {
-      setPageError((error as Error).message);
+      showPageError((error as Error).message);
     } finally {
       setCreating(false);
     }
   };
 
   const retry = async () => {
-    setPageError('');
+    if (pageErrorSourceRef.current === 'missions') {
+      try {
+        await refreshMissions();
+      } catch (error) {
+        showPageError((error as Error).message, 'missions');
+      }
+      return;
+    }
+    clearPageError();
     const generation = selectionGenerationRef.current;
     const uncertain = selectedId
       ? uncertainSubmissionsRef.current.get(selectedId)
@@ -650,7 +685,7 @@ export function ConversationApp() {
           setLoadingConversation(
             error instanceof HttpRequestError && error.status === 409,
           );
-          setPageError((error as Error).message);
+          showPageError((error as Error).message);
         }
       } finally {
         setSubmittingIds((current) =>
@@ -675,7 +710,7 @@ export function ConversationApp() {
     } catch (error) {
       if (selectedIdRef.current === selectedId) {
         if (selectedId) setLoadingConversation(false);
-        setPageError((error as Error).message);
+        showPageError((error as Error).message);
       }
     }
   };
@@ -703,7 +738,7 @@ export function ConversationApp() {
     });
     setSubmittingIds((current) => [...current, conversationId]);
     let accepted = false;
-    setPageError('');
+    clearPageError();
     try {
       const result = await request<{ turn: Turn }>(
         `/conversations/${conversationId}/messages`,
@@ -796,7 +831,7 @@ export function ConversationApp() {
         selectionGenerationRef.current === generation
       ) {
         if (accepted) setLoadingConversation(true);
-        setPageError((error as Error).message);
+        showPageError((error as Error).message);
       }
     } finally {
       setSubmittingIds((current) =>
@@ -836,7 +871,7 @@ export function ConversationApp() {
           <button type="button" className={workspace === 'missions' ? 'active' : ''}
             aria-pressed={workspace === 'missions'} onClick={() => {
               setWorkspace('missions');
-              void refreshMissions().catch((error: Error) => setPageError(error.message));
+              void refreshMissions().catch((error: Error) => showPageError(error.message, 'missions'));
             }}>
             Missions <span>{missions.length}</span>
           </button>
@@ -941,7 +976,7 @@ export function ConversationApp() {
 
         {workspace === 'missions' ? (
           <MissionWorkspace missions={missions} selectedId={selectedMissionId}
-            onSelect={setSelectedMissionId} onRefresh={() => refreshMissions().catch((error: Error) => setPageError(error.message))} />
+            onSelect={setSelectedMissionId} onRefresh={() => refreshMissions().catch((error: Error) => showPageError(error.message, 'missions'))} />
         ) : !selectedId ? (
           <section className="welcome-screen">
             <div className="welcome-icon">✳</div>
@@ -1023,9 +1058,11 @@ export function ConversationApp() {
             </section>
             <section
               className="message-scroll"
+              ref={transcriptRef}
               aria-label="Conversation messages"
               onScroll={(event) => {
                 const element = event.currentTarget;
+                transcriptScrollTopRef.current = element.scrollTop;
                 shouldAutoScrollRef.current =
                   element.scrollHeight - element.scrollTop - element.clientHeight < 80;
               }}

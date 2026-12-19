@@ -794,6 +794,13 @@ test('persists mission fields and stable identity, and supports draft refinement
   assert.equal(draft.conversation_id, conversation.id);
   assert.deepEqual(draft.acceptance_criteria, []);
   assert.throws(() => service.refineMission(draft.id, { status: 'ready' }), /acceptance criteria/);
+  assert.throws(() => service.refineMission(draft.id, {
+    acceptance_criteria: ['  ', '\t\n'], status: 'ready',
+  }), /acceptance criteria/);
+  assert.throws(() => service.createMission(conversation.id, {
+    title: 'Empty criteria', objective: 'Must not be marked ready',
+    acceptance_criteria: ['  '], status: 'ready',
+  }), /acceptance criteria/);
   const refined = service.refineMission(draft.id, {
     acceptance_criteria: ['A new user can complete setup without assistance'],
     status: 'ready',
