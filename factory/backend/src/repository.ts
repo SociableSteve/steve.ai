@@ -272,9 +272,9 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     }
     throwIfAborted(signal);
     if (rebaseInProgress) {
+      if (await runGit(workspace.worktreePath, ['status', '--porcelain'])) await runGit(workspace.worktreePath, ['add', '-A']);
       const unresolved = await runGit(workspace.worktreePath, ['diff', '--name-only', '--diff-filter=U']);
       if (unresolved) throw new Error(`Resolve the remaining rebase conflicts before publishing: ${unresolved}`);
-      if (await runGit(workspace.worktreePath, ['status', '--porcelain'])) await runGit(workspace.worktreePath, ['add', '-A']);
       await runGit(workspace.worktreePath, ['-c', 'core.editor=true', 'rebase', '--continue']);
       if (await gitRebaseInProgress(workspace.worktreePath, signal))
         throw new Error('The saved branch has additional rebase conflicts; worktree state is preserved for another recovery attempt');

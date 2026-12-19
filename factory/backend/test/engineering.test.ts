@@ -478,6 +478,31 @@ exit 2
       assert.equal(remediation.pullRequestNumber, 42);
       assert.equal(remediation.pullRequestUrl, result.pullRequestUrl);
       assert.equal((await readFile(join(directory, 'mock-gh-create-count'), 'utf8')).trim(), 'create');
+
+      await writeFile(join(resumedWorkspace.worktreePath, 'implementation.txt'), 'saved mission work\n');
+      execFileSync('git', ['add', 'implementation.txt'], { cwd: resumedWorkspace.worktreePath });
+      execFileSync('git', ['commit', '-m', 'Save interrupted mission work'], { cwd: resumedWorkspace.worktreePath, stdio: 'ignore' });
+      const humanCheckout = join(directory, 'human-pr-checkout');
+      execFileSync('git', ['clone', remote, humanCheckout], { stdio: 'ignore' });
+      execFileSync('git', ['checkout', '-b', first.branch, `origin/${first.branch}`], { cwd: humanCheckout, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Human reviewer'], { cwd: humanCheckout });
+      execFileSync('git', ['config', 'user.email', 'human@example.test'], { cwd: humanCheckout });
+      await writeFile(join(humanCheckout, 'implementation.txt'), 'human PR update\n');
+      execFileSync('git', ['add', 'implementation.txt'], { cwd: humanCheckout });
+      execFileSync('git', ['commit', '-m', 'Update PR branch'], { cwd: humanCheckout, stdio: 'ignore' });
+      execFileSync('git', ['push', 'origin', first.branch], { cwd: humanCheckout, stdio: 'ignore' });
+      const conflicted = await operations.prepare(firstMission, resumedWorkspace);
+      assert.match(conflicted.rebaseConflict ?? '', /implementation\.txt/);
+      assert.match(execFileSync('git', ['status', '--short'], { cwd: conflicted.worktreePath, encoding: 'utf8' }), /UU implementation\.txt/);
+      const recoveredConflict = await operations.prepare(firstMission, conflicted);
+      assert.match(recoveredConflict.rebaseConflict ?? '', /implementation\.txt/);
+      const conflictFile = await readFile(join(recoveredConflict.worktreePath, 'implementation.txt'), 'utf8');
+      assert.match(conflictFile, /<<<<<<<|=======|>>>>>>>/);
+      await writeFile(join(recoveredConflict.worktreePath, 'implementation.txt'), 'human and mission work reconciled\n');
+      const recoveredRebase = await operations.publish(firstMission, recoveredConflict,
+        { summary: 'Resolved the updated PR branch conflict.', verification: passed, finished: true });
+      assert.equal(recoveredRebase.pullRequestNumber, 42);
+      assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: recoveredConflict.worktreePath, encoding: 'utf8' }).trim(), '');
     } finally {
       if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath;
       if (originalMarker === undefined) delete process.env.TEST_GH_PR_FILE; else process.env.TEST_GH_PR_FILE = originalMarker;
