@@ -1,0 +1,37 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { setDefaultModelProvider } from '@openai/agents';
+import { assistantMessage, functionCall, ScriptedModel } from '@openai/agents/testing';
+import { OpenAIEngineeringExecutor, type EngineeringWorkspace } from '../src/engineering.ts';
+import type { Mission } from '../src/missions.ts';
+
+const mission: Mission = {
+  id: 'streamed-sdk-regression', title: 'Streamed SDK regression', objective: 'Exercise streamed message handling',
+  requirements: [], acceptance_criteria: ['Execution completes'], constraints: [], status: 'ready',
+  conversation_id: 'conversation', created_at: '', updated_at: '', engineering_execution: null,
+  engineering_executions: [], engineering_usage: { requests: 0, input_tokens: 0, cached_input_tokens: 0,
+    output_tokens: 0, reasoning_tokens: 0, total_tokens: 0, elapsed_ms: 0, usage_status: 'partial' },
+};
+const workspace: EngineeringWorkspace = { repositoryUrl: 'https://github.com/example/project.git',
+  repositoryPath: process.cwd(), worktreePath: process.cwd(), branch: 'fix/streamed-sdk-event-content', baseBranch: 'main' };
+
+test('OpenAI executor completes against real Agents SDK streamed message items', async () => {
+  const model = new ScriptedModel([
+    [functionCall('finish_engineering', { summary: 'Implementation verified', setup: [], noChangesJustified: false },
+      { callId: 'finish-engineering' })],
+    [assistantMessage('The engineering run completed successfully.')],
+  ]);
+  setDefaultModelProvider({ getModel: () => model });
+  const usages: { requests: number; total_tokens: number; usage_status: string }[] = [];
+  const result = await new OpenAIEngineeringExecutor('scripted-test-model').run(mission, workspace, () => {},
+    (usage) => usages.push(usage), () => {}, new AbortController().signal);
+
+  model.assertComplete();
+  assert.equal(model.calls.length, 2);
+  assert.ok(model.calls.every(({ streamed }) => streamed));
+  assert.equal(result.finished, true);
+  assert.equal(result.summary, 'Implementation verified');
+  assert.equal(usages.at(-1)?.requests, 2);
+  assert.ok((usages.at(-1)?.total_tokens ?? -1) >= 0);
+  assert.equal(usages.at(-1)?.usage_status, 'partial');
+});
