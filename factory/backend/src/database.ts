@@ -105,13 +105,15 @@ export class FactoryDatabase {
   private restoreLegacyEngineeringExecutions(columns: string[]) {
     const id = columns.includes('execution_id') ? 'execution_id' : "'legacy-' || mission_id";
     const attempts = columns.includes('attempts_json') ? 'attempts_json' : "'[]'";
+    const model = columns.includes('model') ? 'model' : 'NULL';
+    const attemptUsage = columns.includes('attempt_usage_json') ? 'attempt_usage_json' : 'NULL';
     this.connection.exec(`
       INSERT INTO engineering_executions(execution_id,mission_id,status,progress_json,usage_json,verification_json,attempts_json,
         repository_url,branch,worktree_path,commit_sha,pull_request_number,pull_request_url,pull_request_title,error,
-        attempt,created_at,updated_at,started_at,completed_at)
+        attempt,created_at,updated_at,started_at,completed_at,model,attempt_usage_json)
       SELECT ${id},mission_id,status,progress_json,usage_json,verification_json,${attempts},repository_url,branch,
         worktree_path,commit_sha,pull_request_number,pull_request_url,pull_request_title,error,attempt,
-        created_at,updated_at,started_at,completed_at FROM engineering_executions_legacy;
+        created_at,updated_at,started_at,completed_at,${model},${attemptUsage} FROM engineering_executions_legacy;
       DROP TABLE engineering_executions_legacy;
     `);
   }

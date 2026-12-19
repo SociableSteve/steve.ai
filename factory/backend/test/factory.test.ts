@@ -106,25 +106,29 @@ let tempDirectory: string;
 before(async () => { tempDirectory = await mkdtemp(join(tmpdir(), 'steve-factory-')); });
 after(async () => { await rm(tempDirectory, { recursive: true, force: true }); });
 
-test('engineering schema migration recovers orphaned legacy rows and attempt history', () => {
-  const path = join(tempDirectory, 'engineering-migration.sqlite');
+for (const hasMetadata of [true, false]) test(`engineering migration recovers orphaned rows ${hasMetadata ? 'with' : 'without'} optional attempt metadata`, () => {
+  const path = join(tempDirectory, `engineering-migration-${hasMetadata}.sqlite`);
   const original = new FactoryDatabase(path);
   original.connection.prepare('INSERT INTO conversations(id,created_at,updated_at) VALUES (?,?,?)')
     .run('migration-conversation', 'now', 'now');
   original.connection.prepare(`INSERT INTO missions(id,title,objective,status,conversation_id,created_at,updated_at)
     VALUES (?,?,?,?,?,?,?)`).run('migration-mission', 'Migration', 'Recover repository work', 'ready', 'migration-conversation', 'now', 'now');
   const history = JSON.stringify([{ attempt: 1, status: 'failed', usage: {}, verification: [], outcome: 'interrupted', completed_at: null }]);
-  original.connection.prepare(`INSERT INTO engineering_executions(execution_id,mission_id,status,attempts_json,created_at,updated_at)
-    VALUES (?,?,'failed',?,?,?)`).run('migration-execution', 'migration-mission', history, 'now', 'now');
-  original.connection.exec(`ALTER TABLE engineering_executions RENAME TO engineering_executions_legacy;
-    CREATE TABLE engineering_executions AS SELECT * FROM engineering_executions_legacy WHERE 0;`);
+  const usage = JSON.stringify({ total_tokens: 42, usage_status: 'partial' });
+  original.connection.prepare(`INSERT INTO engineering_executions(execution_id,mission_id,status,attempts_json,created_at,updated_at,model,attempt_usage_json)
+    VALUES (?,?,'failed',?,?,?,?,?)`).run('migration-execution', 'migration-mission', history, 'now', 'now', 'saved-engineering-model', usage);
+  original.connection.exec('ALTER TABLE engineering_executions RENAME TO engineering_executions_legacy;');
+  if (!hasMetadata) original.connection.exec(`ALTER TABLE engineering_executions_legacy DROP COLUMN model;
+    ALTER TABLE engineering_executions_legacy DROP COLUMN attempt_usage_json;`);
+  original.connection.exec('CREATE TABLE engineering_executions AS SELECT * FROM engineering_executions_legacy WHERE 0;');
   original.close();
 
   const recovered = new FactoryDatabase(path);
   try {
-    const row = recovered.connection.prepare('SELECT execution_id, attempts_json FROM engineering_executions WHERE mission_id=?')
-      .get('migration-mission') as { execution_id: string; attempts_json: string } | undefined;
-    assert.deepEqual({ ...row }, { execution_id: 'migration-execution', attempts_json: history });
+    const row = recovered.connection.prepare('SELECT execution_id, attempts_json, model, attempt_usage_json FROM engineering_executions WHERE mission_id=?')
+      .get('migration-mission');
+    assert.deepEqual({ ...row }, { execution_id: 'migration-execution', attempts_json: history,
+      model: hasMetadata ? 'saved-engineering-model' : null, attempt_usage_json: hasMetadata ? usage : null });
     assert.equal(recovered.connection.prepare("SELECT 1 FROM sqlite_master WHERE name='engineering_executions_legacy'").get(), undefined);
   } finally { recovered.close(); }
 });

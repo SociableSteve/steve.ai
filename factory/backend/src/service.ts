@@ -42,6 +42,7 @@ export class ConversationService implements MissionOperations {
   private readonly maxConcurrentEngineering: number;
   private readonly engineeringMaxTokens: number;
   private readonly activeEngineering = new Map<string, ActiveExecution>();
+  private readonly activeRepositoryOperations = new Set<Promise<unknown>>();
   private engineeringPumpScheduled = false;
 
   constructor(options: { databasePath: string; executor: AgentExecutor; model: string; engineeringRepository?: RepositoryOperations;
@@ -268,7 +269,14 @@ export class ConversationService implements MissionOperations {
     if (execution) this.updateEngineering(missionId, { progress: [...execution.progress, { at: now(), message: message.slice(0, 1000) }].slice(-100) });
   }
 
+  private async drainableRepositoryOperation<T>(operation: Promise<T>): Promise<T> {
+    this.activeRepositoryOperations.add(operation);
+    try { return await operation; }
+    finally { this.activeRepositoryOperations.delete(operation); }
+  }
+
   private async executeEngineering(missionId: string, signal: AbortSignal) {
+    if (signal.aborted) return;
     const repository = this.engineeringRepository!;
     const executor = this.engineeringExecutor!;
     const execution = this.getEngineeringExecution(missionId)!;
@@ -278,20 +286,19 @@ export class ConversationService implements MissionOperations {
     let collectingUsage = false;
     const controller = new AbortController();
     const abort = () => controller.abort();
-    if (signal.aborted) return;
     signal.addEventListener('abort', abort, { once: true });
     try {
       if (mission.status !== 'ready') throw new Error('Mission is no longer ready for engineering execution');
-      const workspace = await repository.prepare(mission, { repositoryUrl: execution.repository_url ?? undefined,
+      const workspace = await this.drainableRepositoryOperation(repository.prepare(mission, { repositoryUrl: execution.repository_url ?? undefined,
         branch: execution.branch ?? undefined, worktreePath: execution.worktree_path ?? undefined,
-        pullRequestNumber: execution.pull_request_number ?? undefined, pullRequestUrl: execution.pull_request_url ?? undefined }, controller.signal);
+        pullRequestNumber: execution.pull_request_number ?? undefined, pullRequestUrl: execution.pull_request_url ?? undefined }, controller.signal));
       if (controller.signal.aborted) return;
       this.updateEngineering(missionId, { status: 'implementing', repository_url: workspace.repositoryUrl,
         branch: workspace.branch, worktree_path: workspace.worktreePath,
         pull_request_number: workspace.pullRequestNumber ?? execution.pull_request_number,
         pull_request_url: workspace.pullRequestUrl ?? execution.pull_request_url });
       if (workspace.pullRequestNumber) {
-        workspace.reviewFeedback = await repository.reviewFeedback(mission, workspace, controller.signal);
+        workspace.reviewFeedback = await this.drainableRepositoryOperation(repository.reviewFeedback(mission, workspace, controller.signal));
         if (controller.signal.aborted) return;
         this.addEngineeringProgress(missionId, `Loaded outstanding review feedback for pull request #${workspace.pullRequestNumber}.`);
       }
@@ -333,9 +340,9 @@ export class ConversationService implements MissionOperations {
       if (result.verification.some(({ exit_code }) => exit_code !== 0)) throw new Error('One or more verification commands failed');
       if (controller.signal.aborted) return;
       this.addEngineeringProgress(missionId, 'Checking a clean publication snapshot before pushing.');
-      const published = await repository.publish(mission, workspace, result,
+      const published = await this.drainableRepositoryOperation(repository.publish(mission, workspace, result,
         (references) => { if (!controller.signal.aborted) this.updateEngineering(missionId,
-          references.commit_sha ? { ...references, status: 'publishing' } : references); }, controller.signal);
+          references.commit_sha ? { ...references, status: 'publishing' } : references); }, controller.signal));
       if (controller.signal.aborted) return;
       this.updateEngineering(missionId, { status: 'completed', commit_sha: published.commitSha,
         pull_request_number: published.pullRequestNumber, pull_request_url: published.pullRequestUrl,
@@ -651,6 +658,9 @@ export class ConversationService implements MissionOperations {
           new Promise<void>((resolve) => { timeout = setTimeout(resolve, shutdownGracePeriodMs); }),
         ]);
         if (timeout) clearTimeout(timeout);
+        // Once aborted, execution phase guards prevent any new repository operation.
+        // The grace period bounds model waits, not platform Git/GitHub cleanup.
+        await Promise.allSettled(this.activeRepositoryOperations);
         this.databaseClosed = true;
         this.database.close();
       })();

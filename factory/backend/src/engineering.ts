@@ -156,6 +156,12 @@ export function createEngineeringTools(workspace: EngineeringWorkspace, onProgre
 
 // This is a guard against accidental non-checks, not independent QA. A project
 // script or test target can be changed by the implementation being verified.
+const verboseShortFlagPrograms = new Set(['go', 'python', 'python3', 'pytest', 'jest', 'ctest', 'vitest', 'cargo', 'dotnet']);
+const inspectionFlags: Record<string, string[]> = {
+  ctest: ['-N', '--show-only'],
+  tsc: ['--showConfig', '--listFilesOnly'],
+  pytest: ['--fixtures', '--fixtures-per-test'],
+};
 export function assertVerificationArgv(argv: string[]) {
   const [program, ...args] = argv;
   const named = /^(test|build|lint|typecheck|check|verify)(:[\w-]+)*$/;
@@ -175,7 +181,13 @@ export function assertVerificationArgv(argv: string[]) {
       : program === 'python' || program === 'python3' ? action === '-m' && ['pytest', 'unittest'].includes(args[1])
         : ['tsc', 'pytest', 'jest', 'ctest', 'vitest'].includes(program) ||
           (['go', 'cargo', 'make', 'mvn', 'gradle', './gradlew', 'dotnet', 'ruff'].includes(program) && named.test(action));
-  if (!accepted || args.some((arg) => ['--version', '-v', '--help', '-h', '--dry-run', '--list', '--listTests', '--collect-only', '--if-present'].includes(arg)))
+  const checkProgram = (program === 'python' || program === 'python3') && action === '-m' ? args[1] : program;
+  if (!accepted || (args.includes('-v') && !verboseShortFlagPrograms.has(program)) ||
+    args.some((arg) => {
+      const flag = arg.split('=', 1)[0];
+      return ['--version', '--help', '-h', '--dry-run', '--list', '--listTests', '--collect-only', '--if-present'].includes(flag) ||
+        inspectionFlags[checkProgram]?.includes(flag);
+    }))
     throw new Error('Supply an actual test, build, lint, or typecheck command as argv.');
 }
 

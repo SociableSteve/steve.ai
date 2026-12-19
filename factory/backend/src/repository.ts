@@ -23,11 +23,25 @@ async function gitCommonDirectory(cwd: string, signal?: AbortSignal) {
   return realpath(resolve(cwd, await git(cwd, ['rev-parse', '--git-common-dir'], signal)));
 }
 
-async function gitRebaseInProgress(cwd: string, signal?: AbortSignal) {
+async function assertAssignedBranch(cwd: string, branch: string, signal?: AbortSignal) {
+  const current = await git(cwd, ['branch', '--show-current'], signal);
+  if (current && current !== branch) throw new Error('Existing mission worktree is not on its assigned feature branch');
+  const states: string[] = [];
   for (const state of ['rebase-merge', 'rebase-apply']) {
-    try { await stat(resolve(cwd, await git(cwd, ['rev-parse', '--git-path', state], signal))); return true; }
+    const path = resolve(cwd, await git(cwd, ['rev-parse', '--git-path', state], signal));
+    try { await stat(path); states.push(path); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   }
+  if (states.length) {
+    const headName = states.length === 1 ? await readFile(resolve(states[0], 'head-name'), 'utf8').catch((error) => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return '';
+    }) : '';
+    if (current || headName.trimEnd() !== `refs/heads/${branch}`)
+      throw new Error('Paused Git operation does not belong to the assigned feature branch');
+    return true;
+  }
+  if (!current) throw new Error('Detached mission worktree has no rebase for its assigned feature branch');
   return false;
 }
 
@@ -200,6 +214,8 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
         repair = await realpath(actual) !== await realpath(worktreePath) || current !== branch ||
           await gitCommonDirectory(worktreePath, signal) !== repositoryCommonDirectory;
         if (!repair) {
+          if (await assertAssignedBranch(worktreePath, branch, signal))
+            throw new Error('Unrecorded mission workspace has an unexpected rebase');
           // A worktree created before its DB reference was committed has never been
           // exposed to an agent, so reset partial checkout state before resuming.
           await runGit(worktreePath, ['reset', '--hard', 'HEAD']);
@@ -227,37 +243,24 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
         throw new Error('Existing worktree belongs to a different configured repository');
       if (await runGit(worktreePath, ['config', '--get', 'remote.origin.url']) !== repositoryUrl)
         throw new Error('Existing worktree origin does not match the configured repository');
-      const currentBranch = await runGit(worktreePath, ['branch', '--show-current']);
-      if (pr) {
-        if (await gitRebaseInProgress(worktreePath, signal) || await runGit(worktreePath, ['ls-files', '-u'])) {
-          rebaseConflict = await runGit(worktreePath, ['status', '--short']);
-        } else {
-          try {
-            const upstream = featureRef;
-            if (await runGit(worktreePath, ['merge-base', 'HEAD', upstream]) !== await runGit(worktreePath, ['rev-parse', upstream]))
-              await runGit(worktreePath, ['rebase', '--autostash', upstream]);
-            if (await runGit(worktreePath, ['ls-files', '-u'])) rebaseConflict = await runGit(worktreePath, ['status', '--short']);
-          } catch (error) {
-            if (await gitRebaseInProgress(worktreePath, signal)) {
-              rebaseConflict = await runGit(worktreePath, ['status', '--short']);
-            } else {
-              const restoredBranch = await runGit(worktreePath, ['branch', '--show-current']).catch(() => '');
-              if (restoredBranch !== branch) await runGit(worktreePath, ['checkout', branch]);
-              throw new Error(`Could not rebase the saved mission branch onto its updated pull-request branch; the assigned branch was restored. ${error instanceof Error ? error.message : String(error)}`);
-            }
-          }
+      const rebaseInProgress = await assertAssignedBranch(worktreePath, branch, signal);
+      if (!rebaseInProgress && pr && !await runGit(worktreePath, ['ls-files', '-u'])) {
+        try {
+          if (await runGit(worktreePath, ['merge-base', 'HEAD', featureRef]) !== await runGit(worktreePath, ['rev-parse', featureRef]))
+            await runGit(worktreePath, ['rebase', '--autostash', featureRef]);
+        } catch (error) {
+          // Do not attempt a checkout or reset of an unrecognized Git state.
+          if (!await assertAssignedBranch(worktreePath, branch, signal)) throw error;
         }
       }
-      if (currentBranch !== branch && !rebaseConflict) throw new Error('Existing mission worktree is not on its assigned feature branch');
     } else {
       const branchExists = await runGit(repository, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]).then(() => true, () => false);
       await runGit(repository, ['worktree', 'add', ...(branchExists ? [] : ['-b', branch]), worktreePath,
         ...(branchExists ? [branch] : [pr ? featureRef : baseRef])]);
       if (branchExists) await runGit(worktreePath, ['checkout', branch]);
     }
-    const currentBranch = await runGit(worktreePath, ['branch', '--show-current']);
-    if (!rebaseConflict && (currentBranch === this.baseBranch || currentBranch !== branch))
-      throw new Error('Engineering worktrees may only use their assigned feature branch');
+    if (await assertAssignedBranch(worktreePath, branch, signal) || await runGit(worktreePath, ['ls-files', '-u']))
+      rebaseConflict = await runGit(worktreePath, ['status', '--short']) || 'An assigned-branch rebase is paused.';
     return { repositoryUrl, repositoryPath: repository, worktreePath, branch, baseBranch: this.baseBranch,
       pullRequestNumber: pr?.number, pullRequestUrl: pr?.url, rebaseConflict,
       inspectChanges: async () => {
@@ -348,6 +351,7 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     if (await realpath(workspace.repositoryPath) !== await realpath(this.repositoryPath) ||
       workspace.branch !== `factory/mission/${mission.id}` || workspace.baseBranch !== this.baseBranch ||
       workspace.baseBranch === workspace.branch ||
+      resolve(workspace.worktreePath) !== resolve(this.worktreeRoot, mission.id) ||
       await runGit(workspace.repositoryPath, ['config', '--get', 'remote.origin.url']) !== workspace.repositoryUrl)
       throw new Error('Refusing to publish outside the assigned repository feature branch');
     await assertSafeGitConfig(workspace.repositoryPath, runGit);
@@ -361,10 +365,9 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
       worktreeCommonDirectory !== repositoryCommonDirectory ||
       await runGit(canonicalWorktree, ['config', '--get', 'remote.origin.url']) !== workspace.repositoryUrl)
       throw new Error('Refusing to publish from a worktree outside the configured repository');
-    const branch = await runGit(canonicalWorktree, ['branch', '--show-current']);
-    const rebaseInProgress = await gitRebaseInProgress(canonicalWorktree, signal);
-    if ((!rebaseInProgress && branch !== workspace.branch) || branch === this.baseBranch)
-      throw new Error('Protected branch publication is not allowed');
+    if (await realpath(await runGit(canonicalWorktree, ['rev-parse', '--show-toplevel'])) !== canonicalWorktree)
+      throw new Error('Publication worktree path does not match its Git root');
+    const rebaseInProgress = await assertAssignedBranch(canonicalWorktree, workspace.branch, signal);
     const repo = githubRepository(workspace.repositoryUrl);
     const pr = await this.pullRequest(repo, workspace.branch, workspace.baseBranch, workspace.pullRequestNumber, signal);
     if (pr) onUpdate({ pull_request_number: pr.number, pull_request_url: pr.url, pull_request_title: pr.title });
@@ -384,7 +387,11 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
         if (rel === '..' || rel.startsWith('../') || isAbsolute(rel))
           throw new Error(`Unresolved conflict path escapes the assigned worktree: ${path}`);
         if (!info.isFile()) throw new Error(`Conflict resolution must be a regular file or deletion: ${path}`);
-        if (/^(?:<{7,}|={7,}|>{7,}|\|{7,})(?: |$)/m.test(await readFile(target, 'utf8')))
+        const [, , markerSize] = (await runGit(canonicalWorktree, ['check-attr', '-z', 'conflict-marker-size', '--', path])).split('\0');
+        const size = Number(markerSize);
+        const minSize = Number.isSafeInteger(size) && size > 0 ? Math.min(size, 7) : 7;
+        const markers = new RegExp(`^(?:<{${minSize},}|={${minSize},}|>{${minSize},}|\\|{${minSize},})(?: |\\r?$)`, 'm');
+        if (markers.test(await readFile(target, 'utf8')))
           throw new Error(`Resolve the remaining conflict markers before publishing: ${path}`);
       }
     }

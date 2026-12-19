@@ -23,9 +23,12 @@ const delay = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
 test('verification accepts explicit check argv, not shell snippets or inspection', () => {
   assert.doesNotThrow(() => assertVerificationArgv(['npm', '--prefix', 'factory/backend', 'run', 'typecheck']));
   assert.doesNotThrow(() => assertVerificationArgv(['pnpm', '-C', 'factory/backend', 'test']));
-  assert.doesNotThrow(() => assertVerificationArgv(['python3', '-m', 'pytest']));
+  assert.doesNotThrow(() => assertVerificationArgv(['python3', '-m', 'pytest', '-v']));
+  assert.doesNotThrow(() => assertVerificationArgv(['go', 'test', '-v', './...']));
   for (const argv of [['ls', '-la'], ['npm', '--version', 'test'], ['npm', 'view', 'test'],
-    ['npm', 'test\ntrue'], ['/bin/sh', '-c', 'npm test; true'], ['npm', 'test', '--if-present']])
+    ['npm', 'test\ntrue'], ['/bin/sh', '-c', 'npm test; true'], ['npm', 'test', '--if-present'],
+    ['tsc', '-v'], ['node', '--test', '-v'], ['go', 'test', '--help'], ['ctest', '-N'],
+    ['ctest', '--show-only=json-v1'], ['tsc', '--showConfig'], ['python3', '-m', 'pytest', '--fixtures']])
     assert.throws(() => assertVerificationArgv(argv), /actual test, build/);
 });
 
@@ -130,13 +133,19 @@ test('streamed response_done raw usage accumulates snake_case token details', ()
   { requests: 1, input_tokens: 100, cached_input_tokens: 5, output_tokens: 30, reasoning_tokens: 7, total_tokens: 130 });
 });
 
-test('the engineering namespace installs a public dependency in a clean workspace', async (context) => {
+test('the engineering namespace installs a locked public dependency in a clean workspace', async (context) => {
   if (process.env.FACTORY_TEST_REGISTRY !== '1') { context.skip('enable external registry smoke with FACTORY_TEST_REGISTRY=1'); return; }
   const root = join(directory, 'registry-smoke');
   await mkdir(root);
   await writeFile(join(root, '.git'), '');
-  const install = await runCommand(['npm', 'install', '--no-save', '--ignore-scripts', '--no-audit',
-    '--registry=https://registry.npmjs.org', '--fetch-retries=0', 'zod@4.6.7'], { cwd: root, timeoutMs: 60_000 });
+  const { packages } = JSON.parse(await readFile(new URL('../../../package-lock.json', import.meta.url), 'utf8'));
+  const lockedZod = packages['node_modules/zod'];
+  const manifest = { name: 'registry-smoke', version: '1.0.0', dependencies: { zod: lockedZod.version } };
+  await writeFile(join(root, 'package.json'), JSON.stringify(manifest));
+  await writeFile(join(root, 'package-lock.json'), JSON.stringify({ name: manifest.name, version: manifest.version,
+    lockfileVersion: 3, packages: { '': manifest, 'node_modules/zod': lockedZod } }));
+  const install = await runCommand(['npm', 'ci', '--ignore-scripts', '--no-audit',
+    '--registry=https://registry.npmjs.org', '--fetch-retries=0'], { cwd: root, timeoutMs: 60_000 });
   assert.equal(install.exitCode, 0, install.stderr || install.error);
   const requireDependency = await runCommand(['node', '-e', 'require("zod").z.string().parse("ok")'],
     { cwd: root, timeoutMs: 10_000, network: false });
@@ -376,6 +385,42 @@ test('commit references are persisted before pull-request creation can fail', as
   } finally { await service.close(); }
 });
 
+test('shutdown holds database ownership until cancelled publication drains', async () => {
+  let started!: () => void;
+  const entered = new Promise<void>((resolve) => { started = resolve; });
+  let release!: () => void;
+  const cleanup = new Promise<void>((resolve) => { release = resolve; });
+  let publicationSignal: AbortSignal | undefined;
+  const repository: RepositoryOperations = { ...fakeRepository(directory, { prepared: [] }),
+    async publish(_mission, _workspace, _result, onUpdate, signal) {
+      publicationSignal = signal;
+      started();
+      await cleanup;
+      onUpdate?.({ commit_sha: 'late-update' });
+      return { commitSha: 'late-update', pullRequestNumber: 42, pullRequestUrl: 'late-url', pullRequestTitle: 'Late' };
+    } };
+  const executor: EngineeringExecutor = { async run() { return { summary: 'Verified', verification: passed, finished: true }; } };
+  const service = makeService('shutdown-publication.sqlite', executor, repository);
+  try {
+    const mission = readyMission(service, 'Interrupted publication');
+    service.commissionMission(mission.id);
+    await entered;
+    const closing = service.close();
+    assert.equal(publicationSignal?.aborted, true);
+    await delay(1100); // Past the model shutdown grace period.
+    assert.throws(() => makeService('shutdown-publication.sqlite', executor, repository), /already owned/i);
+    release();
+    await closing;
+    const restarted = makeService('shutdown-publication.sqlite', executor, repository);
+    try {
+      const interrupted = restarted.getEngineeringExecution(mission.id)!;
+      assert.equal(interrupted.status, 'failed');
+      assert.equal(interrupted.commit_sha, null);
+      assert.equal(interrupted.pull_request_number, null);
+    } finally { await restarted.close(); }
+  } finally { release(); await service.close(); }
+});
+
 test('engineering file tools reject traversal, symlink escapes, and git metadata access', async (context) => {
   try { execFileSync('bwrap', ['--version'], { stdio: 'ignore' }); }
   catch { context.skip('bubblewrap is not installed on this test host'); return; }
@@ -400,6 +445,8 @@ test('engineering file tools reject traversal, symlink escapes, and git metadata
   assert.equal(await call('write_file', { path: 'dangling-link', content: 'overwrite' }), 'An error occurred while running the tool.');
   assert.equal(await call('read_file', { path: '.git/config' }), 'An error occurred while running the tool.');
   assert.equal(await call('write_file', { path: '.git', content: 'gitdir: /tmp/redirect' }), 'An error occurred while running the tool.');
+  const exploration = JSON.parse(await call('execute_command', { command: 'printf "development command"', timeoutMs: null }) as string);
+  assert.equal(exploration.exitCode, 0);
   await call('finish_engineering', { summary: 'Claimed success', verification: passed });
   assert.deepEqual(verification, []);
   assert.equal(await readFile(outside, 'utf8'), 'secret');
@@ -414,18 +461,24 @@ test('GitHub repository operations create isolated mission worktrees without cha
   execFileSync('git', ['config', 'user.name', 'Factory Test'], { cwd: checkout });
   execFileSync('git', ['config', 'user.email', 'factory-test@example.com'], { cwd: checkout });
   await (await import('node:fs/promises')).writeFile(join(checkout, 'README.md'), 'Base branch\n', 'utf8');
-  execFileSync('git', ['add', 'README.md'], { cwd: checkout });
+  await writeFile(join(checkout, '.gitattributes'), 'implementation.txt conflict-marker-size=6\n');
+  execFileSync('git', ['add', 'README.md', '.gitattributes'], { cwd: checkout });
   execFileSync('git', ['commit', '-m', 'Initial base'], { cwd: checkout, stdio: 'ignore' });
   execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: checkout, stdio: 'ignore' });
   execFileSync('git', ['remote', 'set-url', 'origin', 'https://github.com/example/repo.git'], { cwd: checkout });
 
   const verificationRuns: string[] = [];
+  let replayedFile: string | undefined;
   let alterDuringVerification = false;
   let checkStarted: (() => void) | undefined;
   const operations = new GitHubRepositoryOperations({ repositoryPath: checkout, worktreeRoot: worktrees, gitRemoteUrl: remote,
     commandRunner: async (command, options) => {
       verificationRuns.push(Array.isArray(command) ? command.join(' ') : command);
       checkStarted?.();
+      replayedFile = await readFile(join(options.cwd, 'replayed.txt'), 'utf8').catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+        return undefined;
+      });
       const checked = await runCommand(command, { ...options, network: false });
       if (alterDuringVerification) await writeFile(join(options.cwd, 'implementation.txt'), 'changed after check\n');
       return checked;
@@ -604,6 +657,9 @@ exit 2
       await writeFile(join(resumedWorkspace.worktreePath, 'implementation.txt'), 'saved mission work\n');
       execFileSync('git', ['add', 'implementation.txt'], { cwd: resumedWorkspace.worktreePath });
       execFileSync('git', ['commit', '-m', 'Save interrupted mission work'], { cwd: resumedWorkspace.worktreePath, stdio: 'ignore' });
+      await writeFile(join(resumedWorkspace.worktreePath, 'replayed.txt'), 'second saved commit\n');
+      execFileSync('git', ['add', 'replayed.txt'], { cwd: resumedWorkspace.worktreePath });
+      execFileSync('git', ['commit', '-m', 'Save later mission work'], { cwd: resumedWorkspace.worktreePath, stdio: 'ignore' });
       const humanCheckout = join(directory, 'human-pr-checkout');
       execFileSync('git', ['clone', remote, humanCheckout], { stdio: 'ignore' });
       execFileSync('git', ['checkout', '-b', first.branch, `origin/${first.branch}`], { cwd: humanCheckout, stdio: 'ignore' });
@@ -613,13 +669,41 @@ exit 2
       execFileSync('git', ['add', 'implementation.txt'], { cwd: humanCheckout });
       execFileSync('git', ['commit', '-m', 'Update PR branch'], { cwd: humanCheckout, stdio: 'ignore' });
       execFileSync('git', ['push', 'origin', first.branch], { cwd: humanCheckout, stdio: 'ignore' });
+
+      const localGit = (args: string[]) => execFileSync('git', args, { cwd: resumedWorkspace.worktreePath, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+      const complete = { summary: 'Ready to publish', verification: passed, finished: true };
+      await assert.rejects(operations.publish(firstMission, { ...resumedWorkspace, worktreePath: second.worktreePath }, complete), /outside the assigned repository/i);
+      localGit(['checkout', '-b', 'unrelated']);
+      const unrelatedTip = localGit(['rev-parse', 'refs/heads/unrelated']);
+      await assert.rejects(operations.prepare(firstMission, resumedWorkspace), /not on its assigned feature branch/i);
+      await assert.rejects(operations.publish(firstMission, resumedWorkspace, complete), /not on its assigned feature branch/i);
+      assert.equal(localGit(['branch', '--show-current']), 'unrelated');
+      assert.equal(localGit(['rev-parse', 'refs/heads/unrelated']), unrelatedTip);
+      assert.equal(localGit(['status', '--porcelain']), '');
+      localGit(['fetch', remote, first.branch]);
+      assert.throws(() => localGit(['rebase', 'FETCH_HEAD']), /could not apply/i);
+      const pausedHead = localGit(['rev-parse', 'HEAD']);
+      const pausedIndex = localGit(['ls-files', '-u']);
+      assert.ok(pausedIndex);
+      await assert.rejects(operations.prepare(firstMission, resumedWorkspace), /paused Git operation does not belong/i);
+      await assert.rejects(operations.publish(firstMission, resumedWorkspace, complete), /paused Git operation does not belong/i);
+      assert.equal(localGit(['rev-parse', 'refs/heads/unrelated']), unrelatedTip);
+      assert.equal(localGit(['rev-parse', 'HEAD']), pausedHead);
+      assert.equal(localGit(['ls-files', '-u']), pausedIndex);
+      localGit(['rebase', '--abort']);
+      localGit(['checkout', '--detach']);
+      await assert.rejects(operations.prepare(firstMission, resumedWorkspace), /detached mission worktree/i);
+      localGit(['checkout', first.branch]);
+      localGit(['config', '--local', '--unset', 'user.name']);
+      localGit(['config', '--local', '--unset', 'user.email']);
+
       const conflicted = await operations.prepare(firstMission, resumedWorkspace);
       assert.match(conflicted.rebaseConflict ?? '', /implementation\.txt/);
       assert.match(execFileSync('git', ['status', '--short'], { cwd: conflicted.worktreePath, encoding: 'utf8' }), /UU implementation\.txt/);
       const recoveredConflict = await operations.prepare(firstMission, conflicted);
       assert.match(recoveredConflict.rebaseConflict ?? '', /implementation\.txt/);
       const conflictFile = await readFile(join(recoveredConflict.worktreePath, 'implementation.txt'), 'utf8');
-      assert.match(conflictFile, /<<<<<<<|=======|>>>>>>>/);
+      assert.match(conflictFile, /^<{6} HEAD$/m);
       const conflictOutside = join(directory, 'conflict-outside.txt');
       await writeFile(conflictOutside, 'outside data');
       await rm(join(recoveredConflict.worktreePath, 'implementation.txt'));
@@ -634,6 +718,9 @@ exit 2
       const recoveredRebase = await operations.publish(firstMission, recoveredConflict,
         { summary: 'Resolved the updated PR branch conflict.', verification: passed, finished: true });
       assert.equal(recoveredRebase.pullRequestNumber, 42);
+      assert.equal(replayedFile, 'second saved commit\n');
+      assert.equal(localGit(['show', '-s', '--format=%cn <%ce>', recoveredRebase.commitSha]), 'Factory Engineering Agent <engineering-agent@users.noreply.github.com>');
+      assert.equal(localGit(['ls-remote', remote, `refs/heads/${first.branch}`]).split('\t')[0], recoveredRebase.commitSha);
       assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: recoveredConflict.worktreePath, encoding: 'utf8' }).trim(), '');
     } finally {
       if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath;
