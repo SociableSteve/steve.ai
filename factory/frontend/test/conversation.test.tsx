@@ -934,7 +934,11 @@ describe('conversation workspace', () => {
     const user = userEvent.setup();
     render(<ConversationApp />);
     await screen.findByText('Hello');
-    const first = await waitFor(() => MockEventSource.instances[0]);
+    const first = await waitFor(() => {
+      const stream = MockEventSource.instances[0];
+      expect(stream).toBeDefined();
+      return stream!;
+    });
     await user.click(screen.getByRole('button', { name: 'New conversation' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Creation failed');
     await user.click(screen.getByRole('button', { name: 'Try again' }));
@@ -1033,7 +1037,11 @@ describe('conversation workspace', () => {
 
     render(<ConversationApp />);
     await screen.findByText('Partial');
-    const stream = await waitFor(() => MockEventSource.instances[0]);
+    const stream = await waitFor(() => {
+      const active = MockEventSource.instances[0];
+      expect(active).toBeDefined();
+      return active!;
+    });
     const transcript = screen.getByLabelText('Conversation messages');
     Object.defineProperties(transcript, {
       scrollHeight: { configurable: true, value: 800 },
