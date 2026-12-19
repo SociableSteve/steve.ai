@@ -127,7 +127,10 @@ test('GitHub review inspection exposes unresolved findings through read-only pla
   await mkdir(bin);
   const argsFile = join(directory, 'args.txt');
   const fixture = JSON.stringify({ data: { repository: { pullRequest: {
-    reviews: { nodes: [{ author: { login: 'reviewer' }, state: 'CHANGES_REQUESTED', body: 'Please cover empty input.', url: 'https://github.com/example/project/pull/42#review' }] },
+    reviews: { nodes: [
+      { author: { login: 'reviewer' }, state: 'CHANGES_REQUESTED', body: 'Please cover empty input.', url: 'https://github.com/example/project/pull/42#review' },
+      { author: { login: 'approver' }, state: 'APPROVED', body: 'Looks good.', url: 'https://github.com/example/project/pull/42#approval' },
+    ] },
     reviewThreads: { nodes: [
       { isResolved: true, path: 'old.ts', line: 1, comments: { nodes: [{ author: { login: 'reviewer' }, body: 'Already resolved', url: 'https://example.test/resolved' }] } },
       { isResolved: false, path: 'src/value.ts', line: 12, comments: { nodes: [{ author: { login: 'reviewer' }, body: 'Handle null too.', url: 'https://example.test/open' }] } },
@@ -152,6 +155,7 @@ test('GitHub review inspection exposes unresolved findings through read-only pla
     pullRequestNumber: 42, pullRequestUrl: 'https://github.com/example/project/pull/42' };
   const feedback = await new GitHubRepositoryOperations({ repositoryPath: directory }).reviewFeedback(mission, workspace);
   assert.match(feedback, /Please cover empty input/);
+  assert.doesNotMatch(feedback, /Looks good/);
   assert.ok(feedback.includes('src/value.ts:12') && feedback.includes('Handle null too.'));
   assert.doesNotMatch(feedback, /Already resolved/);
   const args = await readFile(argsFile, 'utf8');

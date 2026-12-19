@@ -1282,11 +1282,22 @@ function MissionWorkspace({
 }) {
   const [remediating, setRemediating] = useState(false);
   const selected = missions.find(({ id }) => id === selectedId);
+  const refreshRef = useRef(onRefresh);
+  const refreshingRef = useRef(false);
+  const hasActiveExecutions = missions.some(({ engineering_execution }) =>
+    engineering_execution && !['completed', 'failed', 'budget_exhausted'].includes(engineering_execution.status));
   useEffect(() => {
-    if (!selected?.engineering_execution || ['completed', 'failed', 'budget_exhausted'].includes(selected.engineering_execution.status)) return;
-    const timer = setInterval(onRefresh, 2000);
+    refreshRef.current = onRefresh;
+  }, [onRefresh]);
+  useEffect(() => {
+    if (!hasActiveExecutions) return;
+    const timer = setInterval(() => {
+      if (refreshingRef.current) return;
+      refreshingRef.current = true;
+      void Promise.resolve().then(() => refreshRef.current()).finally(() => { refreshingRef.current = false; });
+    }, 2000);
     return () => clearInterval(timer);
-  }, [selected?.engineering_execution?.status, selectedId, onRefresh]);
+  }, [hasActiveExecutions]);
   return (
     <section className="mission-workspace" aria-label="Mission workspace">
       <header className="mission-heading">

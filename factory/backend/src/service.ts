@@ -163,7 +163,7 @@ export class ConversationService implements MissionOperations {
   }
 
   private engineeringUsage(missionId: string): EngineeringUsage {
-    const totals = { ...emptyEngineeringUsage };
+    const totals: EngineeringUsage = { ...emptyEngineeringUsage, usage_status: 'complete' };
     for (const execution of this.getEngineeringExecutions(missionId)) {
       for (const key of ['requests', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens', 'elapsed_ms'] as const)
         totals[key] += execution.usage[key];
@@ -202,8 +202,15 @@ export class ConversationService implements MissionOperations {
           .run(executionId, id, JSON.stringify(progress), JSON.stringify(emptyEngineeringUsage), '[]', previous!.repository_url, previous!.branch,
             previous!.worktree_path, previous!.commit_sha, previous!.pull_request_number, previous!.pull_request_url, previous!.pull_request_title, timestamp, timestamp);
       } else if (previous) {
+        const earlier = previous.attempt_history.reduce((sum, entry) => {
+          for (const key of ['requests', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens', 'elapsed_ms'] as const)
+            sum[key] += entry.usage[key];
+          return sum;
+        }, { requests: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_tokens: 0, total_tokens: 0, elapsed_ms: 0 });
+        const attemptUsage: EngineeringUsage = { ...previous.usage };
+        for (const key of Object.keys(earlier) as (keyof typeof earlier)[]) attemptUsage[key] = Math.max(0, previous.usage[key] - earlier[key]);
         const attemptHistory = [...previous.attempt_history, { attempt: previous.attempt, status: previous.status,
-          usage: previous.usage, verification: previous.verification, outcome: previous.error ?? previous.status,
+          usage: attemptUsage, verification: previous.verification, outcome: previous.error ?? previous.status,
           completed_at: previous.completed_at }];
         this.database.connection.prepare("UPDATE engineering_executions SET status='queued', progress_json=?, attempts_json=?, error=NULL, attempt=attempt+1, updated_at=?, started_at=NULL, completed_at=NULL WHERE execution_id=? AND status IN ('failed','budget_exhausted')")
           .run(JSON.stringify(progress), JSON.stringify(attemptHistory), timestamp, executionId);
@@ -272,29 +279,34 @@ export class ConversationService implements MissionOperations {
     try {
       const workspace = await repository.prepare(mission, { repositoryUrl: execution.repository_url ?? undefined,
         branch: execution.branch ?? undefined, worktreePath: execution.worktree_path ?? undefined,
-        pullRequestNumber: execution.pull_request_number ?? undefined, pullRequestUrl: execution.pull_request_url ?? undefined });
+        pullRequestNumber: execution.pull_request_number ?? undefined, pullRequestUrl: execution.pull_request_url ?? undefined }, controller.signal);
+      if (controller.signal.aborted) return;
       if (execution.pull_request_number) {
-        workspace.reviewFeedback = await repository.reviewFeedback(mission, workspace);
+        workspace.reviewFeedback = await repository.reviewFeedback(mission, workspace, controller.signal);
+        if (controller.signal.aborted) return;
         this.addEngineeringProgress(missionId, `Loaded outstanding review feedback for pull request #${execution.pull_request_number}.`);
       }
       this.updateEngineering(missionId, { status: 'implementing', repository_url: workspace.repositoryUrl,
         branch: workspace.branch, worktree_path: workspace.worktreePath });
       this.addEngineeringProgress(missionId, `Prepared isolated worktree on ${workspace.branch}.`);
       const result = await executor.run(mission, workspace,
-        (message) => this.addEngineeringProgress(missionId, message),
+        (message) => { if (!controller.signal.aborted) this.addEngineeringProgress(missionId, message); },
         (usage) => {
+          if (controller.signal.aborted) return;
           const combined: EngineeringUsage = { ...usage,
             requests: usageAtStart.requests + usage.requests, input_tokens: usageAtStart.input_tokens + usage.input_tokens,
             cached_input_tokens: usageAtStart.cached_input_tokens + usage.cached_input_tokens,
             output_tokens: usageAtStart.output_tokens + usage.output_tokens,
             reasoning_tokens: usageAtStart.reasoning_tokens + usage.reasoning_tokens,
-            total_tokens: usageAtStart.total_tokens + usage.total_tokens, elapsed_ms: usageAtStart.elapsed_ms + usage.elapsed_ms };
+            total_tokens: usageAtStart.total_tokens + usage.total_tokens, elapsed_ms: usageAtStart.elapsed_ms + usage.elapsed_ms,
+            usage_status: (execution.attempt > 1 && usageAtStart.usage_status === 'partial') || usage.usage_status === 'partial' ? 'partial' : 'complete' };
           this.updateEngineering(missionId, { usage: combined });
           // The configured budget applies to one execution attempt. Keep cumulative
           // usage for mission accounting, but allow a resumed attempt a fresh budget.
           if (usage.total_tokens >= this.engineeringMaxTokens) { budgetExhausted = true; controller.abort(); }
         },
         (evidence) => {
+          if (controller.signal.aborted) return;
           const merged = [...(this.getEngineeringExecution(missionId)?.verification ?? [])];
           for (const item of evidence) {
             const index = merged.findIndex(({ command }) => command === item.command);
@@ -304,19 +316,23 @@ export class ConversationService implements MissionOperations {
         },
         controller.signal);
       if (budgetExhausted) throw new Error(`Engineering token budget exhausted (${this.engineeringMaxTokens} tokens)`);
+      if (controller.signal.aborted) return;
       if (!result.finished) throw new Error('Engineering agent did not complete finish_engineering; worktree is preserved for recovery');
       if (result.verification.length === 0) throw new Error('Engineering agent did not record any verification commands');
       this.updateEngineering(missionId, { status: 'verifying', verification: result.verification });
       if (result.verification.some(({ exit_code }) => exit_code !== 0)) throw new Error('One or more verification commands failed');
+      if (controller.signal.aborted) return;
       this.updateEngineering(missionId, { status: 'publishing' });
       this.addEngineeringProgress(missionId, 'Verification complete; preparing commit and pull request.');
       const published = await repository.publish(mission, workspace, result,
-        (references) => this.updateEngineering(missionId, references));
+        (references) => { if (!controller.signal.aborted) this.updateEngineering(missionId, references); }, controller.signal);
+      if (controller.signal.aborted) return;
       this.updateEngineering(missionId, { status: 'completed', commit_sha: published.commitSha,
         pull_request_number: published.pullRequestNumber, pull_request_url: published.pullRequestUrl,
         pull_request_title: published.pullRequestTitle, error: null, completed_at: now() });
       this.addEngineeringProgress(missionId, `Pull request opened: ${published.pullRequestUrl}`);
     } catch (error) {
+      if (signal.aborted) return;
       const message = error instanceof Error ? error.message : String(error);
       const current = this.getEngineeringExecution(missionId)!;
       this.updateEngineering(missionId, { status: budgetExhausted ? 'budget_exhausted' : 'failed', error: message,

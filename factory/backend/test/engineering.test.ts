@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { createProductOwnerTools, type AgentExecutor, type AgentUsage } from '../src/agent.ts';
-import { createEngineeringTools, isPathInside, type EngineeringExecutor, type EngineeringWorkspace, type RepositoryOperations, type VerificationEvidence } from '../src/engineering.ts';
+import { isVerificationCommand, parseEngineeringCommand } from '../src/command.ts';
+import { createEngineeringTools, isPathInside, usageFromRaw, type EngineeringExecutor, type EngineeringWorkspace, type RepositoryOperations, type VerificationEvidence } from '../src/engineering.ts';
 import { ConversationService, HttpError } from '../src/service.ts';
 import { GitHubRepositoryOperations } from '../src/repository.ts';
 
@@ -16,6 +17,28 @@ let directory: string;
 before(async () => { directory = await mkdtemp(join(tmpdir(), 'factory-engineering-')); });
 after(async () => { await rm(directory, { recursive: true, force: true }); });
 const delay = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('engineering commands are tokenized without a shell and only test/build checks satisfy verification', () => {
+  assert.deepEqual(parseEngineeringCommand(`npm --prefix 'factory/backend' run typecheck`), ['npm', '--prefix', 'factory/backend', 'run', 'typecheck']);
+  assert.equal(isVerificationCommand(['npm', 'run', 'test']), true);
+  assert.equal(isVerificationCommand(['npm', 'run', 'typecheck']), true);
+  assert.equal(isVerificationCommand(['ls', '-la']), false);
+  assert.equal(isVerificationCommand(['git', 'status']), false);
+  assert.throws(() => parseEngineeringCommand("g''it push origin main"), /approved project tools|read-only Git/i);
+  assert.throws(() => parseEngineeringCommand('env gh pr merge 42'), /approved project tools/i);
+  assert.throws(() => parseEngineeringCommand('npm test; gh pr merge 42'), /Shell operators/i);
+});
+
+test('streamed response_done raw usage accumulates snake_case token details', () => {
+  const usage = usageFromRaw({ response: { rawUsage: {
+    input_tokens: 100, output_tokens: 30, total_tokens: 130,
+    input_tokens_details: { cached_tokens: 5 }, output_tokens_details: { reasoning_tokens: 7 },
+  } } }, { requests: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0,
+    reasoning_tokens: 0, total_tokens: 0, elapsed_ms: 0, usage_status: 'partial' });
+  assert.deepEqual({ requests: usage.requests, input_tokens: usage.input_tokens, cached_input_tokens: usage.cached_input_tokens,
+    output_tokens: usage.output_tokens, reasoning_tokens: usage.reasoning_tokens, total_tokens: usage.total_tokens },
+  { requests: 1, input_tokens: 100, cached_input_tokens: 5, output_tokens: 30, reasoning_tokens: 7, total_tokens: 130 });
+});
 
 function readyMission(service: ConversationService, title: string) {
   const conversation = service.createConversation();
@@ -86,6 +109,7 @@ test('Product Owner deterministically commissions only actionable missions witho
     assert.deepEqual(persisted.verification, passed);
     assert.equal(persisted.commit_sha, `commit-${draft.id.slice(0, 8)}`);
     assert.equal(persisted.usage.total_tokens, 15);
+    assert.equal(service.getMission(draft.id).engineering_usage.usage_status, 'complete');
     assert.equal(persisted.progress.some(({ message }) => message.includes('Inspected repository')), true);
   } finally { await service.close(); }
 });
@@ -133,8 +157,8 @@ test('failed executions retain incremental usage and resume on the same worktree
   const executor: EngineeringExecutor = { async run(_mission, _workspace, _progress, usage, verification) {
     attempt++;
     usage({ ...completeUsage, requests: 2, total_tokens: 31, usage_status: 'partial' });
-    verification([{ command: 'npm test', exit_code: attempt === 1 ? 1 : 0, summary: attempt === 1 ? 'Initial test failure' : 'Tests pass after fix' }]);
-    if (attempt === 1) throw new Error('temporary model interruption');
+    verification([{ command: 'npm test', exit_code: attempt < 3 ? 1 : 0, summary: attempt < 3 ? `Attempt ${attempt} test failure` : 'Tests pass after fix' }]);
+    if (attempt < 3) throw new Error('temporary model interruption');
     return { summary: 'Fixed the test failure and completed the implementation.', verification: passed, finished: true };
   } };
   const service = makeService('recovery.sqlite', executor, repository);
@@ -145,15 +169,23 @@ test('failed executions retain incremental usage and resume on the same worktree
     assert.equal(failed.usage.total_tokens, 31);
     assert.equal(failed.verification[0].exit_code, 1);
     service.commissionMission(mission.id);
+    const secondFailed = await waitFor(service, mission.id, ['failed']);
+    assert.equal(secondFailed.usage.total_tokens, 62);
+    service.commissionMission(mission.id);
     const done = await waitFor(service, mission.id, ['completed']);
-    assert.equal(done.attempt, 2);
-    assert.equal(done.usage.total_tokens, 62);
-    assert.equal(done.attempt_history.length, 1);
+    assert.equal(done.attempt, 3);
+    assert.equal(done.usage.total_tokens, 93);
+    assert.equal(done.attempt_history.length, 2);
     assert.equal(done.attempt_history[0].status, 'failed');
-    assert.equal(done.attempt_history[0].verification[0].summary, 'Initial test failure');
+    assert.equal(done.attempt_history[0].verification[0].summary, 'Attempt 1 test failure');
     assert.equal(done.attempt_history[0].outcome, 'temporary model interruption');
-    assert.equal(calls.prepared.length, 2);
+    assert.equal(done.attempt_history[1].usage.total_tokens, 31);
+    assert.equal(done.attempt_history[1].verification[0].summary, 'Attempt 2 test failure');
+    assert.equal(done.usage.usage_status, 'partial');
+    assert.equal(service.getMission(mission.id).engineering_usage.usage_status, 'partial');
+    assert.equal(calls.prepared.length, 3);
     assert.equal(calls.prepared[1].worktreePath, calls.prepared[0].worktreePath);
+    assert.equal(calls.prepared[2].worktreePath, calls.prepared[0].worktreePath);
     assert.equal(done.verification[0].exit_code, 0);
   } finally { await service.close(); }
 });
@@ -224,7 +256,12 @@ test('engineering filesystem and command tools reject traversal and protected gi
   assert.equal(await call('read_file', { path: 'outside-link' }), 'An error occurred while running the tool.');
   assert.equal(await call('write_file', { path: 'outside-link', content: 'overwrite' }), 'An error occurred while running the tool.');
   assert.equal(await call('write_file', { path: 'dangling-link', content: 'overwrite' }), 'An error occurred while running the tool.');
+  assert.equal(await call('read_file', { path: '.git/config' }), 'An error occurred while running the tool.');
+  assert.equal(await call('write_file', { path: '.git', content: 'gitdir: /tmp/redirect' }), 'An error occurred while running the tool.');
   assert.equal(await call('execute_command', { command: 'cat ../outside-secret.txt' }), 'An error occurred while running the tool.');
+  assert.equal(await call('execute_command', { command: "g''it push origin main" }), 'An error occurred while running the tool.');
+  assert.equal(await call('execute_command', { command: 'env gh pr merge 42' }), 'An error occurred while running the tool.');
+  assert.equal(await call('execute_command', { command: 'cat outside-link' }), 'An error occurred while running the tool.');
   await call('finish_engineering', { summary: 'Claimed success', verification: passed });
   assert.deepEqual(verification, []);
   assert.equal(await readFile(outside, 'utf8'), 'secret');
@@ -254,6 +291,18 @@ test('GitHub repository operations create isolated mission worktrees without cha
     await assert.rejects(nestedWorktreeRoot.prepare(firstMission), /outside the authorized repository/i);
     const first = await operations.prepare(firstMission);
     const second = await operations.prepare(secondMission);
+    const otherCheckout = join(directory, 'other-checkout');
+    execFileSync('git', ['clone', remote, otherCheckout], { stdio: 'ignore' });
+    execFileSync('git', ['config', '--add', `url.file://${remote}.insteadOf`, 'git@github.com:example/repo.git'], { cwd: otherCheckout });
+    execFileSync('git', ['remote', 'set-url', 'origin', 'git@github.com:example/repo.git'], { cwd: otherCheckout });
+    const otherRepository = new GitHubRepositoryOperations({ repositoryPath: otherCheckout, worktreeRoot: worktrees });
+    await assert.rejects(otherRepository.prepare(firstMission, first), /different configured repository/i);
+    const fileTools = createEngineeringTools(first, () => {}, new AbortController().signal, () => {});
+    const readFileTool = fileTools.find(({ name }) => name === 'read_file')!;
+    await symlink(join(checkout, '.git'), join(first.worktreePath, 'git-metadata-link'));
+    assert.equal(await readFileTool.invoke({} as never, JSON.stringify({ path: '.git' })), 'An error occurred while running the tool.');
+    assert.equal(await readFileTool.invoke({} as never, JSON.stringify({ path: 'git-metadata-link/config' })), 'An error occurred while running the tool.');
+    await rm(join(first.worktreePath, 'git-metadata-link'), { force: true });
     assert.equal(first.branch, `factory/mission/${firstMission.id}`);
     assert.equal(execFileSync('git', ['branch', '--show-current'], { cwd: first.worktreePath, encoding: 'utf8' }).trim(), first.branch);
     assert.notEqual(first.worktreePath, second.worktreePath);
@@ -270,7 +319,7 @@ test('GitHub repository operations create isolated mission worktrees without cha
     const gh = join(bin, 'gh');
     const ghScript = `#!/bin/sh
 if [ "$1 $2" = "pr view" ]; then
-  if [ "$3" = "42" ]; then printf '{"number":42,"url":"https://github.com/example/repo/pull/42","title":"Mission PR","headRefName":"%s","baseRefName":"main"}\n' "$TEST_GH_HEAD"; exit 0; fi
+  if [ "$3" = "42" ]; then printf '{"number":42,"url":"https://github.com/example/repo/pull/42","title":"Mission PR","headRefName":"%s","baseRefName":"main","state":"%s"}\n' "$TEST_GH_HEAD" "$TEST_GH_STATE"; exit 0; fi
   if [ -f "$TEST_GH_PR_FILE" ]; then echo '{"number":42,"url":"https://github.com/example/repo/pull/42","title":"Mission PR"}'; exit 0; fi
   exit 1
 fi
@@ -282,10 +331,12 @@ exit 2
     const originalPath = process.env.PATH;
     const originalMarker = process.env.TEST_GH_PR_FILE;
     const originalHead = process.env.TEST_GH_HEAD;
+    const originalState = process.env.TEST_GH_STATE;
     const originalCreateCount = process.env.TEST_GH_CREATE_COUNT;
     process.env.PATH = `${bin}${process.platform === 'win32' ? ';' : ':'}${originalPath ?? ''}`;
     process.env.TEST_GH_PR_FILE = marker;
     process.env.TEST_GH_HEAD = first.branch;
+    process.env.TEST_GH_STATE = 'OPEN';
     process.env.TEST_GH_CREATE_COUNT = join(directory, 'mock-gh-create-count');
     try {
       const updates: Record<string, unknown>[] = [];
@@ -303,7 +354,14 @@ exit 2
       assert.equal(existingWorkspace.worktreePath, first.worktreePath);
       assert.equal(existingWorkspace.branch, first.branch);
       await writeFile(join(existingWorkspace.worktreePath, 'remediation.txt'), 'review fix\n', 'utf8');
-      const remediation = await operations.publish(firstMission, existingWorkspace,
+      const resumedWorkspace = await operations.prepare(firstMission, existingWorkspace);
+      assert.equal(await readFile(join(resumedWorkspace.worktreePath, 'remediation.txt'), 'utf8'), 'review fix\n');
+      process.env.TEST_GH_STATE = 'CLOSED';
+      await assert.rejects(operations.publish(firstMission, resumedWorkspace,
+        { summary: 'Closed PR must not publish.', verification: passed, finished: true }), /not open/i);
+      assert.match(execFileSync('git', ['status', '--porcelain'], { cwd: resumedWorkspace.worktreePath, encoding: 'utf8' }), /remediation.txt/);
+      process.env.TEST_GH_STATE = 'OPEN';
+      const remediation = await operations.publish(firstMission, resumedWorkspace,
         { summary: 'Addressed review feedback.', verification: passed, finished: true });
       assert.equal(remediation.pullRequestNumber, 42);
       assert.equal(remediation.pullRequestUrl, result.pullRequestUrl);
@@ -312,6 +370,7 @@ exit 2
       if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath;
       if (originalMarker === undefined) delete process.env.TEST_GH_PR_FILE; else process.env.TEST_GH_PR_FILE = originalMarker;
       if (originalHead === undefined) delete process.env.TEST_GH_HEAD; else process.env.TEST_GH_HEAD = originalHead;
+      if (originalState === undefined) delete process.env.TEST_GH_STATE; else process.env.TEST_GH_STATE = originalState;
       if (originalCreateCount === undefined) delete process.env.TEST_GH_CREATE_COUNT; else process.env.TEST_GH_CREATE_COUNT = originalCreateCount;
     }
   } finally { await service.close(); }

@@ -4,23 +4,53 @@ import { spawn } from 'node:child_process';
 import type { EngineeringExecution, Mission } from './missions.ts';
 import type { EngineeringResult, EngineeringWorkspace, RepositoryOperations } from './engineering.ts';
 
-function git(cwd: string, args: string[]) {
-  return run('git', ['-C', cwd, ...args], cwd);
+const processGroups = process.platform !== 'win32';
+const repositoryCommandTimeoutMs = 120_000;
+
+function git(cwd: string, args: string[], signal?: AbortSignal) {
+  return run('git', ['-C', cwd, ...args], cwd, signal);
 }
 
-function run(program: string, args: string[], cwd: string): Promise<string> {
+async function gitCommonDirectory(cwd: string, signal?: AbortSignal) {
+  return realpath(resolve(cwd, await git(cwd, ['rev-parse', '--git-common-dir'], signal)));
+}
+
+function run(program: string, args: string[], cwd: string, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) return Promise.reject(new Error('Repository operation cancelled'));
   return new Promise((resolvePromise, reject) => {
-    const child = spawn(program, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
+    const child = spawn(program, args, { cwd, detached: processGroups, stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
+    let settled = false;
+    const terminate = () => {
+      if (child.pid === undefined) return;
+      try { process.kill(processGroups ? -child.pid : child.pid, 'SIGKILL'); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') child.kill('SIGKILL'); }
+    };
+    let interrupted: Error | undefined;
+    const timer = setTimeout(() => { interrupted = new Error(`${program} timed out after ${repositoryCommandTimeoutMs} ms`); terminate(); }, repositoryCommandTimeoutMs);
+    const abort = () => { interrupted = new Error('Repository operation cancelled'); terminate(); };
+    const finish = (error?: Error, output = '') => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      if (error) reject(error); else resolvePromise(output);
+    };
+    signal?.addEventListener('abort', abort, { once: true });
     child.stdout.on('data', (chunk: Buffer) => stdout.push(chunk));
     child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
-    child.once('error', reject);
+    child.once('error', (error) => finish(error));
     child.once('close', (code) => {
-      if (code !== 0) reject(new Error(`${program} ${args.join(' ')} failed (${code}): ${Buffer.concat(stderr).toString('utf8').trim()}`));
-      else resolvePromise(Buffer.concat(stdout).toString('utf8').trim());
+      if (interrupted) finish(interrupted);
+      else if (code !== 0) finish(new Error(`${program} ${args.join(' ')} failed (${code}): ${Buffer.concat(stderr).toString('utf8').trim()}`));
+      else finish(undefined, Buffer.concat(stdout).toString('utf8').trim());
     });
   });
+}
+
+function throwIfAborted(signal?: AbortSignal) {
+  if (signal?.aborted) throw new Error('Repository operation cancelled');
 }
 
 function githubRepository(remote: string) {
@@ -41,12 +71,17 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     this.worktreeRoot = resolve(options.worktreeRoot ?? resolve(dirname(this.repositoryPath), '.factory-worktrees'));
   }
 
-  async prepare(mission: Mission, existing: Partial<EngineeringWorkspace> = {}): Promise<EngineeringWorkspace> {
+  async prepare(mission: Mission, existing: Partial<EngineeringWorkspace> = {}, signal?: AbortSignal): Promise<EngineeringWorkspace> {
+    const runGit = (cwd: string, args: string[]) => git(cwd, args, signal);
+    throwIfAborted(signal);
     const repository = await realpath(this.repositoryPath);
-    const root = await git(repository, ['rev-parse', '--show-toplevel']);
+    const root = await runGit(repository, ['rev-parse', '--show-toplevel']);
     if (await realpath(root) !== repository) throw new Error('Configured path must be the repository root');
-    const remote = await git(repository, ['config', '--get', 'remote.origin.url']);
+    const remote = await runGit(repository, ['config', '--get', 'remote.origin.url']);
+    if (existing.repositoryUrl && existing.repositoryUrl !== remote)
+      throw new Error('Persisted workspace repository URL does not match the configured repository');
     const repositoryUrl = remote;
+    const repositoryCommonDirectory = await gitCommonDirectory(repository, signal);
     githubRepository(repositoryUrl);
     const branch = `factory/mission/${mission.id}`;
     const worktreePath = resolve(existing.worktreePath ?? resolve(this.worktreeRoot, mission.id));
@@ -65,7 +100,7 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
         !rootRelativeToRepository.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) && !isAbsolute(rootRelativeToRepository));
     if (worktreeRootInsideRepository)
       throw new Error('Configured worktree root must be outside the authorized repository checkout');
-    await git(repository, ['fetch', '--prune', 'origin', this.baseBranch]);
+    await runGit(repository, ['fetch', '--prune', 'origin', this.baseBranch]);
 
     let present = false;
     try { await stat(worktreePath); present = true; } catch { /* first execution */ }
@@ -74,30 +109,32 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
       const canonicalRelative = relative(canonicalWorktreeRoot, canonicalWorktreePath);
       if (canonicalRelative === '..' || canonicalRelative.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(canonicalRelative))
         throw new Error('Existing worktree resolves outside the configured worktree root');
-      const actual = await git(worktreePath, ['rev-parse', '--show-toplevel']);
+      const actual = await runGit(worktreePath, ['rev-parse', '--show-toplevel']);
       if (await realpath(actual) !== await realpath(worktreePath)) throw new Error('Existing worktree path does not match its Git root');
-      const currentBranch = await git(worktreePath, ['branch', '--show-current']);
+      if (await gitCommonDirectory(worktreePath, signal) !== repositoryCommonDirectory)
+        throw new Error('Existing worktree belongs to a different configured repository');
+      if (await runGit(worktreePath, ['config', '--get', 'remote.origin.url']) !== repositoryUrl)
+        throw new Error('Existing worktree origin does not match the configured repository');
+      const currentBranch = await runGit(worktreePath, ['branch', '--show-current']);
       if (currentBranch !== branch) throw new Error('Existing mission worktree is not on its assigned feature branch');
       if (existing.pullRequestNumber) {
-        if (await git(worktreePath, ['status', '--porcelain']))
-          throw new Error('Cannot refresh the existing pull request worktree because it contains uncommitted changes');
-        await git(worktreePath, ['fetch', 'origin', `refs/heads/${branch}:refs/remotes/origin/${branch}`]);
-        await git(worktreePath, ['merge', '--ff-only', `origin/${branch}`]);
+        await runGit(worktreePath, ['fetch', 'origin', `refs/heads/${branch}:refs/remotes/origin/${branch}`]);
+        await runGit(worktreePath, ['rebase', '--autostash', `origin/${branch}`]);
       }
     } else {
-      const branchExists = await git(repository, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]).then(() => true, () => false);
-      await git(repository, ['worktree', 'add', ...(branchExists ? [] : ['-b', branch]), worktreePath,
+      const branchExists = await runGit(repository, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]).then(() => true, () => false);
+      await runGit(repository, ['worktree', 'add', ...(branchExists ? [] : ['-b', branch]), worktreePath,
         ...(branchExists ? [branch] : [`origin/${this.baseBranch}`])]);
-      if (branchExists) await git(worktreePath, ['checkout', branch]);
+      if (branchExists) await runGit(worktreePath, ['checkout', branch]);
     }
-    const currentBranch = await git(worktreePath, ['branch', '--show-current']);
+    const currentBranch = await runGit(worktreePath, ['branch', '--show-current']);
     if (currentBranch === this.baseBranch || currentBranch !== branch)
       throw new Error('Engineering worktrees may only use their assigned feature branch');
     return { repositoryUrl, repositoryPath: repository, worktreePath, branch, baseBranch: this.baseBranch,
       pullRequestNumber: existing.pullRequestNumber, pullRequestUrl: existing.pullRequestUrl };
   }
 
-  async reviewFeedback(_mission: Mission, workspace: EngineeringWorkspace) {
+  async reviewFeedback(_mission: Mission, workspace: EngineeringWorkspace, signal?: AbortSignal) {
     if (!workspace.pullRequestNumber) return '';
     const repo = githubRepository(workspace.repositoryUrl);
     const [owner, name] = repo.split('/');
@@ -105,19 +142,20 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
       'pullRequest(number:$number){reviews(last:100){nodes{author{login}state body url submittedAt}}' +
       'reviewThreads(first:100){nodes{isResolved path line comments(first:100){nodes{author{login}body url}}}}}}}';
     const response = JSON.parse(await run('gh', ['api', 'graphql', '-F', `owner=${owner}`, '-F', `name=${name}`,
-      '-F', `number=${workspace.pullRequestNumber}`, '-f', `query=${query}`], workspace.worktreePath)) as {
+      '-F', `number=${workspace.pullRequestNumber}`, '-f', `query=${query}`], workspace.worktreePath, signal)) as {
       data?: { repository?: { pullRequest?: {
         reviews?: { nodes?: { author?: { login?: string }; state?: string; body?: string; url?: string; submittedAt?: string }[] };
         reviewThreads?: { nodes?: { isResolved?: boolean; path?: string; line?: number; comments?: { nodes?: { author?: { login?: string }; body?: string; url?: string }[] } }[] };
       } } } };
     const pr = response.data?.repository?.pullRequest;
     if (!pr) throw new Error(`Unable to retrieve review feedback for pull request #${workspace.pullRequestNumber}`);
-    const latestReview = [...(pr.reviews?.nodes ?? [])].sort((a, b) =>
-      Date.parse(b.submittedAt ?? '') - Date.parse(a.submittedAt ?? ''))[0];
+    const latestReviews = new Map<string, { author?: { login?: string }; state?: string; body?: string; url?: string; submittedAt?: string }>();
+    for (const review of [...(pr.reviews?.nodes ?? [])].sort((a, b) =>
+      Date.parse(a.submittedAt ?? '') - Date.parse(b.submittedAt ?? '')))
+      latestReviews.set(review.author?.login ?? 'unknown', review);
     const findings = [
-      ...(latestReview?.body?.trim() && ['CHANGES_REQUESTED', 'COMMENTED'].includes(latestReview.state ?? '')
-        ? [`Review (${latestReview.state}) by ${latestReview.author?.login ?? 'reviewer'}${latestReview.url ? ` — ${latestReview.url}` : ''}:\n${latestReview.body}`]
-        : []),
+      ...[...latestReviews.values()].filter((review) => review.body?.trim() && ['CHANGES_REQUESTED', 'COMMENTED'].includes(review.state ?? '')).map((review) =>
+        `Review (${review.state}) by ${review.author?.login ?? 'reviewer'}${review.url ? ` — ${review.url}` : ''}:\n${review.body}`),
       ...(pr.reviewThreads?.nodes ?? []).filter(({ isResolved }) => !isResolved).flatMap((thread) =>
         (thread.comments?.nodes ?? []).map(({ author, body, url }) =>
           `Unresolved inline feedback${thread.path ? ` on ${thread.path}${thread.line ? `:${thread.line}` : ''}` : ''} by ${author?.login ?? 'reviewer'}${url ? ` — ${url}` : ''}:\n${body}`)),
@@ -126,38 +164,60 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
   }
 
   async publish(mission: Mission, workspace: EngineeringWorkspace, result: EngineeringResult,
-    onUpdate: (references: Partial<EngineeringExecution>) => void = () => {}) {
+    onUpdate: (references: Partial<EngineeringExecution>) => void = () => {}, signal?: AbortSignal) {
+    const runGit = (cwd: string, args: string[]) => git(cwd, args, signal);
+    throwIfAborted(signal);
     if (await realpath(workspace.repositoryPath) !== await realpath(this.repositoryPath) ||
       workspace.branch !== `factory/mission/${mission.id}` || workspace.baseBranch !== this.baseBranch ||
       workspace.baseBranch === workspace.branch ||
-      await git(workspace.repositoryPath, ['config', '--get', 'remote.origin.url']) !== workspace.repositoryUrl)
+      await runGit(workspace.repositoryPath, ['config', '--get', 'remote.origin.url']) !== workspace.repositoryUrl)
       throw new Error('Refusing to publish outside the assigned repository feature branch');
-    const branch = await git(workspace.worktreePath, ['branch', '--show-current']);
+    const canonicalWorktree = await realpath(workspace.worktreePath);
+    const canonicalWorktreeRoot = await realpath(this.worktreeRoot);
+    const worktreeRelative = relative(canonicalWorktreeRoot, canonicalWorktree);
+    const [worktreeCommonDirectory, repositoryCommonDirectory] = await Promise.all([
+      gitCommonDirectory(canonicalWorktree, signal), gitCommonDirectory(this.repositoryPath, signal),
+    ]);
+    if (worktreeRelative === '..' || worktreeRelative.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(worktreeRelative) ||
+      worktreeCommonDirectory !== repositoryCommonDirectory ||
+      await runGit(canonicalWorktree, ['config', '--get', 'remote.origin.url']) !== workspace.repositoryUrl)
+      throw new Error('Refusing to publish from a worktree outside the configured repository');
+    const branch = await runGit(canonicalWorktree, ['branch', '--show-current']);
     if (branch !== workspace.branch || branch === this.baseBranch) throw new Error('Protected branch publication is not allowed');
-    const changes = await git(workspace.worktreePath, ['status', '--porcelain']);
+    if (workspace.pullRequestNumber) {
+      const repo = githubRepository(workspace.repositoryUrl);
+      const state = JSON.parse(await run('gh', ['pr', 'view', String(workspace.pullRequestNumber), '--repo', repo, '--json', 'state,headRefName,baseRefName'], workspace.worktreePath, signal)) as { state: string; headRefName: string; baseRefName: string };
+      if (state.state !== 'OPEN' || state.headRefName !== workspace.branch || state.baseRefName !== workspace.baseBranch)
+        throw new Error('Existing pull request is not open on the assigned feature and base branches');
+    }
+    throwIfAborted(signal);
+    const changes = await runGit(workspace.worktreePath, ['status', '--porcelain']);
     if (changes) {
-      await git(workspace.worktreePath, ['add', '-A']);
-      await git(workspace.worktreePath, ['-c', 'user.name=Factory Engineering Agent', '-c', 'user.email=engineering-agent@users.noreply.github.com',
+      await runGit(workspace.worktreePath, ['add', '-A']);
+      await runGit(workspace.worktreePath, ['-c', 'user.name=Factory Engineering Agent', '-c', 'user.email=engineering-agent@users.noreply.github.com',
         'commit', '-m', `Implement mission: ${mission.title}`]);
     }
-    const commitSha = await git(workspace.worktreePath, ['rev-parse', 'HEAD']);
+    throwIfAborted(signal);
+    const commitSha = await runGit(workspace.worktreePath, ['rev-parse', 'HEAD']);
     onUpdate({ commit_sha: commitSha });
-    const delta = await git(workspace.worktreePath, ['rev-list', '--count', `origin/${workspace.baseBranch}..HEAD`]);
+    const delta = await runGit(workspace.worktreePath, ['rev-list', '--count', `origin/${workspace.baseBranch}..HEAD`]);
     if (delta === '0') throw new Error('Engineering execution produced no changes to publish');
-    await git(workspace.worktreePath, ['push', '--set-upstream', 'origin', `HEAD:refs/heads/${workspace.branch}`]);
+    throwIfAborted(signal);
+    await runGit(workspace.worktreePath, ['push', '--set-upstream', 'origin', `HEAD:refs/heads/${workspace.branch}`]);
 
     const repo = githubRepository(workspace.repositoryUrl);
     const prView = ['pr', 'view', workspace.branch, '--repo', repo, '--json', 'number,url,title'];
     let details: { number: number; url: string; title: string };
     if (workspace.pullRequestNumber) {
       const existing = JSON.parse(await run('gh', ['pr', 'view', String(workspace.pullRequestNumber), '--repo', repo,
-        '--json', 'number,url,title,headRefName,baseRefName'], workspace.worktreePath)) as typeof details & { headRefName: string; baseRefName: string };
+        '--json', 'number,url,title,headRefName,baseRefName,state'], workspace.worktreePath, signal)) as typeof details & { headRefName: string; baseRefName: string; state: string };
       if (existing.number !== workspace.pullRequestNumber || existing.headRefName !== workspace.branch || existing.baseRefName !== workspace.baseBranch)
         throw new Error('Existing pull request does not target the assigned feature branch and base branch');
+      if (existing.state !== 'OPEN') throw new Error('Existing pull request is not open');
       details = existing;
     } else {
       try {
-        details = JSON.parse(await run('gh', prView, workspace.worktreePath)) as typeof details;
+        details = JSON.parse(await run('gh', prView, workspace.worktreePath, signal)) as typeof details;
       } catch {
         const verification = result.verification.map((item) => `- ${item.exit_code === 0 ? 'PASS' : 'FAIL'} \`${item.command}\`: ${item.summary}`).join('\n') || '- No verification commands recorded';
         const body = [
@@ -169,9 +229,10 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
           `## Verification\n${verification}`,
           '> This pull request was prepared by the AI-native software factory. It has not been merged.',
         ].join('\n\n');
+        throwIfAborted(signal);
         await run('gh', ['pr', 'create', '--repo', repo, '--head', workspace.branch, '--base', workspace.baseBranch,
-          '--title', mission.title.slice(0, 240), '--body', body], workspace.worktreePath);
-        details = JSON.parse(await run('gh', prView, workspace.worktreePath)) as typeof details;
+          '--title', mission.title.slice(0, 240), '--body', body], workspace.worktreePath, signal);
+        details = JSON.parse(await run('gh', prView, workspace.worktreePath, signal)) as typeof details;
       }
     }
     onUpdate({ pull_request_number: details.number, pull_request_url: details.url, pull_request_title: details.title });

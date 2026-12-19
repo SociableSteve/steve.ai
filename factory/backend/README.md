@@ -8,8 +8,9 @@ tested independently.
 
 ## Local setup
 
-Requires Node.js 22.13 or newer (for the built-in `node:sqlite` module) and an
-OpenAI API key.
+Requires Node.js 22.13 or newer (for the built-in `node:sqlite` module), an
+OpenAI API key, and Linux `bubblewrap` (`bwrap`) for isolated engineering
+commands. Engineering is fail-closed when bubblewrap is unavailable.
 
 ```sh
 cd factory/backend
@@ -132,11 +133,15 @@ backend process so the platform can fetch, push and create/view pull requests.
 The backend creates a `factory/mission/<mission-uuid>` branch and one worktree
 per mission beneath `FACTORY_WORKTREE_ROOT` (by default a sibling
 `.factory-worktrees` directory). Keep that root outside the checkout. Agent file
-tools canonicalize paths and reject traversal/symlink escapes; commands run with
-the assigned worktree as their working directory and cannot use Git lifecycle
-commands. Only the configured repository is passed to repository operations.
-Treat this as a trusted local service, not a security boundary for hostile
-repository build scripts.
+tools canonicalize paths and reject traversal, Git metadata, and symlink escapes.
+Agent commands are parsed to argv and executed without a shell inside a bubblewrap
+namespace: the assigned worktree and private temporary directory are writable,
+the exact Node runtime installation is mounted read-only, other host home data
+and credentials are not mounted or passed through the environment, and network
+access is disabled.
+Repository Git and GitHub operations run as platform-managed, time-bounded
+subprocesses with cancellation support. Only the configured
+repository is passed to repository operations.
 
 Engineering executions are scheduled independently of chat turns and browser
 connections, with configurable concurrency and a database-enforced limit of one

@@ -4,7 +4,7 @@ import { isUtf8 } from 'node:buffer';
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { defaultTimeoutMs, runCommand } from './command.ts';
+import { defaultTimeoutMs, isVerificationCommand, parseEngineeringCommand, runCommand } from './command.ts';
 import type { AgentUsage } from './agent.ts';
 import type { EngineeringExecution, Mission } from './missions.ts';
 
@@ -26,10 +26,10 @@ export type EngineeringExecutor = {
     signal: AbortSignal): Promise<EngineeringResult>;
 };
 export type RepositoryOperations = {
-  prepare(mission: Mission, existing?: Partial<EngineeringWorkspace>): Promise<EngineeringWorkspace>;
-  reviewFeedback(mission: Mission, workspace: EngineeringWorkspace): Promise<string>;
+  prepare(mission: Mission, existing?: Partial<EngineeringWorkspace>, signal?: AbortSignal): Promise<EngineeringWorkspace>;
+  reviewFeedback(mission: Mission, workspace: EngineeringWorkspace, signal?: AbortSignal): Promise<string>;
   publish(mission: Mission, workspace: EngineeringWorkspace, result: EngineeringResult,
-    onUpdate?: (references: Partial<EngineeringExecution>) => void): Promise<{
+    onUpdate?: (references: Partial<EngineeringExecution>) => void, signal?: AbortSignal): Promise<{
     commitSha: string; pullRequestNumber: number; pullRequestUrl: string; pullRequestTitle: string;
   }>;
 };
@@ -44,13 +44,35 @@ function repositoryPath(root: string, input: string) {
 }
 
 async function assertWithin(root: string, target: string, allowMissing = false) {
+  if (relative(root, target).split(/[\\/]/).some((part) => part.toLowerCase() === '.git'))
+    throw new Error('Git metadata is managed by the platform and cannot be accessed through file tools');
   const canonicalRoot = await realpath(root);
+  const gitPointer = resolve(root, '.git');
+  const metadataRoots: string[] = [];
+  try {
+    const pointer = await readFile(gitPointer, 'utf8');
+    const gitDir = pointer.match(/^gitdir:\s*(.+)\s*$/m)?.[1];
+    if (gitDir) {
+      const metadata = await realpath(resolve(root, gitDir));
+      metadataRoots.push(metadata);
+      try {
+        const common = (await readFile(resolve(metadata, 'commondir'), 'utf8')).trim();
+        metadataRoots.push(await realpath(resolve(metadata, common)));
+      } catch { /* standalone git directory */ }
+    } else {
+      metadataRoots.push(await realpath(gitPointer));
+    }
+  } catch {
+    try { metadataRoots.push(await realpath(gitPointer)); } catch { /* repository may not have Git metadata */ }
+  }
   const parts = relative(root, target).split(/[\\/]/).filter(Boolean);
   let candidate = root;
   for (const part of parts) {
     candidate = resolve(candidate, part);
     try {
       const canonical = await realpath(candidate);
+      if (metadataRoots.some((metadata) => isPathInside(metadata, canonical)))
+        throw new Error('Git metadata is managed by the platform and cannot be accessed through file tools');
       const rel = relative(canonicalRoot, canonical);
       if (rel === '..' || rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(rel))
         throw new Error('Path must stay inside the assigned repository worktree');
@@ -64,21 +86,6 @@ async function assertWithin(root: string, target: string, allowMissing = false) 
       break;
     }
   }
-}
-
-function validateCommand(command: string) {
-  if (/[\n\r;|&`$<>\\~]/.test(command) || /\b(?:cd|source|eval|exec|sudo|bash|sh|zsh)\b/i.test(command) ||
-    /\b(?:node|python(?:3)?)\s+-(?:e|c)\b/i.test(command))
-    throw new Error('Use one non-interactive project command at a time; shell escapes are not available');
-  if (/^(?:\s*\.\/)?(?:gh|curl|wget|ssh|scp|rsync|nc|ncat|netcat|ftp)\b/i.test(command))
-    throw new Error('Remote repository and network access is platform-managed, not available to engineering commands');
-  // Shell commands are anchored to the worktree. Reject explicit path traversal and
-  // git commands that could change branches, refs, commits, worktrees or remotes;
-  // all repository lifecycle mutations are performed by the platform.
-  if (/(^|[\s"'])\.\.(?:[\\/]|[\s"']|$)/.test(command) || /(^|[\s"'])\/(?!\/)/.test(command))
-    throw new Error('Commands may not address paths outside the assigned worktree');
-  if (/\bgit\s+/i.test(command) && !/^\s*git\s+(?:status|diff|log|show|grep|ls-files|rev-parse)\b/i.test(command))
-    throw new Error('Only read-only Git inspection is available; branch, commit, push and worktree operations are platform-managed');
 }
 
 export function createEngineeringTools(workspace: EngineeringWorkspace, onProgress: (message: string) => void,
@@ -132,11 +139,12 @@ export function createEngineeringTools(workspace: EngineeringWorkspace, onProgre
     name: 'execute_command', description: 'Run a repository command with the assigned worktree as its working directory. Use project test/build commands to verify changes.',
     parameters: z.object({ command: z.string(), summary: z.string().optional(), timeoutMs: z.number().int().min(1).max(600_000).optional() }),
     execute: async ({ command: input, timeoutMs }) => {
-      validateCommand(input);
-      const result = await runCommand(input, { cwd: root, timeoutMs: timeoutMs ?? defaultTimeoutMs, signal });
+      const argv = parseEngineeringCommand(input);
+      const checked = isVerificationCommand(argv);
+      const result = await runCommand(argv, { cwd: root, timeoutMs: timeoutMs ?? defaultTimeoutMs, signal });
       const output = [result.stdout, result.stderr].filter(Boolean).join('\n');
       const summary = input.slice(0, 160);
-      recordVerification({ command: summary, exit_code: result.exitCode, summary: output.slice(-4_000) || (result.exitCode === 0 ? 'Completed successfully' : result.error ?? 'Command failed') });
+      if (checked) recordVerification({ command: summary, exit_code: result.exitCode, summary: output.slice(-4_000) || (result.exitCode === 0 ? 'Completed successfully' : result.error ?? 'Command failed') });
       return JSON.stringify({ ...result, stdout: result.stdout.slice(-20_000), stderr: result.stderr.slice(-20_000) });
     },
   });
@@ -157,10 +165,11 @@ export function createEngineeringTools(workspace: EngineeringWorkspace, onProgre
   return [read, write, patch, command, progress, finish];
 }
 
-function usageFromRaw(raw: unknown, previous: AgentUsage): AgentUsage {
+export function usageFromRaw(raw: unknown, previous: AgentUsage): AgentUsage {
   if (!raw || typeof raw !== 'object') return previous;
-  const response = (raw as { response?: Record<string, unknown> }).response;
-  const usage = response?.usage as Record<string, unknown> | undefined;
+  const event = raw as { response?: Record<string, unknown>; rawUsage?: Record<string, unknown> };
+  const response = event.response;
+  const usage = (event.rawUsage ?? response?.rawUsage ?? response?.usage) as Record<string, unknown> | undefined;
   if (!usage) return previous;
   const inputDetails = usage.input_tokens_details as Record<string, unknown> | undefined;
   const outputDetails = usage.output_tokens_details as Record<string, unknown> | undefined;
@@ -175,6 +184,18 @@ function usageFromRaw(raw: unknown, previous: AgentUsage): AgentUsage {
     elapsed_ms: Math.round(performance.now()),
     usage_status: 'partial',
   };
+}
+
+function detailTotal(values: unknown[], key: string): number {
+  return values.reduce<number>((total, value) => {
+    if (!value || typeof value !== 'object') return total;
+    const detail = (value as Record<string, unknown>)[key];
+    return total + (typeof detail === 'number' ? detail : 0);
+  }, 0);
+}
+
+function hasNumericDetail(value: unknown, key: string): boolean {
+  return Boolean(value && typeof value === 'object' && typeof (value as Record<string, unknown>)[key] === 'number');
 }
 
 export class OpenAIEngineeringExecutor implements EngineeringExecutor {
@@ -234,8 +255,9 @@ ${workspace.pullRequestNumber ? `\nEXISTING PULL REQUEST\nNumber: #${workspace.p
     let summary = '';
     try {
       for await (const event of result) {
-        if (event.type === 'raw_model_stream_event' && (event.data as { type?: string }).type === 'response.completed') {
-          usage = usageFromRaw(event.data, usage);
+        if (event.type === 'raw_model_stream_event' && (event.data as { type?: string }).type === 'response_done') {
+          const data = event.data as { response?: unknown };
+          usage = usageFromRaw(data.response ?? event.data, usage);
           onUsage({ ...usage, elapsed_ms: Math.round(performance.now() - started) });
         }
         if (event.type === 'run_item_stream_event' && event.name === 'message_output_created') {
@@ -248,11 +270,12 @@ ${workspace.pullRequestNumber ? `\nEXISTING PULL REQUEST\nNumber: #${workspace.p
       const responses = result.rawResponses as { rawUsage?: Record<string, unknown> }[];
       const complete = responses.length > 0 && responses.every(({ rawUsage }) => rawUsage &&
         typeof rawUsage.input_tokens === 'number' && typeof rawUsage.output_tokens === 'number' &&
-        typeof rawUsage.total_tokens === 'number');
+        typeof rawUsage.total_tokens === 'number' && hasNumericDetail(rawUsage.input_tokens_details, 'cached_tokens') &&
+        hasNumericDetail(rawUsage.output_tokens_details, 'reasoning_tokens'));
       const final = result.runContext.usage;
       usage = {
-        requests: final.requests, input_tokens: final.inputTokens, cached_input_tokens: final.inputTokensDetails.reduce((n, x) => n + (typeof x.cachedTokens === 'number' ? x.cachedTokens : 0), 0),
-        output_tokens: final.outputTokens, reasoning_tokens: final.outputTokensDetails.reduce((n, x) => n + (typeof x.reasoningTokens === 'number' ? x.reasoningTokens : 0), 0),
+        requests: final.requests, input_tokens: final.inputTokens, cached_input_tokens: detailTotal(final.inputTokensDetails, 'cached_tokens'),
+        output_tokens: final.outputTokens, reasoning_tokens: detailTotal(final.outputTokensDetails, 'reasoning_tokens'),
         total_tokens: final.totalTokens, elapsed_ms: Math.round(performance.now() - started), usage_status: complete ? 'complete' : 'partial',
       };
       onUsage(usage);
