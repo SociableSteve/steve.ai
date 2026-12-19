@@ -593,10 +593,7 @@ export function ConversationApp() {
         setRecoveryIds((current) =>
           current.includes(conversationId) ? current : [...current, conversationId],
         );
-        if (
-          selectedIdRef.current === conversationId &&
-          selectionGenerationRef.current === generation
-        ) {
+        if (selectedIdRef.current === conversationId) {
           setLoadingConversation(true);
           setRefreshVersion((version) => version + 1);
         }
@@ -610,10 +607,7 @@ export function ConversationApp() {
             setRecoveryIds((current) =>
               current.includes(conversationId) ? current : [...current, conversationId],
             );
-            if (
-              selectedIdRef.current === conversationId &&
-              selectionGenerationRef.current === generation
-            ) {
+            if (selectedIdRef.current === conversationId) {
               setLoadingConversation(true);
               setRefreshVersion((version) => version + 1);
             }

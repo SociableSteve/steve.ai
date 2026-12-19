@@ -488,6 +488,75 @@ describe('conversation workspace', () => {
     expect(input).toHaveValue('');
   });
 
+  it('refreshes recovery when an uncertain submission finishes after A-B-A selection', async () => {
+    let accepted = false;
+    let posts = 0;
+    let aMessageReads = 0;
+    let resolveRetry!: (response: Response) => void;
+    const pendingRetry = new Promise<Response>((resolve) => {
+      resolveRetry = resolve;
+    });
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path.endsWith('/conversations'))
+        return jsonResponse({ conversations: [conversationA, conversationB] });
+      if (path.endsWith('/conversations/conversation-a/messages')) {
+        if (init?.method === 'POST') {
+          posts += 1;
+          if (posts === 1) throw new TypeError('connection lost');
+          return pendingRetry;
+        }
+        aMessageReads += 1;
+        return jsonResponse({
+          messages: accepted
+            ? [
+                userMessage(conversationA.id, activeTurn.id, 'Recover this turn'),
+                assistantMessage(conversationA.id, activeTurn.id, '', 1),
+              ]
+            : [],
+          turns: accepted ? [activeTurn] : [],
+        });
+      }
+      if (path.endsWith('/conversations/conversation-b/messages'))
+        return jsonResponse({ messages: [], turns: [] });
+      if (path.endsWith('/conversations/conversation-a/usage') ||
+          path.endsWith('/conversations/conversation-b/usage'))
+        return jsonResponse({
+          usage: {
+            turn_count: accepted ? 1 : 0,
+            models: [],
+            usage_status: 'partial',
+            totals: { ...totals, total_tokens: 0 },
+          },
+        });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    const input = await screen.findByRole('textbox', { name: 'Message the assistant' });
+    await user.type(input, 'Recover this turn');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    await screen.findByRole('alert');
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(posts).toBe(2));
+
+    await user.click(screen.getByRole('button', { name: /New conversation sation-b/ }));
+    await screen.findByText('What would you like to explore?');
+    await user.click(screen.getByRole('button', { name: /New conversation sation-a/ }));
+    await waitFor(() => expect(aMessageReads).toBeGreaterThanOrEqual(3));
+    expect(input).toBeDisabled();
+
+    accepted = true;
+    resolveRetry(await jsonResponse({ turn: activeTurn }, 202));
+    expect(await screen.findByText('Recover this turn')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(MockEventSource.instances.some(({ url }) => url.includes('turn-a'))).toBe(true),
+    );
+    expect(input).toBeDisabled();
+    expect(input).toHaveValue('');
+  });
+
   it('keeps a conversation locked until its initial failed snapshot is recovered', async () => {
     let messageReads = 0;
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
