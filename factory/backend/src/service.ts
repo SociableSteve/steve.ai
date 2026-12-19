@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { FactoryDatabase, type ConversationMessage, type Turn, type TurnStatus, type Usage } from './database.ts';
+import { conversationTitleFromContent, FALLBACK_CONVERSATION_TITLE, isCreationDateTitle } from './conversation-title.ts';
 import { AgentExecutionError } from './agent.ts';
 import type { AgentExecutionContext, AgentExecutor, AgentUsage, ChatMessage } from './agent.ts';
 import type { EngineeringExecution, EngineeringUsage, Mission, MissionInput, MissionOperations, MissionRefinement, MissionStatus } from './missions.ts';
@@ -70,20 +71,20 @@ export class ConversationService implements MissionOperations {
     const id = randomUUID();
     const createdAt = now();
     this.database.connection.prepare(
-      'INSERT INTO conversations(id, created_at, updated_at) VALUES (?, ?, ?)',
-    ).run(id, createdAt, createdAt);
-    return { id, created_at: createdAt, updated_at: createdAt };
+      'INSERT INTO conversations(id, title, created_at, updated_at) VALUES (?, ?, ?, ?)',
+    ).run(id, FALLBACK_CONVERSATION_TITLE, createdAt, createdAt);
+    return { id, title: FALLBACK_CONVERSATION_TITLE, created_at: createdAt, updated_at: createdAt };
   }
 
   listConversations() {
     return this.database.connection.prepare(
-      'SELECT c.id, c.created_at, c.updated_at, COUNT(m.id) AS message_count FROM conversations c LEFT JOIN messages m ON m.conversation_id=c.id GROUP BY c.id ORDER BY c.updated_at DESC',
+      'SELECT c.id, c.title, c.created_at, c.updated_at, COUNT(m.id) AS message_count FROM conversations c LEFT JOIN messages m ON m.conversation_id=c.id GROUP BY c.id ORDER BY c.updated_at DESC',
     ).all();
   }
 
   getConversation(id: string) {
     const conversation = this.database.connection.prepare(
-      'SELECT id, created_at, updated_at FROM conversations WHERE id=?',
+      'SELECT id, title, created_at, updated_at FROM conversations WHERE id=?',
     ).get(id);
     if (!conversation) throw new HttpError(404, 'Conversation not found');
     return conversation;
@@ -464,6 +465,18 @@ export class ConversationService implements MissionOperations {
       this.database.connection.prepare(
         'INSERT INTO messages(id, conversation_id, turn_id, role, content, created_at) VALUES (?, ?, ?, ?, ?, ?)',
       ).run(assistantMessageId, conversationId, turnId, 'assistant', '', timestamp);
+      const currentTitle = this.database.connection.prepare(
+        'SELECT title, created_at FROM conversations WHERE id=?',
+      ).get(conversationId) as { title: string; created_at: string };
+      if (currentTitle.title === FALLBACK_CONVERSATION_TITLE || isCreationDateTitle(currentTitle.title, currentTitle.created_at)) {
+        const messages = this.database.connection.prepare(
+          "SELECT content FROM messages WHERE conversation_id=? AND role='user' ORDER BY rowid",
+        ).all(conversationId) as { content: string }[];
+        const title = messages.map(({ content }) => conversationTitleFromContent(content)).find(Boolean);
+        this.database.connection.prepare(
+          'UPDATE conversations SET title=? WHERE id=? AND title=?',
+        ).run(title ?? FALLBACK_CONVERSATION_TITLE, conversationId, currentTitle.title);
+      }
       this.database.connection.prepare('UPDATE conversations SET updated_at=? WHERE id=?').run(timestamp, conversationId);
       this.database.appendEvent(turnId, 'queued', { status: 'queued' });
       this.database.connection.exec('COMMIT');

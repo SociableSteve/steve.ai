@@ -43,12 +43,14 @@ const totals = {
 };
 const conversationA = {
   id: 'conversation-a',
+  title: 'Project planning',
   created_at: '2025-01-01',
   updated_at: '2025-01-01',
   message_count: 0,
 };
 const conversationB = {
   id: 'conversation-b',
+  title: 'Meal planning',
   created_at: '2025-01-02',
   updated_at: '2025-01-02',
   message_count: 0,
@@ -141,6 +143,29 @@ afterEach(() => {
 });
 
 describe('conversation workspace', () => {
+  it('uses content titles as conversation names and keeps creation dates as metadata', async () => {
+    render(<ConversationApp />);
+    const conversation = await screen.findByRole('button', { name: /Project planning/ });
+    expect(conversation.querySelector('strong')).toHaveTextContent('Project planning');
+    expect(conversation.querySelector('strong')).not.toHaveTextContent('conversation-a');
+    expect(conversation.querySelector('time')).toHaveAttribute('dateTime', '2025-01-01');
+  });
+
+  it('shows a clear fallback title when no content-based title is available', async () => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith('/conversations'))
+        return jsonResponse({ conversations: [{ ...conversationA, title: 'New conversation' }] });
+      if (path.endsWith('/conversations/conversation-a/messages')) return jsonResponse({ messages: [] });
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({ usage: { turn_count: 0, models: [], usage_status: 'complete', totals } });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+    render(<ConversationApp />);
+    expect(await screen.findByRole('button', { name: /New conversation/ })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'New conversation' })).toBeInTheDocument();
+  });
+
   it('switches away from an executing conversation and restores its completed history without duplicate text', async () => {
     let executionDone = false;
     const user = userEvent.setup();
@@ -216,7 +241,7 @@ describe('conversation workspace', () => {
     });
     expect(stream.url).toContain('after=3');
     await user.click(
-      screen.getByRole('button', { name: /New conversation sation-b/ }),
+      screen.getByRole('button', { name: /Meal planning/ }),
     );
     expect(stream.closed).toBe(true);
     expect(
@@ -225,7 +250,7 @@ describe('conversation workspace', () => {
 
     executionDone = true;
     await user.click(
-      screen.getByRole('button', { name: /New conversation sation-a/ }),
+      screen.getByRole('button', { name: /Project planning/ }),
     );
     const answer = await screen.findByText(
       (_content, element) =>
@@ -541,9 +566,9 @@ describe('conversation workspace', () => {
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     await waitFor(() => expect(posts).toBe(2));
 
-    await user.click(screen.getByRole('button', { name: /New conversation sation-b/ }));
+    await user.click(screen.getByRole('button', { name: /Meal planning/ }));
     await screen.findByText('What would you like to explore?');
-    await user.click(screen.getByRole('button', { name: /New conversation sation-a/ }));
+    await user.click(screen.getByRole('button', { name: /Project planning/ }));
     await waitFor(() => expect(aMessageReads).toBeGreaterThanOrEqual(3));
     expect(input).toBeDisabled();
 
@@ -732,14 +757,14 @@ describe('conversation workspace', () => {
     await user.click(screen.getByRole('button', { name: 'Send message' }));
     await waitFor(() => expect(aSnapshotStarted).toBe(true));
 
-    await user.click(screen.getByRole('button', { name: /New conversation sation-b/ }));
+    await user.click(screen.getByRole('button', { name: /Meal planning/ }));
     await screen.findByText('What would you like to explore?');
     await user.type(input, 'Message for B');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
     expect(await screen.findByText('Message for B')).toBeInTheDocument();
     expect(postedB).toBe(true);
 
-    await user.click(screen.getByRole('button', { name: /New conversation sation-a/ }));
+    await user.click(screen.getByRole('button', { name: /Project planning/ }));
     expect(await screen.findByText('Current A answer')).toBeInTheDocument();
     oldSnapshotResolved = true;
     resolveA(
@@ -808,12 +833,12 @@ describe('conversation workspace', () => {
       name: 'Message the assistant',
     });
     await user.type(input, 'Draft for A');
-    await user.click(screen.getByRole('button', { name: /New conversation sation-b/ }));
+    await user.click(screen.getByRole('button', { name: /Meal planning/ }));
     expect(input).toHaveValue('');
     await user.type(input, 'Draft for B');
-    await user.click(screen.getByRole('button', { name: /New conversation sation-a/ }));
+    await user.click(screen.getByRole('button', { name: /Project planning/ }));
     expect(input).toHaveValue('Draft for A');
-    await user.click(screen.getByRole('button', { name: /New conversation sation-b/ }));
+    await user.click(screen.getByRole('button', { name: /Meal planning/ }));
     expect(input).toHaveValue('Draft for B');
   });
 
@@ -863,16 +888,16 @@ describe('conversation workspace', () => {
         headers: { 'content-type': 'application/json' },
       }),
     );
-    await screen.findByRole('button', { name: /New conversation sation-a/ });
+    await screen.findByRole('button', { name: /Project planning/ });
     await user.click(screen.getByRole('button', { name: 'New conversation' }));
     expect(
-      await screen.findByRole('button', { name: /New conversation sation-a/ }),
+      await screen.findByRole('button', { name: /Project planning/ }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole('button', { name: /New conversation sation-b/ }),
+      screen.getByRole('button', { name: /Meal planning/ }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole('heading', { name: 'New conversation sation-b' }),
+      screen.getByRole('heading', { name: 'Meal planning' }),
     ).toBeInTheDocument();
   });
 

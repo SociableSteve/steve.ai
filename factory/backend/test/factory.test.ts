@@ -13,6 +13,7 @@ import { AgentExecutionError, createProductOwnerTools } from '../src/agent.ts';
 import type { AgentExecutor, AgentUsage, ChatMessage } from '../src/agent.ts';
 import { createApp, writeEvent } from '../src/app.ts';
 import { ConversationService } from '../src/service.ts';
+import { conversationTitleFromContent, FALLBACK_CONVERSATION_TITLE } from '../src/conversation-title.ts';
 
 const completeUsage: AgentUsage = {
   requests: 1,
@@ -105,6 +106,69 @@ async function readEventsUntil(reader: ReadableStreamDefaultReader<Uint8Array>, 
 let tempDirectory: string;
 before(async () => { tempDirectory = await mkdtemp(join(tmpdir(), 'steve-factory-')); });
 after(async () => { await rm(tempDirectory, { recursive: true, force: true }); });
+
+test('conversation titles are concise, extractive, and fall back for sparse content', () => {
+  assert.equal(conversationTitleFromContent('Plan a weekend trip to Kyoto. Include quiet gardens.'), 'Plan a weekend trip to Kyoto');
+  assert.equal(conversationTitleFromContent('  ## Compare project management tools\nInclude pricing.'), 'Compare project management tools');
+  assert.equal(conversationTitleFromContent('Explain how SQLite stores conversation history and supports reliable recovery.'), 'Explain how SQLite stores conversation history and supports…');
+  assert.equal(conversationTitleFromContent('Hi'), null);
+  assert.equal(conversationTitleFromContent(''), null);
+  assert.equal(FALLBACK_CONVERSATION_TITLE, 'New conversation');
+});
+
+test('conversation title migration replaces creation-date labels but preserves custom titles', () => {
+  const path = join(tempDirectory, 'conversation-date-title-migration.sqlite');
+  const original = new FactoryDatabase(path);
+  const timestamp = '2025-01-02T12:00:00.000Z';
+  original.connection.prepare('INSERT INTO conversations(id,title,created_at,updated_at) VALUES (?,?,?,?)')
+    .run('date-titled-conversation', '2025-01-02', timestamp, timestamp);
+  original.connection.prepare('INSERT INTO messages(id,conversation_id,role,content,created_at) VALUES (?,?,?,?,?)')
+    .run('date-titled-message', 'date-titled-conversation', 'user', 'Help me plan a garden for spring.', timestamp);
+  original.connection.prepare('INSERT INTO conversations(id,title,created_at,updated_at) VALUES (?,?,?,?)')
+    .run('custom-titled-conversation', 'Garden inspiration', timestamp, timestamp);
+  original.connection.prepare('INSERT INTO conversations(id,title,created_at,updated_at) VALUES (?,?,?,?)')
+    .run('sparse-date-titled-conversation', new Date(timestamp).toLocaleDateString(), timestamp, timestamp);
+  original.connection.prepare('INSERT INTO messages(id,conversation_id,role,content,created_at) VALUES (?,?,?,?,?)')
+    .run('custom-titled-message', 'custom-titled-conversation', 'user', 'Plan a garden for spring.', timestamp);
+  original.close();
+
+  const migrated = new FactoryDatabase(path);
+  try {
+    const dateTitle = migrated.connection.prepare('SELECT id,title,created_at FROM conversations WHERE id=?')
+      .get('date-titled-conversation') as { id: string; title: string; created_at: string };
+    assert.deepEqual({ ...dateTitle }, { id: 'date-titled-conversation', title: 'Help me plan a garden for spring', created_at: timestamp });
+    const customTitle = migrated.connection.prepare('SELECT title FROM conversations WHERE id=?')
+      .get('custom-titled-conversation') as { title: string };
+    assert.equal(customTitle.title, 'Garden inspiration');
+    const sparseTitle = migrated.connection.prepare('SELECT title FROM conversations WHERE id=?')
+      .get('sparse-date-titled-conversation') as { title: string };
+    assert.equal(sparseTitle.title, FALLBACK_CONVERSATION_TITLE);
+    assert.equal(migrated.connection.prepare('SELECT id FROM messages WHERE id=?').get('date-titled-message') !== undefined, true);
+  } finally { migrated.close(); }
+});
+
+test('conversation title migration backfills existing messages without changing conversation identity', () => {
+  const path = join(tempDirectory, 'conversation-title-migration.sqlite');
+  const original = new FactoryDatabase(path);
+  const timestamp = new Date().toISOString();
+  original.connection.prepare('INSERT INTO conversations(id,title,created_at,updated_at) VALUES (?,?,?,?)')
+    .run('existing-conversation', FALLBACK_CONVERSATION_TITLE, timestamp, timestamp);
+  original.connection.prepare('INSERT INTO messages(id,conversation_id,role,content,created_at) VALUES (?,?,?,?,?)')
+    .run('existing-message', 'existing-conversation', 'user', 'Help me organize family photos by date.', timestamp);
+  original.connection.exec('ALTER TABLE conversations DROP COLUMN title');
+  original.close();
+
+  const migrated = new FactoryDatabase(path);
+  try {
+    const conversation = migrated.connection.prepare('SELECT id,title,created_at,updated_at FROM conversations WHERE id=?')
+      .get('existing-conversation') as { id: string; title: string; created_at: string; updated_at: string };
+    assert.equal(conversation.id, 'existing-conversation');
+    assert.equal(conversation.title, 'Help me organize family photos by date');
+    assert.equal(conversation.created_at, timestamp);
+    assert.equal(conversation.updated_at, timestamp);
+    assert.equal(migrated.connection.prepare('SELECT id FROM messages WHERE id=?').get('existing-message') !== undefined, true);
+  } finally { migrated.close(); }
+});
 
 for (const hasMetadata of [true, false]) test(`engineering migration recovers orphaned rows ${hasMetadata ? 'with' : 'without'} optional attempt metadata`, () => {
   const path = join(tempDirectory, `engineering-migration-${hasMetadata}.sqlite`);
@@ -214,10 +278,12 @@ test('persists conversations, completed history, resumable context and usage acr
   assert.deepEqual(seen[1].map(({ role, content }) => [role, content]), [
     ['user', 'first question'], ['assistant', 'answer'], ['user', 'follow up'],
   ]);
-  const list = await json<{ conversations: { id: string; message_count: number }[] }>(
+  const list = await json<{ conversations: { id: string; title: string; created_at: string; message_count: number }[] }>(
     await fetch(`${resumed.baseUrl}/conversations`),
   );
-  assert.equal(list.conversations.find(({ id }) => id === conversationId)?.message_count, 4);
+  const listedConversation = list.conversations.find(({ id }) => id === conversationId);
+  assert.equal(listedConversation?.title, 'first question');
+  assert.equal(listedConversation?.message_count, 4);
   await resumed.app.close();
   assert.ok(databasePath.endsWith('persist.sqlite'));
 });

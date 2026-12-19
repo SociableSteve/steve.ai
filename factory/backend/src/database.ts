@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
+import { conversationTitleFromContent, FALLBACK_CONVERSATION_TITLE, isCreationDateTitle } from './conversation-title.ts';
 
 function processStartIdentity(pid: number) {
   try {
@@ -133,6 +134,7 @@ export class FactoryDatabase {
       );
       CREATE TABLE IF NOT EXISTS conversations (
         id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT 'New conversation',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -190,6 +192,23 @@ export class FactoryDatabase {
       );
       CREATE INDEX IF NOT EXISTS missions_by_updated ON missions(updated_at DESC);
     `);
+    const conversationColumns = this.connection.prepare('PRAGMA table_info(conversations)').all() as { name: string }[];
+    if (!conversationColumns.some(({ name }) => name === 'title')) {
+      this.connection.exec("ALTER TABLE conversations ADD COLUMN title TEXT NOT NULL DEFAULT 'New conversation'");
+    }
+    const untitled = this.connection.prepare(
+      'SELECT id, title, created_at FROM conversations ORDER BY created_at, rowid',
+    ).all() as { id: string; title: string; created_at: string }[];
+    const firstUserMessage = this.connection.prepare(
+      "SELECT content FROM messages WHERE conversation_id=? AND role='user' AND content<>'' ORDER BY rowid",
+    );
+    const saveTitle = this.connection.prepare('UPDATE conversations SET title=? WHERE id=? AND title=?');
+    for (const { id, title: existingTitle, created_at: createdAt } of untitled) {
+      if (existingTitle !== FALLBACK_CONVERSATION_TITLE && !isCreationDateTitle(existingTitle, createdAt)) continue;
+      const messages = firstUserMessage.all(id) as { content: string }[];
+      const title = messages.map(({ content }) => conversationTitleFromContent(content)).find(Boolean);
+      saveTitle.run(title ?? FALLBACK_CONVERSATION_TITLE, id, existingTitle);
+    }
     this.migrateEngineeringExecutions();
     try {
       this.connection.exec('ALTER TABLE application_owner ADD COLUMN process_start TEXT');

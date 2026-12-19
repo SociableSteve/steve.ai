@@ -44,6 +44,7 @@ type EngineeringExecution = {
 };
 type Conversation = {
   id: string;
+  title?: string;
   created_at: string;
   updated_at: string;
   message_count: number;
@@ -932,6 +933,10 @@ export function ConversationApp() {
               <span className="conversation-copy">
                 <strong>{conversationTitle(conversation)}</strong>
                 <small>
+                  <time dateTime={conversation.created_at}>
+                    {new Date(conversation.created_at).toLocaleDateString()}
+                  </time>
+                  {' · '}
                   {conversation.message_count
                     ? `${Math.ceil(conversation.message_count / 2)} messages`
                     : 'New conversation'}
@@ -1411,10 +1416,7 @@ function MissionList({ title, items }: { title: string; items: string[] }) {
 }
 
 function conversationTitle(conversation: Conversation) {
-  const shortId = conversation.id.slice(-8);
-  return conversation.message_count
-    ? `Conversation ${new Date(conversation.updated_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} · ${shortId}`
-    : `New conversation ${shortId}`;
+  return conversation.title?.trim() || 'New conversation';
 }
 
 const root = document.getElementById('root');
