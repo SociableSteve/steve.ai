@@ -5,6 +5,9 @@ import remarkGfm from 'remark-gfm';
 import './styles.css';
 
 type Mission = {
+  engineering_execution?: EngineeringExecution | null;
+  engineering_executions?: EngineeringExecution[];
+  engineering_usage?: Usage & { usage_status: 'complete' | 'partial' };
   id: string;
   title: string;
   objective: string;
@@ -15,6 +18,29 @@ type Mission = {
   conversation_id: string;
   created_at: string;
   updated_at: string;
+};
+type EngineeringExecution = {
+  execution_id: string;
+  mission_id: string;
+  status: 'queued' | 'preparing' | 'implementing' | 'verifying' | 'publishing' | 'completed' | 'failed' | 'budget_exhausted';
+  progress: { at: string; message: string }[];
+  usage: Usage & { requests: number; usage_status: 'complete' | 'partial' };
+  verification: { command: string; exit_code: number; summary: string; commit_sha?: string }[];
+  model?: string | null;
+  attempt_history: { model?: string | null; attempt: number; status: EngineeringExecution['status']; usage: Usage; verification: { command: string; exit_code: number; summary: string }[]; outcome: string }[];
+  repository_url: string | null;
+  branch: string | null;
+  worktree_path: string | null;
+  commit_sha: string | null;
+  pull_request_number: number | null;
+  pull_request_url: string | null;
+  pull_request_title: string | null;
+  error: string | null;
+  attempt: number;
+  created_at: string;
+  updated_at: string;
+  started_at: string | null;
+  completed_at: string | null;
 };
 type Conversation = {
   id: string;
@@ -978,7 +1004,14 @@ export function ConversationApp() {
 
         {workspace === 'missions' ? (
           <MissionWorkspace missions={missions} selectedId={selectedMissionId}
-            onSelect={setSelectedMissionId} onRefresh={() => refreshMissions().catch((error: Error) => showPageError(error.message, 'missions'))} />
+            onSelect={setSelectedMissionId} onRefresh={() => refreshMissions().catch((error: Error) => showPageError(error.message, 'missions'))}
+            onRemediate={async (missionId) => {
+              try {
+                await request(`/missions/${missionId}/remediate`, { method: 'POST' });
+                await refreshMissions();
+                clearPageError('missions');
+              } catch (error) { showPageError((error as Error).message, 'missions'); }
+            }} />
         ) : !selectedId ? (
           <section className="welcome-screen">
             <div className="welcome-icon">✳</div>
@@ -1240,14 +1273,32 @@ export function ConversationApp() {
 }
 
 function MissionWorkspace({
-  missions, selectedId, onSelect, onRefresh,
+  missions, selectedId, onSelect, onRefresh, onRemediate,
 }: {
   missions: Mission[];
   selectedId: string | null;
   onSelect: (id: string) => void;
   onRefresh: () => void;
+  onRemediate: (missionId: string) => Promise<void>;
 }) {
+  const [remediating, setRemediating] = useState(false);
   const selected = missions.find(({ id }) => id === selectedId);
+  const refreshRef = useRef(onRefresh);
+  const refreshingRef = useRef(false);
+  const hasActiveExecutions = missions.some(({ engineering_execution }) =>
+    engineering_execution && !['completed', 'failed', 'budget_exhausted'].includes(engineering_execution.status));
+  useEffect(() => {
+    refreshRef.current = onRefresh;
+  }, [onRefresh]);
+  useEffect(() => {
+    if (!hasActiveExecutions) return;
+    const timer = setInterval(() => {
+      if (refreshingRef.current) return;
+      refreshingRef.current = true;
+      void Promise.resolve().then(() => refreshRef.current()).finally(() => { refreshingRef.current = false; });
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [hasActiveExecutions]);
   return (
     <section className="mission-workspace" aria-label="Mission workspace">
       <header className="mission-heading">
@@ -1267,6 +1318,7 @@ function MissionWorkspace({
               aria-current={selectedId === mission.id ? 'page' : undefined}
               onClick={() => onSelect(mission.id)}>
               <span className={`mission-status status-${mission.status}`}>{mission.status === 'ready' ? 'Ready' : 'Defining'}</span>
+              {mission.engineering_execution && <span className={`mission-execution-pill execution-${mission.engineering_execution.status}`}>{executionLabel(mission.engineering_execution.status)}</span>}
               <strong>{mission.title}</strong>
               <small>{mission.objective}</small>
             </button>
@@ -1283,12 +1335,73 @@ function MissionWorkspace({
             <MissionList title="Requirements" items={selected.requirements} />
             <MissionList title="Acceptance criteria" items={selected.acceptance_criteria} />
             <MissionList title="Constraints" items={selected.constraints} />
+            <EngineeringDetails execution={selected.engineering_execution ?? null} history={selected.engineering_executions ?? []}
+              cumulativeUsage={selected.engineering_usage} />
+            {selected.engineering_execution?.status === 'completed' && selected.engineering_execution.pull_request_number &&
+              <button className="primary-button" type="button" disabled={remediating} onClick={async () => {
+                setRemediating(true);
+                try { await onRemediate(selected.id); } finally { setRemediating(false); }
+              }}>{remediating ? 'Starting remediation…' : 'Remediate review feedback'}</button>}
             <div className="mission-origin">Originating conversation <code>{selected.conversation_id}</code></div>
           </article>
         ) : (
           <div className="mission-detail mission-detail-empty"><div className="empty-spark">✳</div><h2>Select a mission</h2><p>Mission objectives, requirements, acceptance criteria and status will appear here.</p></div>
         )}
       </div>
+    </section>
+  );
+}
+
+function executionLabel(status: EngineeringExecution['status']) {
+  return ({ queued: 'Queued', preparing: 'Preparing', implementing: 'Implementing', verifying: 'Verifying',
+    publishing: 'Publishing', completed: 'PR open', failed: 'Failed · recoverable', budget_exhausted: 'Budget exhausted · recoverable' })[status];
+}
+
+function EngineeringDetails({ execution, history, cumulativeUsage }: {
+  execution: EngineeringExecution | null; history: EngineeringExecution[]; cumulativeUsage?: Usage & { usage_status: 'complete' | 'partial' };
+}) {
+  if (!execution) return null;
+  const active = !['completed', 'failed', 'budget_exhausted'].includes(execution.status);
+  const usage = execution.usage;
+  return (
+    <section className="engineering-details" aria-label="Engineering execution">
+      <div className="engineering-heading">
+        <div><h3>Engineering execution</h3><span className={`mission-execution-pill execution-${execution.status}`}>{executionLabel(execution.status)}</span></div>
+        {active && <span className="engineering-live"><i /> Updating</span>}
+      </div>
+      {execution.error && <p className="engineering-error" role="status">{execution.error}</p>}
+      <dl className="engineering-meta">
+        <div><dt>Attempt</dt><dd>{execution.attempt}</dd></div>
+        {execution.model && <div><dt>Model</dt><dd>{execution.model}</dd></div>}
+        <div><dt>Execution usage</dt><dd>{number(usage.total_tokens)} tokens · {usage.usage_status}</dd></div>
+        {cumulativeUsage && <div><dt>Mission total</dt><dd>{number(cumulativeUsage.total_tokens)} tokens · {cumulativeUsage.usage_status}</dd></div>}
+        <div><dt>Requests</dt><dd>{number(usage.requests)}</dd></div>
+        <div><dt>Duration</dt><dd>{duration(usage.elapsed_ms)}</dd></div>
+        {execution.branch && <div><dt>Feature branch</dt><dd><code>{execution.branch}</code></dd></div>}
+        {execution.commit_sha && <div><dt>Commit</dt><dd><code>{execution.commit_sha.slice(0, 12)}</code></dd></div>}
+      </dl>
+      {execution.pull_request_url && <a className="engineering-pr" href={execution.pull_request_url} target="_blank" rel="noreferrer">
+        Pull request #{execution.pull_request_number}: {execution.pull_request_title ?? 'Open on GitHub'} ↗
+      </a>}
+      {execution.progress.length > 0 && <div className="engineering-progress"><h4>Progress</h4><ol>
+        {execution.progress.slice(-8).map((item, index) => <li key={`${item.at}-${index}`}><span>{item.message}</span><time>{new Date(item.at).toLocaleTimeString()}</time></li>)}
+      </ol></div>}
+      {execution.verification.length > 0 && <div className="engineering-progress"><h4>Verification evidence</h4><ul className="verification-list">
+        {execution.verification.map((item, index) => <li key={`${item.command}-${index}`}><strong className={item.exit_code === 0 ? 'verification-pass' : 'verification-fail'}>{item.exit_code === 0 ? 'PASS' : `FAIL (${item.exit_code})`}</strong><code>{item.command}</code>{item.commit_sha && <small>Candidate {item.commit_sha.slice(0, 12)}</small>}<p>{item.summary}</p></li>)}
+      </ul></div>}
+      {(execution.attempt_history ?? []).length > 0 && <details className="engineering-progress"><summary>Earlier attempt evidence ({execution.attempt_history.length})</summary>
+        <ol>{(execution.attempt_history ?? []).map((attempt) => <li key={attempt.attempt}>
+          <strong>Attempt {attempt.attempt}: {executionLabel(attempt.status)}</strong>{attempt.model && ` · ${attempt.model}`} · {number(attempt.usage.total_tokens)} tokens · {attempt.outcome}
+          {attempt.verification.map((check, index) => <p key={`${attempt.attempt}-${index}`}>{check.exit_code === 0 ? 'PASS' : `FAIL (${check.exit_code})`} <code>{check.command}</code> — {check.summary}</p>)}
+        </li>)}</ol>
+      </details>}
+      {history.length > 1 && <details className="engineering-progress"><summary>Execution history ({history.length})</summary>
+        <ol>{history.slice(0, -1).map((item) => <li key={item.execution_id}>
+          <strong>Execution {item.execution_id.slice(0, 8)}: {executionLabel(item.status)}</strong>{item.model && ` · ${item.model}`} · {number(item.usage.total_tokens)} tokens · {item.verification.length} checks
+          {item.error && <p>{item.error}</p>}
+          {item.verification.map((check, index) => <p key={`${item.execution_id}-${index}`}>{check.exit_code === 0 ? 'PASS' : `FAIL (${check.exit_code})`} <code>{check.command}</code> — {check.summary}</p>)}
+        </li>)}</ol>
+      </details>}
     </section>
   );
 }
