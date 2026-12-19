@@ -1,0 +1,323 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { chmod, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { createProductOwnerTools, type AgentExecutor, type AgentUsage } from '../src/agent.ts';
+import { createEngineeringTools, isPathInside, type EngineeringExecutor, type EngineeringWorkspace, type RepositoryOperations, type VerificationEvidence } from '../src/engineering.ts';
+import { ConversationService, HttpError } from '../src/service.ts';
+import { GitHubRepositoryOperations } from '../src/repository.ts';
+
+const completeUsage: AgentUsage = { requests: 1, input_tokens: 10, cached_input_tokens: 2, output_tokens: 5,
+  reasoning_tokens: 1, total_tokens: 15, elapsed_ms: 20, usage_status: 'complete' };
+const passed = [{ command: 'npm test', exit_code: 0, summary: 'All tests passed' }];
+let directory: string;
+before(async () => { directory = await mkdtemp(join(tmpdir(), 'factory-engineering-')); });
+after(async () => { await rm(directory, { recursive: true, force: true }); });
+const delay = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function readyMission(service: ConversationService, title: string) {
+  const conversation = service.createConversation();
+  return service.createMission(conversation.id, { title, objective: `Implement ${title}`,
+    requirements: ['Keep existing behavior'], acceptance_criteria: [`${title} works`], constraints: ['Do not change main'], status: 'ready' });
+}
+function fakeRepository(root: string, calls: { prepared: Partial<EngineeringWorkspace>[] }) : RepositoryOperations {
+  return {
+    async prepare(mission, existing = {}) {
+      const worktreePath = existing.worktreePath ?? join(root, 'isolated-worktrees', mission.id);
+      calls.prepared.push({ ...existing, worktreePath });
+      return { repositoryUrl: 'https://github.com/example/project.git', repositoryPath: root,
+        worktreePath,
+        branch: `factory/mission/${mission.id}`, baseBranch: 'main' };
+    },
+    async publish(mission, workspace) {
+      assert.equal(workspace.branch, `factory/mission/${mission.id}`);
+      assert.notEqual(workspace.branch, workspace.baseBranch);
+      return { commitSha: `commit-${mission.id.slice(0, 8)}`, pullRequestNumber: 42,
+        pullRequestUrl: `https://github.com/example/project/pull/42`, pullRequestTitle: mission.title };
+    },
+  };
+}
+function makeService(name: string, executor: EngineeringExecutor, repository = fakeRepository(directory, { prepared: [] }), options: { concurrency?: number; maxTokens?: number } = {}) {
+  const chatExecutor: AgentExecutor = { async run() { return completeUsage; } };
+  return new ConversationService({ databasePath: join(directory, name), executor: chatExecutor, model: 'owner-model',
+    engineeringExecutor: executor, engineeringRepository: repository, maxConcurrentEngineering: options.concurrency,
+    engineeringMaxTokens: options.maxTokens });
+}
+async function waitFor(service: ConversationService, id: string, statuses: string[]) {
+  for (let i = 0; i < 200; i++) {
+    const execution = service.getEngineeringExecution(id);
+    if (execution && statuses.includes(execution.status)) return execution;
+    await delay();
+  }
+  assert.fail(`Mission execution did not reach ${statuses.join(', ')}`);
+}
+
+test('Product Owner deterministically commissions only actionable missions without inheriting conversation state', async () => {
+  const entered: { missionId: string; workspace: EngineeringWorkspace }[] = [];
+  const executor: EngineeringExecutor = { async run(mission, workspace, progress, usage, verification) {
+    entered.push({ missionId: mission.id, workspace });
+    progress('Inspected repository instructions');
+    usage(completeUsage);
+    verification(passed);
+    return { summary: 'Implemented and verified the ready objective.', verification: passed, finished: true };
+  } };
+  const service = makeService('commission.sqlite', executor);
+  try {
+    const draft = readyMission(service, 'Draft');
+    service.refineMission(draft.id, { status: 'draft' });
+    const tools = createProductOwnerTools(service, draft.conversation_id);
+    const commission = tools.find(({ name }) => name === 'commission_mission')!;
+    assert.equal(await commission.invoke({} as never, JSON.stringify({ mission_id: draft.id })), 'An error occurred while running the tool.');
+    assert.equal(service.getEngineeringExecution(draft.id), null);
+    service.refineMission(draft.id, { status: 'ready' });
+    const result = await commission.invoke({} as never, JSON.stringify({ mission_id: draft.id }));
+    assert.equal((result as unknown as { status: string }).status, 'queued');
+    assert.equal((await waitFor(service, draft.id, ['completed'])).pull_request_url, 'https://github.com/example/project/pull/42');
+    assert.equal(await commission.invoke({} as never, JSON.stringify({ mission_id: draft.id })), 'An error occurred while running the tool.');
+    assert.equal(service.getEngineeringExecution(draft.id)?.attempt, 1);
+    assert.equal(entered.length, 1);
+    assert.equal(entered[0].missionId, draft.id);
+    assert.equal(entered[0].workspace.branch, `factory/mission/${draft.id}`);
+    const persisted = service.getMission(draft.id).engineering_execution!;
+    assert.deepEqual(persisted.verification, passed);
+    assert.equal(persisted.commit_sha, `commit-${draft.id.slice(0, 8)}`);
+    assert.equal(persisted.usage.total_tokens, 15);
+    assert.equal(persisted.progress.some(({ message }) => message.includes('Inspected repository')), true);
+  } finally { await service.close(); }
+});
+
+test('independent missions execute concurrently while duplicate commissioning is rejected', async () => {
+  const bothEntered = new Promise<void>((resolve) => {
+    let count = 0;
+    (globalThis as typeof globalThis & { __engineeringEntered?: () => void }).__engineeringEntered = () => { if (++count === 2) resolve(); };
+  });
+  const gates = new Map<string, () => void>();
+  let running = 0;
+  let peak = 0;
+  const executor: EngineeringExecutor = { run(mission, _workspace, _progress, usage, verification, signal) {
+    running++;
+    peak = Math.max(peak, running);
+    (globalThis as typeof globalThis & { __engineeringEntered?: () => void }).__engineeringEntered?.();
+    return new Promise((resolve, reject) => {
+      gates.set(mission.id, () => { running--; usage(completeUsage); verification(passed); resolve({ summary: 'Done', verification: passed, finished: true }); });
+      signal.addEventListener('abort', () => { running--; reject(new Error('cancelled')); }, { once: true });
+    });
+  } };
+  const service = makeService('concurrent-engineering.sqlite', executor, fakeRepository(directory, { prepared: [] }), { concurrency: 2 });
+  try {
+    const first = readyMission(service, 'One');
+    const second = readyMission(service, 'Two');
+    service.commissionMission(first.id);
+    await assert.rejects(async () => service.commissionMission(first.id), (error: unknown) => error instanceof HttpError && error.statusCode === 409);
+    service.commissionMission(second.id);
+    await bothEntered;
+    assert.equal(peak, 2);
+    assert.notEqual(service.getEngineeringExecution(first.id)?.worktree_path, service.getEngineeringExecution(second.id)?.worktree_path);
+    gates.get(first.id)!(); gates.get(second.id)!();
+    await waitFor(service, first.id, ['completed']);
+    await waitFor(service, second.id, ['completed']);
+  } finally {
+    delete (globalThis as typeof globalThis & { __engineeringEntered?: () => void }).__engineeringEntered;
+    await service.close();
+  }
+});
+
+test('failed executions retain incremental usage and resume on the same worktree and branch', async () => {
+  const calls: { prepared: Partial<EngineeringWorkspace>[] } = { prepared: [] };
+  const repository = fakeRepository(directory, calls);
+  let attempt = 0;
+  const executor: EngineeringExecutor = { async run(_mission, _workspace, _progress, usage, verification) {
+    attempt++;
+    usage({ ...completeUsage, requests: 2, total_tokens: 31, usage_status: 'partial' });
+    verification([{ command: 'npm test', exit_code: attempt === 1 ? 1 : 0, summary: attempt === 1 ? 'Initial test failure' : 'Tests pass after fix' }]);
+    if (attempt === 1) throw new Error('temporary model interruption');
+    return { summary: 'Fixed the test failure and completed the implementation.', verification: passed, finished: true };
+  } };
+  const service = makeService('recovery.sqlite', executor, repository);
+  try {
+    const mission = readyMission(service, 'Recovery');
+    service.commissionMission(mission.id);
+    const failed = await waitFor(service, mission.id, ['failed']);
+    assert.equal(failed.usage.total_tokens, 31);
+    assert.equal(failed.verification[0].exit_code, 1);
+    service.commissionMission(mission.id);
+    const done = await waitFor(service, mission.id, ['completed']);
+    assert.equal(done.attempt, 2);
+    assert.equal(done.usage.total_tokens, 62);
+    assert.equal(calls.prepared.length, 2);
+    assert.equal(calls.prepared[1].worktreePath, calls.prepared[0].worktreePath);
+    assert.equal(done.verification[0].exit_code, 0);
+  } finally { await service.close(); }
+});
+
+test('budget exhaustion is persisted with partial usage and remains resumable', async () => {
+  let runs = 0;
+  const executor: EngineeringExecutor = { async run(_mission, _workspace, _progress, usage, _verification, signal) {
+    runs++;
+    usage({ ...completeUsage, total_tokens: runs === 1 ? 21 : 5, usage_status: 'partial' });
+    if (signal.aborted) throw new Error('cancelled by token budget');
+    _verification(passed);
+    return { summary: 'Done', verification: passed, finished: true };
+  } };
+  const service = makeService('budget.sqlite', executor, fakeRepository(directory, { prepared: [] }), { maxTokens: 20 });
+  try {
+    const mission = readyMission(service, 'Budget');
+    service.commissionMission(mission.id);
+    const exhausted = await waitFor(service, mission.id, ['budget_exhausted']);
+    assert.equal(exhausted.usage.total_tokens, 21);
+    assert.equal(exhausted.usage.usage_status, 'partial');
+    service.commissionMission(mission.id);
+    const resumed = await waitFor(service, mission.id, ['completed']);
+    assert.equal(resumed.usage.total_tokens, 26);
+    assert.equal(resumed.attempt, 2);
+    assert.equal(runs, 2);
+  } finally { await service.close(); }
+});
+
+test('commit references are persisted before pull-request creation can fail', async () => {
+  const base = fakeRepository(directory, { prepared: [] });
+  const repository: RepositoryOperations = { ...base, async publish(_mission, _workspace, _result, onUpdate) {
+    onUpdate?.({ commit_sha: 'persisted-before-pr' });
+    throw new Error('GitHub pull request service unavailable');
+  } };
+  const executor: EngineeringExecutor = { async run(_mission, _workspace, _progress, usage, verification) {
+    usage(completeUsage); verification(passed);
+    return { summary: 'Implemented and tested.', verification: passed, finished: true };
+  } };
+  const service = makeService('publish-recovery.sqlite', executor, repository);
+  try {
+    const mission = readyMission(service, 'Publish recovery');
+    service.commissionMission(mission.id);
+    const failed = await waitFor(service, mission.id, ['failed']);
+    assert.equal(failed.commit_sha, 'persisted-before-pr');
+    assert.match(failed.error ?? '', /pull request service unavailable/i);
+  } finally { await service.close(); }
+});
+
+test('engineering filesystem and command tools reject traversal and protected git mutations', async () => {
+  const root = join(directory, 'worktree-boundary');
+  const outside = join(directory, 'outside-secret.txt');
+  await mkdir(root, { recursive: true });
+  await (await import('node:fs/promises')).writeFile(outside, 'secret', 'utf8');
+  await symlink(outside, join(root, 'outside-link'));
+  await symlink(join(directory, 'missing-outside-target'), join(root, 'dangling-link'));
+  const verification: VerificationEvidence[] = [];
+  const workspace: EngineeringWorkspace = { repositoryUrl: 'https://github.com/example/project.git', repositoryPath: root,
+    worktreePath: root, branch: 'factory/mission/test', baseBranch: 'main' };
+  const tools = createEngineeringTools(workspace, () => {}, new AbortController().signal, (item) => verification.push(item));
+  const call = async (name: string, input: object) => tools.find((item) => item.name === name)!.invoke({} as never, JSON.stringify(input));
+  await call('write_file', { path: 'new.txt', content: 'inside' });
+  assert.equal(await readFile(join(root, 'new.txt'), 'utf8'), 'inside');
+  assert.equal(isPathInside(root, outside), false);
+  assert.equal(await call('read_file', { path: '../outside-secret.txt' }), 'An error occurred while running the tool.');
+  assert.equal(await call('write_file', { path: outside, content: 'overwrite' }), 'An error occurred while running the tool.');
+  assert.equal(await call('execute_command', { command: 'git push origin main' }), 'An error occurred while running the tool.');
+  assert.equal(await call('execute_command', { command: 'gh repo list' }), 'An error occurred while running the tool.');
+  assert.equal(await call('read_file', { path: 'outside-link' }), 'An error occurred while running the tool.');
+  assert.equal(await call('write_file', { path: 'outside-link', content: 'overwrite' }), 'An error occurred while running the tool.');
+  assert.equal(await call('write_file', { path: 'dangling-link', content: 'overwrite' }), 'An error occurred while running the tool.');
+  assert.equal(await call('execute_command', { command: 'cat ../outside-secret.txt' }), 'An error occurred while running the tool.');
+  await call('finish_engineering', { summary: 'Claimed success', verification: passed });
+  assert.deepEqual(verification, []);
+  assert.equal(await readFile(outside, 'utf8'), 'secret');
+});
+
+test('GitHub repository operations create isolated mission worktrees without changing the base branch', async () => {
+  const remote = join(directory, 'origin.git');
+  const checkout = join(directory, 'authorized-checkout');
+  const worktrees = join(directory, 'mission-worktrees');
+  execFileSync('git', ['init', '--bare', '--initial-branch=main', remote], { stdio: 'ignore' });
+  execFileSync('git', ['clone', remote, checkout], { stdio: 'ignore' });
+  execFileSync('git', ['config', '--add', `url.file://${remote}.insteadOf`, 'git@github.com:example/repo.git'], { cwd: checkout });
+  execFileSync('git', ['remote', 'set-url', 'origin', 'git@github.com:example/repo.git'], { cwd: checkout });
+  execFileSync('git', ['config', 'user.name', 'Factory Test'], { cwd: checkout });
+  execFileSync('git', ['config', 'user.email', 'factory-test@example.com'], { cwd: checkout });
+  await (await import('node:fs/promises')).writeFile(join(checkout, 'README.md'), 'Base branch\n', 'utf8');
+  execFileSync('git', ['add', 'README.md'], { cwd: checkout });
+  execFileSync('git', ['commit', '-m', 'Initial base'], { cwd: checkout, stdio: 'ignore' });
+  execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: checkout, stdio: 'ignore' });
+
+  const operations = new GitHubRepositoryOperations({ repositoryPath: checkout, worktreeRoot: worktrees });
+  const service = makeService('actual-worktrees.sqlite', { async run() { return { summary: '', verification: [], finished: false }; } });
+  try {
+    const firstMission = readyMission(service, 'First isolated mission');
+    const secondMission = readyMission(service, 'Second isolated mission');
+    const nestedWorktreeRoot = new GitHubRepositoryOperations({ repositoryPath: checkout, worktreeRoot: join(checkout, '.worktrees') });
+    await assert.rejects(nestedWorktreeRoot.prepare(firstMission), /outside the authorized repository/i);
+    const first = await operations.prepare(firstMission);
+    const second = await operations.prepare(secondMission);
+    assert.equal(first.branch, `factory/mission/${firstMission.id}`);
+    assert.equal(execFileSync('git', ['branch', '--show-current'], { cwd: first.worktreePath, encoding: 'utf8' }).trim(), first.branch);
+    assert.notEqual(first.worktreePath, second.worktreePath);
+    assert.notEqual(first.branch, second.branch);
+    await assert.rejects(operations.publish(firstMission, { ...first, baseBranch: 'develop' },
+      { summary: 'Invalid target', verification: passed, finished: true }), /outside the assigned repository/i);
+    assert.equal(execFileSync('git', ['branch', '--show-current'], { cwd: checkout, encoding: 'utf8' }).trim(), 'main');
+    assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: checkout, encoding: 'utf8' }).trim(), '');
+    await assert.rejects(operations.prepare(firstMission, { worktreePath: join(directory, 'outside-worktree') }), /outside/i);
+    await writeFile(join(first.worktreePath, 'implementation.txt'), 'mission change\n', 'utf8');
+    const bin = join(directory, 'mock-gh-bin');
+    await mkdir(bin, { recursive: true });
+    const marker = join(directory, 'mock-gh-pr-created');
+    const gh = join(bin, 'gh');
+    await writeFile(gh, '#!/bin/sh\nif [ "$1 $2" = "pr view" ]; then\n  if [ -f "$TEST_GH_PR_FILE" ]; then echo \'{"number":42,"url":"https://github.com/example/repo/pull/42","title":"Mission PR"}\'; exit 0; fi\n  exit 1\nfi\nif [ "$1 $2" = "pr create" ]; then touch "$TEST_GH_PR_FILE"; exit 0; fi\nexit 2\n', 'utf8');
+    await chmod(gh, 0o755);
+    const originalPath = process.env.PATH;
+    const originalMarker = process.env.TEST_GH_PR_FILE;
+    process.env.PATH = `${bin}${process.platform === 'win32' ? ';' : ':'}${originalPath ?? ''}`;
+    process.env.TEST_GH_PR_FILE = marker;
+    try {
+      const updates: Record<string, unknown>[] = [];
+      const result = await operations.publish(firstMission, first,
+        { summary: 'Implemented the mission.', verification: [{ command: 'npm test', exit_code: 0, summary: 'Passed' }], finished: true },
+        (reference) => updates.push(reference));
+      assert.equal(result.pullRequestUrl, 'https://github.com/example/repo/pull/42');
+      assert.equal(updates[0].commit_sha, result.commitSha);
+      assert.equal(updates.at(-1)?.pull_request_number, 42);
+      assert.equal(execFileSync('git', ['--git-dir', remote, 'show-ref', '--verify', `refs/heads/${first.branch}`], { encoding: 'utf8' }).split(' ')[0], result.commitSha);
+      assert.equal(execFileSync('git', ['rev-parse', 'refs/heads/main'], { cwd: checkout, encoding: 'utf8' }).trim(),
+        execFileSync('git', ['--git-dir', remote, 'rev-parse', 'refs/heads/main'], { encoding: 'utf8' }).trim());
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath;
+      if (originalMarker === undefined) delete process.env.TEST_GH_PR_FILE; else process.env.TEST_GH_PR_FILE = originalMarker;
+    }
+  } finally { await service.close(); }
+});
+
+test('factory restart recovers active engineering lifecycle state without discarding its workspace reference', async () => {
+
+
+  const repositoryCalls: { prepared: Partial<EngineeringWorkspace>[] } = { prepared: [] };
+  const repository = fakeRepository(directory, repositoryCalls);
+  const started = new Promise<void>((resolve) => { (globalThis as typeof globalThis & { __startEngineering?: () => void }).__startEngineering = resolve; });
+  const pending: EngineeringExecutor = { run(_mission, _workspace, _progress, usage, _verification, signal) {
+    usage(completeUsage);
+    (globalThis as typeof globalThis & { __startEngineering?: () => void }).__startEngineering?.();
+    return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('stopped')), { once: true }));
+  } };
+  const databasePath = join(directory, 'restart-engineering.sqlite');
+  const service = new ConversationService({ databasePath, executor: { async run() { return completeUsage; } }, model: 'owner',
+    engineeringRepository: repository, engineeringExecutor: pending });
+  const mission = readyMission(service, 'Restart recovery');
+  service.commissionMission(mission.id);
+  await started;
+  const worktree = service.getEngineeringExecution(mission.id)!.worktree_path;
+  await service.close();
+  const resumedExecutor: EngineeringExecutor = { async run(_mission, _workspace, _progress, usage, verification) {
+    usage(completeUsage); verification(passed); return { summary: 'Recovered and completed.', verification: passed, finished: true };
+  } };
+  const restarted = new ConversationService({ databasePath, executor: { async run() { return completeUsage; } }, model: 'owner',
+    engineeringRepository: repository, engineeringExecutor: resumedExecutor });
+  try {
+    assert.equal(restarted.getEngineeringExecution(mission.id)?.status, 'failed');
+    assert.equal(restarted.getEngineeringExecution(mission.id)?.worktree_path, worktree);
+    restarted.commissionMission(mission.id);
+    assert.equal((await waitFor(restarted, mission.id, ['completed'])).attempt, 2);
+    assert.equal(repositoryCalls.prepared.at(-1)?.worktreePath, worktree);
+  } finally {
+    delete (globalThis as typeof globalThis & { __startEngineering?: () => void }).__startEngineering;
+    await restarted.close();
+  }
+});

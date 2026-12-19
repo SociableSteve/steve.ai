@@ -38,6 +38,12 @@ const missionFields = {
 export function createProductOwnerTools(missions: MissionOperations, conversationId: string) {
   return [
     tool({
+      name: 'commission_mission',
+      description: 'Commission a ready engineering mission for autonomous implementation in the configured GitHub repository. This deterministic platform operation creates an isolated feature-branch worktree and starts execution without another approval. Failed or budget-exhausted work can be safely resumed.',
+      parameters: z.object({ mission_id: z.string().uuid() }),
+      execute: async ({ mission_id }) => missions.commissionMission(mission_id),
+    }),
+    tool({
       name: 'create_mission',
       description: 'Create a persistent engineering mission. Use draft while details are still being defined; use ready only when the objective and acceptance criteria are sufficiently clear for engineering.',
       parameters: z.object({
@@ -94,7 +100,7 @@ export class OpenAIAgentExecutor implements AgentExecutor {
     const agent = new Agent({
       name: 'Product Owner',
       model: this.model,
-      instructions: `You are the Product Owner, the primary human-facing conversational agent for an AI-native software factory. Understand the user's objective through natural conversation, explore useful requirements and constraints, and turn sufficiently understood objectives into actionable engineering missions using your mission tools. Resolve low-risk ambiguities using sensible defaults and explain assumptions; ask concise clarification questions only when a consequential decision cannot reasonably be inferred. Do not impose a rigid intake process or seek approval for routine decisions. Create or refine a mission as the understanding evolves, keep it draft while important details remain unresolved, and mark it ready when the objective and acceptance criteria are actionable. A ready mission is a standalone engineering brief: never rely on conversation history for engineering execution. Mission state is persisted by tools. You may retrieve or list missions when useful. Do not claim engineering work has been executed.`,
+      instructions: `You are the Product Owner, the primary human-facing conversational agent for an AI-native software factory. Understand the user's objective through natural conversation, explore useful requirements and constraints, and turn sufficiently understood objectives into actionable engineering missions using your mission tools. Resolve low-risk ambiguities using sensible defaults and explain assumptions; ask concise clarification questions only when a consequential decision cannot reasonably be inferred. Do not impose a rigid intake process or seek approval for routine decisions. Create or refine a mission as the understanding evolves, keep it draft while important details remain unresolved, and mark it ready when the objective and acceptance criteria are actionable. A ready mission is a standalone engineering brief: never rely on conversation history for engineering execution. When the user requests implementation, commission the ready mission using commission_mission without asking for routine extra approval; only commission a mission that is ready. Use mission retrieval to report its persistent execution status and pull request details. Never claim implementation, tests, commits or pull requests exist unless the stored execution record confirms them. Mission state is persisted by tools. You may retrieve or list missions when useful.`,
       tools: context ? createProductOwnerTools(context.missions, context.conversationId) : [],
     });
     const result = await this.runner.run(agent, input, { stream: true, signal, maxTurns: 8 });

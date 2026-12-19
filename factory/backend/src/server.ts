@@ -2,8 +2,11 @@ import { resolve } from 'node:path';
 import { OpenAIAgentExecutor } from './agent.ts';
 import { createApp } from './app.ts';
 import { ConversationService } from './service.ts';
+import { OpenAIEngineeringExecutor } from './engineering.ts';
+import { GitHubRepositoryOperations } from './repository.ts';
 
 const model = process.env.OPENAI_MODEL ?? 'gpt-4.1-mini';
+const engineeringModel = process.env.FACTORY_ENGINEERING_MODEL ?? 'gpt-4.1-mini';
 const databasePath = resolve(process.env.FACTORY_DATABASE_PATH ?? './data/factory.sqlite');
 const port = Number(process.env.PORT ?? 3000);
 const host = process.env.HOST ?? '127.0.0.1';
@@ -11,6 +14,16 @@ const service = new ConversationService({
   databasePath,
   executor: new OpenAIAgentExecutor(model),
   model,
+  ...(process.env.FACTORY_REPOSITORY_PATH ? {
+    engineeringRepository: new GitHubRepositoryOperations({
+      repositoryPath: process.env.FACTORY_REPOSITORY_PATH,
+      worktreeRoot: process.env.FACTORY_WORKTREE_ROOT,
+      baseBranch: process.env.FACTORY_BASE_BRANCH ?? 'main',
+    }),
+    engineeringExecutor: new OpenAIEngineeringExecutor(engineeringModel),
+  } : {}),
+  maxConcurrentEngineering: Number(process.env.FACTORY_ENGINEERING_CONCURRENCY ?? 3),
+  engineeringMaxTokens: Number(process.env.FACTORY_ENGINEERING_MAX_TOKENS ?? 100_000),
 });
 const app = createApp(service);
 let shutdownTask: Promise<void> | undefined;
@@ -39,7 +52,7 @@ process.on('SIGTERM', onSigterm);
 
 try {
   await app.listen({ port, host });
-  console.log(`Factory API listening on http://${host}:${port} (model=${model})`);
+  console.log(`Factory API listening on http://${host}:${port} (model=${model}, engineering_model=${engineeringModel})`);
 } catch (error) {
   app.log.error(error);
   await app.close();

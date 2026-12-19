@@ -5,6 +5,7 @@ import remarkGfm from 'remark-gfm';
 import './styles.css';
 
 type Mission = {
+  engineering_execution?: EngineeringExecution | null;
   id: string;
   title: string;
   objective: string;
@@ -15,6 +16,26 @@ type Mission = {
   conversation_id: string;
   created_at: string;
   updated_at: string;
+};
+type EngineeringExecution = {
+  mission_id: string;
+  status: 'queued' | 'preparing' | 'implementing' | 'verifying' | 'publishing' | 'completed' | 'failed' | 'budget_exhausted';
+  progress: { at: string; message: string }[];
+  usage: Usage & { requests: number; usage_status: 'complete' | 'partial' };
+  verification: { command: string; exit_code: number; summary: string }[];
+  repository_url: string | null;
+  branch: string | null;
+  worktree_path: string | null;
+  commit_sha: string | null;
+  pull_request_number: number | null;
+  pull_request_url: string | null;
+  pull_request_title: string | null;
+  error: string | null;
+  attempt: number;
+  created_at: string;
+  updated_at: string;
+  started_at: string | null;
+  completed_at: string | null;
 };
 type Conversation = {
   id: string;
@@ -1248,6 +1269,11 @@ function MissionWorkspace({
   onRefresh: () => void;
 }) {
   const selected = missions.find(({ id }) => id === selectedId);
+  useEffect(() => {
+    if (!selected?.engineering_execution || ['completed', 'failed', 'budget_exhausted'].includes(selected.engineering_execution.status)) return;
+    const timer = setInterval(onRefresh, 2000);
+    return () => clearInterval(timer);
+  }, [selected?.engineering_execution?.status, selectedId, onRefresh]);
   return (
     <section className="mission-workspace" aria-label="Mission workspace">
       <header className="mission-heading">
@@ -1267,6 +1293,7 @@ function MissionWorkspace({
               aria-current={selectedId === mission.id ? 'page' : undefined}
               onClick={() => onSelect(mission.id)}>
               <span className={`mission-status status-${mission.status}`}>{mission.status === 'ready' ? 'Ready' : 'Defining'}</span>
+              {mission.engineering_execution && <span className={`mission-execution-pill execution-${mission.engineering_execution.status}`}>{executionLabel(mission.engineering_execution.status)}</span>}
               <strong>{mission.title}</strong>
               <small>{mission.objective}</small>
             </button>
@@ -1283,12 +1310,50 @@ function MissionWorkspace({
             <MissionList title="Requirements" items={selected.requirements} />
             <MissionList title="Acceptance criteria" items={selected.acceptance_criteria} />
             <MissionList title="Constraints" items={selected.constraints} />
+            <EngineeringDetails execution={selected.engineering_execution ?? null} />
             <div className="mission-origin">Originating conversation <code>{selected.conversation_id}</code></div>
           </article>
         ) : (
           <div className="mission-detail mission-detail-empty"><div className="empty-spark">✳</div><h2>Select a mission</h2><p>Mission objectives, requirements, acceptance criteria and status will appear here.</p></div>
         )}
       </div>
+    </section>
+  );
+}
+
+function executionLabel(status: EngineeringExecution['status']) {
+  return ({ queued: 'Queued', preparing: 'Preparing', implementing: 'Implementing', verifying: 'Verifying',
+    publishing: 'Publishing', completed: 'PR open', failed: 'Failed · recoverable', budget_exhausted: 'Budget exhausted · recoverable' })[status];
+}
+
+function EngineeringDetails({ execution }: { execution: EngineeringExecution | null }) {
+  if (!execution) return null;
+  const active = !['completed', 'failed', 'budget_exhausted'].includes(execution.status);
+  const usage = execution.usage;
+  return (
+    <section className="engineering-details" aria-label="Engineering execution">
+      <div className="engineering-heading">
+        <div><h3>Engineering execution</h3><span className={`mission-execution-pill execution-${execution.status}`}>{executionLabel(execution.status)}</span></div>
+        {active && <span className="engineering-live"><i /> Updating</span>}
+      </div>
+      {execution.error && <p className="engineering-error" role="status">{execution.error}</p>}
+      <dl className="engineering-meta">
+        <div><dt>Attempt</dt><dd>{execution.attempt}</dd></div>
+        <div><dt>Model usage</dt><dd>{number(usage.total_tokens)} tokens · {usage.usage_status}</dd></div>
+        <div><dt>Requests</dt><dd>{number(usage.requests)}</dd></div>
+        <div><dt>Duration</dt><dd>{duration(usage.elapsed_ms)}</dd></div>
+        {execution.branch && <div><dt>Feature branch</dt><dd><code>{execution.branch}</code></dd></div>}
+        {execution.commit_sha && <div><dt>Commit</dt><dd><code>{execution.commit_sha.slice(0, 12)}</code></dd></div>}
+      </dl>
+      {execution.pull_request_url && <a className="engineering-pr" href={execution.pull_request_url} target="_blank" rel="noreferrer">
+        Pull request #{execution.pull_request_number}: {execution.pull_request_title ?? 'Open on GitHub'} ↗
+      </a>}
+      {execution.progress.length > 0 && <div className="engineering-progress"><h4>Progress</h4><ol>
+        {execution.progress.slice(-8).map((item, index) => <li key={`${item.at}-${index}`}><span>{item.message}</span><time>{new Date(item.at).toLocaleTimeString()}</time></li>)}
+      </ol></div>}
+      {execution.verification.length > 0 && <div className="engineering-progress"><h4>Verification evidence</h4><ul className="verification-list">
+        {execution.verification.map((item, index) => <li key={`${item.command}-${index}`}><strong className={item.exit_code === 0 ? 'verification-pass' : 'verification-fail'}>{item.exit_code === 0 ? 'PASS' : `FAIL (${item.exit_code})`}</strong><code>{item.command}</code><p>{item.summary}</p></li>)}
+      </ul></div>}
     </section>
   );
 }

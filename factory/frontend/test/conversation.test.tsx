@@ -1302,6 +1302,16 @@ describe('conversation workspace', () => {
       conversation_id: 'conversation-a',
       created_at: '2025-01-01',
       updated_at: '2025-01-02',
+      engineering_execution: {
+        mission_id: 'mission-1', status: 'completed', progress: [{ at: '2025-01-02', message: 'Implementation complete' }],
+        usage: { ...totals, requests: 2, usage_status: 'complete' },
+        verification: [{ command: 'npm test', exit_code: 0, summary: '32 tests passed' }],
+        repository_url: 'https://github.com/example/repo', branch: 'factory/mission/mission-1',
+        worktree_path: '/tmp/worktree', commit_sha: '0123456789abcdef', pull_request_number: 42,
+        pull_request_url: 'https://github.com/example/repo/pull/42', pull_request_title: 'Implement search',
+        error: null, attempt: 1, created_at: '2025-01-02', updated_at: '2025-01-02',
+        started_at: '2025-01-02', completed_at: '2025-01-02',
+      },
     };
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
       const path = String(input);
@@ -1322,6 +1332,11 @@ describe('conversation workspace', () => {
     expect(screen.getByRole('article', { name: 'Mission detail' })).toHaveTextContent('Search by title');
     expect(screen.getByRole('article', { name: 'Mission detail' })).toHaveTextContent('Matching records appear for a title query');
     expect(screen.getByRole('article', { name: 'Mission detail' })).toHaveTextContent('Ready for engineering');
+    expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('PR open');
+    expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('18 tokens');
+    expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('Implementation complete');
+    expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('32 tests passed');
+    expect(screen.getByRole('link', { name: /Pull request #42/ })).toHaveAttribute('href', 'https://github.com/example/repo/pull/42');
     await user.click(screen.getByRole('button', { name: 'Conversations' }));
     expect(await screen.findByLabelText('Conversation messages')).toBeInTheDocument();
   });

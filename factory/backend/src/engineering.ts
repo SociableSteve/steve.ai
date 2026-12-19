@@ -1,0 +1,262 @@
+import { Agent, Runner, tool } from '@openai/agents';
+import { applyDiff } from '@openai/agents/utils';
+import { isUtf8 } from 'node:buffer';
+import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { z } from 'zod';
+import { defaultTimeoutMs, runCommand } from './command.ts';
+import type { AgentUsage } from './agent.ts';
+import type { EngineeringExecution, Mission } from './missions.ts';
+
+export type EngineeringWorkspace = {
+  repositoryUrl: string;
+  repositoryPath: string;
+  worktreePath: string;
+  branch: string;
+  baseBranch: string;
+};
+export type VerificationEvidence = { command: string; exit_code: number; summary: string };
+export type EngineeringResult = { summary: string; verification: VerificationEvidence[]; finished: boolean };
+export type EngineeringExecutor = {
+  run(mission: Mission, workspace: EngineeringWorkspace, onProgress: (message: string) => void,
+    onUsage: (usage: AgentUsage) => void, onVerification: (evidence: VerificationEvidence[]) => void,
+    signal: AbortSignal): Promise<EngineeringResult>;
+};
+export type RepositoryOperations = {
+  prepare(mission: Mission, existing?: Partial<EngineeringWorkspace>): Promise<EngineeringWorkspace>;
+  publish(mission: Mission, workspace: EngineeringWorkspace, result: EngineeringResult,
+    onUpdate?: (references: Partial<EngineeringExecution>) => void): Promise<{
+    commitSha: string; pullRequestNumber: number; pullRequestUrl: string; pullRequestTitle: string;
+  }>;
+};
+
+function repositoryPath(root: string, input: string) {
+  if (input.includes('\0')) throw new Error('Invalid path');
+  const target = resolve(root, input);
+  const rel = relative(root, target);
+  if (rel === '..' || rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(rel))
+    throw new Error('Path must stay inside the assigned repository worktree');
+  return target;
+}
+
+async function assertWithin(root: string, target: string, allowMissing = false) {
+  const canonicalRoot = await realpath(root);
+  const parts = relative(root, target).split(/[\\/]/).filter(Boolean);
+  let candidate = root;
+  for (const part of parts) {
+    candidate = resolve(candidate, part);
+    try {
+      const canonical = await realpath(candidate);
+      const rel = relative(canonicalRoot, canonical);
+      if (rel === '..' || rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(rel))
+        throw new Error('Path must stay inside the assigned repository worktree');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || !allowMissing) throw error;
+      try {
+        if ((await lstat(candidate)).isSymbolicLink()) throw new Error('Dangling symlinks cannot be written');
+      } catch (statError) {
+        if ((statError as NodeJS.ErrnoException).code !== 'ENOENT') throw statError;
+      }
+      break;
+    }
+  }
+}
+
+function validateCommand(command: string) {
+  if (/[\n\r;|&`$<>\\~]/.test(command) || /\b(?:cd|source|eval|exec|sudo|bash|sh|zsh)\b/i.test(command) ||
+    /\b(?:node|python(?:3)?)\s+-(?:e|c)\b/i.test(command))
+    throw new Error('Use one non-interactive project command at a time; shell escapes are not available');
+  if (/^(?:\s*\.\/)?(?:gh|curl|wget|ssh|scp|rsync|nc|ncat|netcat|ftp)\b/i.test(command))
+    throw new Error('Remote repository and network access is platform-managed, not available to engineering commands');
+  // Shell commands are anchored to the worktree. Reject explicit path traversal and
+  // git commands that could change branches, refs, commits, worktrees or remotes;
+  // all repository lifecycle mutations are performed by the platform.
+  if (/(^|[\s"'])\.\.(?:[\\/]|[\s"']|$)/.test(command) || /(^|[\s"'])\/(?!\/)/.test(command))
+    throw new Error('Commands may not address paths outside the assigned worktree');
+  if (/\bgit\s+/i.test(command) && !/^\s*git\s+(?:status|diff|log|show|grep|ls-files|rev-parse)\b/i.test(command))
+    throw new Error('Only read-only Git inspection is available; branch, commit, push and worktree operations are platform-managed');
+}
+
+export function createEngineeringTools(workspace: EngineeringWorkspace, onProgress: (message: string) => void,
+  signal: AbortSignal, recordVerification: (evidence: VerificationEvidence) => void,
+  onFinish: (summary: string, verification: VerificationEvidence[]) => void = () => {}) {
+  const root = resolve(workspace.worktreePath);
+  const read = tool({
+    name: 'read_file', description: 'Read a UTF-8 file in the assigned repository worktree.',
+    parameters: z.object({ path: z.string() }),
+    execute: async ({ path }) => {
+      const target = repositoryPath(root, path);
+      await assertWithin(root, target);
+      const content = await readFile(target);
+      if (!isUtf8(content) || content.includes(0)) throw new Error('Only UTF-8 text files can be read.');
+      return content.toString('utf8');
+    },
+  });
+  const write = tool({
+    name: 'write_file', description: 'Create or overwrite a UTF-8 file in the assigned repository worktree.',
+    parameters: z.object({ path: z.string(), content: z.string() }),
+    execute: async ({ path, content }) => {
+      const target = repositoryPath(root, path);
+      await assertWithin(root, target, true);
+      await mkdir(dirname(target), { recursive: true });
+      await assertWithin(root, target, true);
+      if (signal.aborted) throw new Error('Execution cancelled');
+      await writeFile(target, content, 'utf8');
+      return `Written: ${path}`;
+    },
+  });
+  const patch = tool({
+    name: 'apply_patch', description: 'Apply a headerless V4A patch to a UTF-8 file in the assigned repository worktree.',
+    parameters: z.object({ path: z.string(), diff: z.string() }),
+    execute: async ({ path, diff }) => {
+      const target = repositoryPath(root, path);
+      await assertWithin(root, target);
+      const original = await readFile(target);
+      if (!isUtf8(original) || original.includes(0)) throw new Error('Only UTF-8 text files can be patched.');
+      const lines = diff.replace(/\r?\n$/, '').split(/\r?\n/);
+      if (!lines.some((line) => /^[+-]/.test(line)) || lines.some((line, index) =>
+        !/^(?:[ +\-]|@@(?: |$)|$)/.test(line) && !(line === '*** End of File' && index === lines.length - 1)))
+        throw new Error('Expected a headerless V4A diff with additions or removals.');
+      const updated = applyDiff(original.toString('utf8'), diff);
+      if (signal.aborted) throw new Error('Execution cancelled');
+      await writeFile(target, updated, 'utf8');
+      return `Patched: ${path}`;
+    },
+    errorFunction: (_context, error) => `Patch failed: ${error instanceof Error ? error.message : String(error)}`,
+  });
+  const command = tool({
+    name: 'execute_command', description: 'Run a repository command with the assigned worktree as its working directory. Use project test/build commands to verify changes.',
+    parameters: z.object({ command: z.string(), summary: z.string().optional(), timeoutMs: z.number().int().min(1).max(600_000).optional() }),
+    execute: async ({ command: input, timeoutMs }) => {
+      validateCommand(input);
+      const result = await runCommand(input, { cwd: root, timeoutMs: timeoutMs ?? defaultTimeoutMs, signal });
+      const output = [result.stdout, result.stderr].filter(Boolean).join('\n');
+      const summary = input.slice(0, 160);
+      recordVerification({ command: summary, exit_code: result.exitCode, summary: output.slice(-4_000) || (result.exitCode === 0 ? 'Completed successfully' : result.error ?? 'Command failed') });
+      return JSON.stringify({ ...result, stdout: result.stdout.slice(-20_000), stderr: result.stderr.slice(-20_000) });
+    },
+  });
+  const progress = tool({
+    name: 'report_progress', description: 'Persist a concise implementation or investigation progress update for the mission.',
+    parameters: z.object({ message: z.string().min(1).max(1000) }),
+    execute: async ({ message }) => { onProgress(message); return 'Progress recorded.'; },
+  });
+  const finish = tool({
+    name: 'finish_engineering', description: 'Record an implementation summary after changes and verification are complete. Verification evidence is captured directly from executed commands.',
+    parameters: z.object({ summary: z.string().min(1) }),
+    execute: async ({ summary }) => {
+      onFinish(summary, []);
+      onProgress(`Implementation ready to publish: ${summary}`);
+      return 'Implementation report recorded. The platform will commit, push, and open the pull request.';
+    },
+  });
+  return [read, write, patch, command, progress, finish];
+}
+
+function usageFromRaw(raw: unknown, previous: AgentUsage): AgentUsage {
+  if (!raw || typeof raw !== 'object') return previous;
+  const response = (raw as { response?: Record<string, unknown> }).response;
+  const usage = response?.usage as Record<string, unknown> | undefined;
+  if (!usage) return previous;
+  const inputDetails = usage.input_tokens_details as Record<string, unknown> | undefined;
+  const outputDetails = usage.output_tokens_details as Record<string, unknown> | undefined;
+  const value = (name: string) => typeof usage[name] === 'number' ? usage[name] as number : 0;
+  return {
+    requests: previous.requests + 1,
+    input_tokens: previous.input_tokens + value('input_tokens'),
+    cached_input_tokens: previous.cached_input_tokens + (typeof inputDetails?.cached_tokens === 'number' ? inputDetails.cached_tokens : 0),
+    output_tokens: previous.output_tokens + value('output_tokens'),
+    reasoning_tokens: previous.reasoning_tokens + (typeof outputDetails?.reasoning_tokens === 'number' ? outputDetails.reasoning_tokens : 0),
+    total_tokens: previous.total_tokens + value('total_tokens'),
+    elapsed_ms: Math.round(performance.now()),
+    usage_status: 'partial',
+  };
+}
+
+export class OpenAIEngineeringExecutor implements EngineeringExecutor {
+  private readonly model: string;
+  private readonly maxTurns: number;
+  constructor(model: string, maxTurns = 80) { this.model = model; this.maxTurns = maxTurns; }
+
+  async run(mission: Mission, workspace: EngineeringWorkspace, onProgress: (message: string) => void,
+    onUsage: (usage: AgentUsage) => void, onVerification: (evidence: VerificationEvidence[]) => void,
+    signal: AbortSignal): Promise<EngineeringResult> {
+    const started = performance.now();
+    const verification: VerificationEvidence[] = [];
+    let finished = false;
+    let finishSummary = '';
+    const run = new Runner({ modelSettings: { preserveRawUsage: true } });
+    const agent = new Agent({
+      name: 'Factory Engineering Agent',
+      model: this.model,
+      instructions: `You are the AI-native software factory's autonomous engineering agent. Implement only the assigned ready mission in the configured repository worktree. Investigate the existing code and project instructions before editing; choose and explain a minimal appropriate approach; implement the objective, requirements and acceptance criteria while honoring every constraint. Run relevant tests/builds, record each verification command and result, investigate failures and fix them. Use report_progress for meaningful milestones. When the work and verification are complete call finish_engineering with a concise summary and evidence. Do not switch branches, commit, push, open a pull request, merge, deploy, modify outside this worktree, or access other repositories: the platform manages repository lifecycle and publication. Do not claim a check passed unless its command returned exit code zero. If blocked or unable to satisfy criteria, explain this in your final response and do not claim success.
+
+AUTHORITATIVE MISSION
+Title: ${mission.title}
+Objective: ${mission.objective}
+Requirements:
+${mission.requirements.map((item) => `- ${item}`).join('\n') || '- None specified'}
+Acceptance criteria:
+${mission.acceptance_criteria.map((item) => `- ${item}`).join('\n')}
+Constraints:
+${mission.constraints.map((item) => `- ${item}`).join('\n') || '- None specified'}
+
+REPOSITORY
+Remote: ${workspace.repositoryUrl}
+Base branch: ${workspace.baseBranch}
+Assigned feature branch: ${workspace.branch}
+Worktree: ${workspace.worktreePath}
+
+Use paths relative to the worktree. The read/write/patch tools reject paths outside it; repository lifecycle commands are platform-managed. Your context is new and contains no Product Owner conversation history.`,
+      tools: createEngineeringTools(workspace, onProgress, signal, (item) => {
+        const previous = verification.findIndex(({ command }) => command === item.command);
+        if (previous < 0) verification.push(item);
+        else verification[previous] = item;
+        onVerification([...verification]);
+        onProgress(`Verification ${item.exit_code === 0 ? 'passed' : 'failed'}: ${item.command}`);
+      }, (summary) => { finished = true; finishSummary = summary; }),
+    });
+    const initialUsage: AgentUsage = { requests: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0,
+      reasoning_tokens: 0, total_tokens: 0, elapsed_ms: 0, usage_status: 'partial' };
+    let usage = initialUsage;
+    const result = await run.run(agent, 'Implement this mission now. Start by inspecting repository guidance and the existing implementation.', {
+      stream: true, signal, maxTurns: this.maxTurns,
+    });
+    let summary = '';
+    try {
+      for await (const event of result) {
+        if (event.type === 'raw_model_stream_event' && (event.data as { type?: string }).type === 'response.completed') {
+          usage = usageFromRaw(event.data, usage);
+          onUsage({ ...usage, elapsed_ms: Math.round(performance.now() - started) });
+        }
+        if (event.type === 'run_item_stream_event' && event.name === 'message_output_created') {
+          const item = event.item as { content?: { text?: string }[] };
+          const text = item.content?.map(({ text }) => text ?? '').join('');
+          if (text) summary = text;
+        }
+      }
+      await result.completed;
+      const responses = result.rawResponses as { rawUsage?: Record<string, unknown> }[];
+      const complete = responses.length > 0 && responses.every(({ rawUsage }) => rawUsage &&
+        typeof rawUsage.input_tokens === 'number' && typeof rawUsage.output_tokens === 'number' &&
+        typeof rawUsage.total_tokens === 'number');
+      const final = result.runContext.usage;
+      usage = {
+        requests: final.requests, input_tokens: final.inputTokens, cached_input_tokens: final.inputTokensDetails.reduce((n, x) => n + (typeof x.cachedTokens === 'number' ? x.cachedTokens : 0), 0),
+        output_tokens: final.outputTokens, reasoning_tokens: final.outputTokensDetails.reduce((n, x) => n + (typeof x.reasoningTokens === 'number' ? x.reasoningTokens : 0), 0),
+        total_tokens: final.totalTokens, elapsed_ms: Math.round(performance.now() - started), usage_status: complete ? 'complete' : 'partial',
+      };
+      onUsage(usage);
+    } catch (error) {
+      onUsage({ ...usage, elapsed_ms: Math.round(performance.now() - started), usage_status: 'partial' });
+      throw error;
+    }
+    if (!summary) summary = String(result.finalOutput ?? 'Engineering agent completed without a text summary.');
+    return { summary: finishSummary || summary, verification, finished };
+  }
+}
+
+export function isPathInside(root: string, candidate: string) {
+  const rel = relative(resolve(root), resolve(candidate));
+  return rel === '' || (!rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) && rel !== '..' && !isAbsolute(rel));
+}

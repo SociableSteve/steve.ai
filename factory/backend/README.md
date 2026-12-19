@@ -17,8 +17,18 @@ npm ci
 export OPENAI_API_KEY=...
 # Optional; default is gpt-4.1-mini
 export OPENAI_MODEL=gpt-4.1-mini
+# Optional engineering model; independent of OPENAI_MODEL
+export FACTORY_ENGINEERING_MODEL=gpt-4.1-mini
 # Optional; defaults to ./data/factory.sqlite relative to this directory
 export FACTORY_DATABASE_PATH=./data/factory.sqlite
+# Required to enable mission engineering; point at a clean local checkout
+# of the GitHub repository the factory is allowed to modify.
+export FACTORY_REPOSITORY_PATH=/path/to/authorized/repository
+# Optional settings
+export FACTORY_WORKTREE_ROOT=/path/to/isolated/worktrees
+export FACTORY_BASE_BRANCH=main
+export FACTORY_ENGINEERING_CONCURRENCY=3
+export FACTORY_ENGINEERING_MAX_TOKENS=100000
 npm run dev
 ```
 
@@ -98,11 +108,51 @@ the mission UUID and originating conversation unchanged. Each Product Owner run
 receives only the selected conversation's persisted user/assistant messages; tool
 call state and mission content are not appended to future conversation context.
 
-Execution state is in memory only for the lifetime of the process; no distributed
-queue, worker service, or persistent agent session is used. Engineering execution,
-repository manipulation, delegation, automated assurance, webhooks and deployment
-infrastructure are not implemented.
+## Autonomous engineering
+
+When repository configuration is present, the Product Owner can invoke the
+deterministic `commission_mission` tool for a ready mission. Commissioning needs
+no extra approval. A fresh engineering-agent run receives the authoritative
+mission brief (objective, requirements, acceptance criteria and constraints),
+the configured repository and its isolated worktree/branch details; it receives
+none of the Product Owner's conversation history. The agent investigates the
+repository, implements the mission using scoped read/write/patch and command
+tools, records verification evidence and calls `finish_engineering`. The
+platform—not the agent—prepares worktrees, commits, pushes and opens pull requests.
+It never merges or deploys.
+
+`FACTORY_REPOSITORY_PATH` must point to the root of the one authorized local
+GitHub checkout. Its `origin` must be a GitHub HTTPS or SSH remote, and the
+configured base branch must exist on `origin`. Authenticate Git and `gh` for the
+backend process so the platform can fetch, push and create/view pull requests.
+The backend creates a `factory/mission/<mission-uuid>` branch and one worktree
+per mission beneath `FACTORY_WORKTREE_ROOT` (by default a sibling
+`.factory-worktrees` directory). Keep that root outside the checkout. Agent file
+tools canonicalize paths and reject traversal/symlink escapes; commands run with
+the assigned worktree as their working directory and cannot use Git lifecycle
+commands. Only the configured repository is passed to repository operations.
+Treat this as a trusted local service, not a security boundary for hostile
+repository build scripts.
+
+Engineering executions are scheduled independently of chat turns and browser
+connections, with configurable concurrency. SQLite persists lifecycle status,
+bounded progress history, incremental model usage, verification results,
+worktree/branch references, commit SHA and pull-request metadata against each
+mission. On restart or recoverable error, the existing branch and worktree are
+preserved. A later Product Owner turn can commission the same failed or
+budget-exhausted mission to resume there; completed and active missions cannot
+be commissioned again. Budget exhaustion and partial usage remain visible.
+`FACTORY_ENGINEERING_MODEL` is independent from `OPENAI_MODEL`, and the token
+budget and maximum concurrent executions can be configured as shown above.
+The token budget applies per attempt; cumulative usage remains attached to the
+mission, so a budget-exhausted execution can continue with a fresh attempt
+budget and its existing worktree.
+
+This phase does not add QA agents, automated review remediation, merging,
+deployment, webhooks, dynamic teams, or automatic model selection. The frontend
+mission view shows live execution progress, usage, verification evidence, and
+pull-request links. Tests cover mission commissioning, isolation, concurrency,
+failure/restart recovery, budgets, tool boundaries, and persisted execution
+state.
 
 The React conversation frontend lives in [`../frontend/README.md`](../frontend/README.md).
-No engineering agents, repository tools, delegation, orchestration, or
-authentication are included.

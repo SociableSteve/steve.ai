@@ -1,4 +1,29 @@
 export type MissionStatus = 'draft' | 'ready';
+export type EngineeringStatus = 'queued' | 'preparing' | 'implementing' | 'verifying' | 'publishing' | 'completed' | 'failed' | 'budget_exhausted';
+export type EngineeringUsage = {
+  requests: number; input_tokens: number; cached_input_tokens: number; output_tokens: number;
+  reasoning_tokens: number; total_tokens: number; elapsed_ms: number; usage_status: 'complete' | 'partial';
+};
+export type EngineeringExecution = {
+  mission_id: string;
+  status: EngineeringStatus;
+  progress: { at: string; message: string }[];
+  usage: EngineeringUsage;
+  verification: { command: string; exit_code: number; summary: string }[];
+  repository_url: string | null;
+  branch: string | null;
+  worktree_path: string | null;
+  commit_sha: string | null;
+  pull_request_number: number | null;
+  pull_request_url: string | null;
+  pull_request_title: string | null;
+  error: string | null;
+  attempt: number;
+  created_at: string;
+  updated_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+};
 
 export type Mission = {
   id: string;
@@ -11,6 +36,7 @@ export type Mission = {
   conversation_id: string;
   created_at: string;
   updated_at: string;
+  engineering_execution: EngineeringExecution | null;
 };
 
 export type MissionInput = {
@@ -30,4 +56,5 @@ export interface MissionOperations {
   getMission(id: string): Mission;
   listMissions(): Mission[];
   refineMission(id: string, changes: MissionRefinement): Mission;
+  commissionMission(id: string): EngineeringExecution;
 }
