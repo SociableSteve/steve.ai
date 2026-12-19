@@ -22,6 +22,7 @@ export type ConversationMessage = {
   role: Role;
   content: string;
   created_at: string;
+  last_event_id: number;
 };
 export type Turn = {
   id: string;

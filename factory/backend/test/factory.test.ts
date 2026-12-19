@@ -290,6 +290,12 @@ test('SSE reconnect replays only events after the last event id without interrup
   const firstEvents = await readEventsUntil(firstReader, (event) => event === 'delta');
   const firstDelta = firstEvents.find((event) => event.event === 'delta');
   assert.equal((firstDelta!.data as { text: string }).text, 'first-');
+  const snapshot = await json<{ messages: { role: string; content: string; last_event_id: number }[] }>(
+    await fetch(`${baseUrl}/conversations/${conversationId}/messages`),
+  );
+  const assistant = snapshot.messages.find(({ role }) => role === 'assistant');
+  assert.equal(assistant?.content, 'first-');
+  assert.equal(assistant?.last_event_id, Number(firstDelta!.id));
   await firstReader.cancel();
 
   secondChunk.resolve();

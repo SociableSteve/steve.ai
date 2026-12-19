@@ -72,7 +72,9 @@ export class ConversationService {
   getMessages(conversationId: string) {
     this.getConversation(conversationId);
     return this.database.connection.prepare(
-      'SELECT id, conversation_id, turn_id, role, content, created_at FROM messages WHERE conversation_id=? ORDER BY rowid',
+      `SELECT m.id, m.conversation_id, m.turn_id, m.role, m.content, m.created_at,
+        COALESCE((SELECT MAX(e.sequence) FROM turn_events e WHERE e.turn_id=m.turn_id), 0) AS last_event_id
+       FROM messages m WHERE m.conversation_id=? ORDER BY m.rowid`,
     ).all(conversationId) as ConversationMessage[];
   }
 
