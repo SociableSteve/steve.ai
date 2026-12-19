@@ -1,8 +1,7 @@
 import { Agent, Runner, tool } from '@openai/agents';
 import { applyDiff } from '@openai/agents/utils';
 import { isUtf8 } from 'node:buffer';
-import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { defaultTimeoutMs, isVerificationCommand, parseEngineeringCommand, runCommand } from './command.ts';
 import type { AgentUsage } from './agent.ts';
@@ -41,52 +40,29 @@ function repositoryPath(root: string, input: string) {
   const rel = relative(root, target);
   if (rel === '..' || rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(rel))
     throw new Error('Path must stay inside the assigned repository worktree');
+  if (rel.split(/[\\/]/).some((part) => part.toLowerCase() === '.git'))
+    throw new Error('Git metadata is managed by the platform and cannot be accessed through file tools');
   return target;
 }
 
-async function assertWithin(root: string, target: string, allowMissing = false) {
-  if (relative(root, target).split(/[\\/]/).some((part) => part.toLowerCase() === '.git'))
-    throw new Error('Git metadata is managed by the platform and cannot be accessed through file tools');
-  const canonicalRoot = await realpath(root);
-  const gitPointer = resolve(root, '.git');
-  const metadataRoots: string[] = [];
-  try {
-    const pointer = await readFile(gitPointer, 'utf8');
-    const gitDir = pointer.match(/^gitdir:\s*(.+)\s*$/m)?.[1];
-    if (gitDir) {
-      const metadata = await realpath(resolve(root, gitDir));
-      metadataRoots.push(metadata);
-      try {
-        const common = (await readFile(resolve(metadata, 'commondir'), 'utf8')).trim();
-        metadataRoots.push(await realpath(resolve(metadata, common)));
-      } catch { /* standalone git directory */ }
-    } else {
-      metadataRoots.push(await realpath(gitPointer));
-    }
-  } catch {
-    try { metadataRoots.push(await realpath(gitPointer)); } catch { /* repository may not have Git metadata */ }
-  }
-  const parts = relative(root, target).split(/[\\/]/).filter(Boolean);
-  let candidate = root;
-  for (const part of parts) {
-    candidate = resolve(candidate, part);
-    try {
-      const canonical = await realpath(candidate);
-      if (metadataRoots.some((metadata) => isPathInside(metadata, canonical)))
-        throw new Error('Git metadata is managed by the platform and cannot be accessed through file tools');
-      const rel = relative(canonicalRoot, canonical);
-      if (rel === '..' || rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(rel))
-        throw new Error('Path must stay inside the assigned repository worktree');
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || !allowMissing) throw error;
-      try {
-        if ((await lstat(candidate)).isSymbolicLink()) throw new Error('Dangling symlinks cannot be written');
-      } catch (statError) {
-        if ((statError as NodeJS.ErrnoException).code !== 'ENOENT') throw statError;
-      }
-      break;
-    }
-  }
+const isolatedFileOperation = String.raw`
+const fs=require('node:fs/promises'),path=require('node:path');
+let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',chunk=>input+=chunk);
+process.stdin.on('end',async()=>{try{
+ const request=JSON.parse(input),target=path.resolve('/workspace',request.path),rel=path.relative('/workspace',target);
+ if(rel==='..'||rel.startsWith('../')||path.isAbsolute(rel)||rel.split(/[\\\\/]/).some(part=>part.toLowerCase()==='.git'))throw Error('Path is outside the assigned repository or is platform-managed metadata');
+ if(request.operation==='read')process.stdout.write((await fs.readFile(target)).toString('base64'));
+ else {await fs.mkdir(path.dirname(target),{recursive:true});await fs.writeFile(target,request.content,'utf8');process.stdout.write('ok')}
+}catch(error){console.error(error.message);process.exitCode=1}});
+`;
+
+async function runIsolatedFileOperation(root: string, request: { operation: 'read'; path: string } | { operation: 'write'; path: string; content: string }, signal: AbortSignal) {
+  const script = Buffer.from(isolatedFileOperation).toString('base64');
+  const result = await runCommand(`node -e "$(printf %s ${script} | base64 -d)"`, {
+    cwd: root, timeoutMs: defaultTimeoutMs, signal, input: JSON.stringify(request), network: false,
+  });
+  if (result.exitCode !== 0) throw new Error(result.error ?? (result.stderr || 'Isolated file operation failed'));
+  return request.operation === 'read' ? Buffer.from(result.stdout, 'base64') : undefined;
 }
 
 export function createEngineeringTools(workspace: EngineeringWorkspace, onProgress: (message: string) => void,
@@ -97,9 +73,9 @@ export function createEngineeringTools(workspace: EngineeringWorkspace, onProgre
     name: 'read_file', description: 'Read a UTF-8 file in the assigned repository worktree.',
     parameters: z.object({ path: z.string() }),
     execute: async ({ path }) => {
-      const target = repositoryPath(root, path);
-      await assertWithin(root, target);
-      const content = await readFile(target);
+      repositoryPath(root, path);
+      const content = await runIsolatedFileOperation(root, { operation: 'read', path }, signal);
+      if (!content) throw new Error('Unable to read the requested file.');
       if (!isUtf8(content) || content.includes(0)) throw new Error('Only UTF-8 text files can be read.');
       return content.toString('utf8');
     },
@@ -108,12 +84,9 @@ export function createEngineeringTools(workspace: EngineeringWorkspace, onProgre
     name: 'write_file', description: 'Create or overwrite a UTF-8 file in the assigned repository worktree.',
     parameters: z.object({ path: z.string(), content: z.string() }),
     execute: async ({ path, content }) => {
-      const target = repositoryPath(root, path);
-      await assertWithin(root, target, true);
-      await mkdir(dirname(target), { recursive: true });
-      await assertWithin(root, target, true);
+      repositoryPath(root, path);
       if (signal.aborted) throw new Error('Execution cancelled');
-      await writeFile(target, content, 'utf8');
+      await runIsolatedFileOperation(root, { operation: 'write', path, content }, signal);
       return `Written: ${path}`;
     },
   });
@@ -121,9 +94,9 @@ export function createEngineeringTools(workspace: EngineeringWorkspace, onProgre
     name: 'apply_patch', description: 'Apply a headerless V4A patch to a UTF-8 file in the assigned repository worktree.',
     parameters: z.object({ path: z.string(), diff: z.string() }),
     execute: async ({ path, diff }) => {
-      const target = repositoryPath(root, path);
-      await assertWithin(root, target);
-      const original = await readFile(target);
+      repositoryPath(root, path);
+      const original = await runIsolatedFileOperation(root, { operation: 'read', path }, signal);
+      if (!original) throw new Error('Unable to read the requested file.');
       if (!isUtf8(original) || original.includes(0)) throw new Error('Only UTF-8 text files can be patched.');
       const lines = diff.replace(/\r?\n$/, '').split(/\r?\n/);
       if (!lines.some((line) => /^[+-]/.test(line)) || lines.some((line, index) =>
@@ -131,7 +104,7 @@ export function createEngineeringTools(workspace: EngineeringWorkspace, onProgre
         throw new Error('Expected a headerless V4A diff with additions or removals.');
       const updated = applyDiff(original.toString('utf8'), diff);
       if (signal.aborted) throw new Error('Execution cancelled');
-      await writeFile(target, updated, 'utf8');
+      await runIsolatedFileOperation(root, { operation: 'write', path, content: updated }, signal);
       return `Patched: ${path}`;
     },
     errorFunction: (_context, error) => `Patch failed: ${error instanceof Error ? error.message : String(error)}`,

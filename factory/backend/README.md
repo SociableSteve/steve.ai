@@ -9,8 +9,8 @@ tested independently.
 ## Local setup
 
 Requires Node.js 22.13 or newer (for the built-in `node:sqlite` module), an
-OpenAI API key, and Linux `bubblewrap` (`bwrap`) for isolated engineering
-commands. Engineering is fail-closed when bubblewrap is unavailable.
+OpenAI API key, and Linux `bubblewrap` (`bwrap`) plus `iproute2` for isolated
+engineering commands. Engineering is fail-closed when bubblewrap is unavailable.
 
 ```sh
 cd factory/backend
@@ -134,28 +134,46 @@ The backend creates a `factory/mission/<mission-uuid>` branch and one worktree
 per mission beneath `FACTORY_WORKTREE_ROOT` (by default a sibling
 `.factory-worktrees` directory). Keep that root outside the checkout. Agent file
 tools canonicalize paths and reject traversal, Git metadata, and symlink escapes.
-Project commands run in a bubblewrap filesystem/process namespace. The assigned
-worktree is the only writable host mount; system runtime files are read-only,
-Git metadata is read-only (so ordinary commands such as `git status` work), and
-each command gets a private temporary home. Host environment variables,
-credentials, SSH agents, and GitHub CLI authentication are not passed into the
-namespace. The host network remains available inside the namespace so a fresh
-mission worktree can run normal dependency setup (`npm ci`) and repository
-test/build commands without borrowing ignored `node_modules` from the configured
-checkout. The package manifests explicitly approve only the pinned esbuild
-install scripts required by the frontend/backend toolchains; other dependency
-scripts follow the package manager's default policy. Repository scripts and
-hooks are untrusted: they have no platform credentials and cannot write Git
-refs, the index, hooks, or the `.git` worktree pointer. Install bubblewrap
-(`bwrap`) on a Linux host with unprivileged user namespaces enabled; engineering
-fails closed when the isolation runtime is unavailable.
+Project commands run in a bubblewrap filesystem, process, and network namespace.
+The assigned worktree is the only writable host mount; `/etc` is synthesized
+from minimal account/network files and public CA certificates, rather than
+mounting host configuration or credentials. Project commands receive no Git
+metadata at all; `.git` is hidden, not made read-only. Every command gets a
+private temporary home and a minimal environment.
+The namespace has no host network interface. A per-command Unix-socket broker
+provides outbound HTTP(S) CONNECT only to public IPv4 addresses on ports 80/443;
+loopback, private/link-local/metadata IPs, host interface addresses, and other
+ports are rejected. This preserves ordinary registry-backed dependency
+installation (`npm ci`, etc.) without exposing localhost services or host
+credentials. SSH dependency URLs and non-HTTP(S) package protocols are not
+available inside project commands. The package manifests explicitly approve
+only the pinned esbuild install scripts required by the frontend/backend
+toolchains; other dependency scripts follow the package manager's default
+policy. Repository scripts and hooks are untrusted: they cannot write Git refs,
+the index, hooks, or the `.git` worktree pointer. Install bubblewrap, iproute2,
+and enable unprivileged user namespaces on the Linux host; engineering fails
+closed when required isolation is unavailable.
 
-Platform Git/GitHub operations use bounded, cancellable subprocesses and disable
-repository hooks explicitly. They retain the backend's Git/GitHub credentials
-only for the managed fetch, commit, push, and pull-request lifecycle. Only the
-configured repository is passed to repository operations. `npm ci` and the
-project's existing test/build scripts are run by the engineering agent in the
-isolated worktree; there is no dependency sharing or manual provisioning step.
+Platform Git/GitHub operations use bounded, cancellable subprocesses, a minimal
+credential environment, explicit GitHub credential helpers, and disabled
+repository hooks/fsmonitor. They retain backend credentials only for the managed
+fetch, commit, push, and pull-request lifecycle. Only the configured repository
+is passed to repository operations. `npm ci` and project test/build scripts run
+in the isolated worktree; there is no dependency sharing or manual provisioning
+step. Git URL rewrites and configured clean/smudge/process filters, merge drivers,
+and external diff commands are rejected because Git could otherwise redirect
+publication or execute repository-controlled code during a privileged checkout,
+rebase, stage, or verification step.
+
+Before publication, the platform stages the candidate tree, rejects unresolved
+rebase conflicts, and re-runs every recorded successful test/build/lint/typecheck
+command through the same isolated command runner against that exact staged tree.
+It refuses publication if a check fails or changes tracked content, commits only
+that verified tree, then confirms the commit tree hash before pushing. A resumed
+rebase is verified after conflict resolution/rebase, never published merely
+because it was previously checked. Commit/PR references are persisted at each
+recoverable boundary; retries reuse the mission branch/worktree and discover a
+PR if creation succeeded before a process interruption.
 
 Engineering executions are scheduled independently of chat turns and browser
 connections, with configurable concurrency and a database-enforced limit of one
@@ -166,6 +184,8 @@ worktree are preserved. Failed or budget-exhausted attempts can resume there;
 a completed execution means changes were published for review, not that the
 mission was accepted or delivered. The Product Owner may commission further
 independent remediation executions while retaining the same mission and PR.
+Startup repairs only an unreferenced partial worktree left before execution
+state was committed; persisted agent edits and paused rebase state are preserved.
 `FACTORY_ENGINEERING_MODEL` is independent from `OPENAI_MODEL`, and the token
 budget and maximum concurrent executions can be configured as shown above.
 The token budget applies per attempt; cumulative usage remains attached to the

@@ -1,16 +1,20 @@
 import { spawn } from 'node:child_process';
-import { readFile, realpath, stat } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { createEgressBroker } from './egress.ts';
 
 export const defaultTimeoutMs = 120_000;
 const maxBuffer = 10 * 1024 * 1024;
 const processGroups = process.platform !== 'win32';
 
-type CommandOptions = { cwd: string; timeoutMs: number; signal?: AbortSignal };
+type CommandOptions = { cwd: string; timeoutMs: number; signal?: AbortSignal; input?: string; network?: boolean };
 type CommandResult = { exitCode: number; stdout: string; stderr: string; error?: string; signal?: NodeJS.Signals };
 
 /** Best-effort argv recognition used only to classify verification evidence, never to authorize execution. */
 export function parseEngineeringCommand(input: string): string[] {
+  // Newlines are shell command separators even though the tokenizer otherwise treats
+  // whitespace uniformly. Never let a later command inherit verification evidence.
+  if (/[\r\n\0]/.test(input)) throw new Error('Not a single command');
   const tokens: string[] = [];
   let token = '';
   let quote: "'" | '"' | undefined;
@@ -37,14 +41,14 @@ export function parseEngineeringCommand(input: string): string[] {
 }
 
 function packageManagerCommand(args: string[]): string | undefined {
-  // Skip supported package-manager options and their values before the script name.
+  const valuedOptions = new Set(['--prefix', '--cwd', '-C', '--dir', '--filter', '--workspace', '-w']);
+  const booleanOptions = new Set(['--silent', '--quiet', '--verbose', '--color', '--no-color', '--offline', '--workspaces']);
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
-    if (arg === '--') return args[index + 1];
-    if (arg === '--prefix' || arg === '--cwd' || arg === '-C' || arg === '-c') { index++; continue; }
-    if (arg.startsWith('--prefix=') || arg.startsWith('--cwd=')) continue;
-    if (arg.startsWith('-')) continue;
-    if (arg === 'run') return args[index + 1];
+    if (valuedOptions.has(arg)) { if (!args[index + 1]) return undefined; index++; continue; }
+    if (booleanOptions.has(arg) || /^--(?:prefix|cwd|dir|filter|workspace)=.+$/.test(arg)) continue;
+    if (arg.startsWith('-')) return undefined;
+    if (arg === 'run' || arg === 'run-script') return args[index + 1];
     return arg;
   }
   return undefined;
@@ -52,34 +56,12 @@ function packageManagerCommand(args: string[]): string | undefined {
 
 export function isVerificationCommand(argv: string[]): boolean {
   const [program, ...args] = argv;
-  if (['npm', 'pnpm', 'yarn', 'bun', 'npx'].includes(program))
+  if (args.some((arg) => ['--version', '-v', '--help', '-h'].includes(arg))) return false;
+  if (['npm', 'pnpm', 'yarn', 'bun'].includes(program))
     return /^(?:test|build|typecheck|lint|check|verify)$/.test(packageManagerCommand(args) ?? '');
   if (program === 'node') return args.includes('--test');
   if (program === 'tsc') return args.includes('--noEmit');
   return false;
-}
-
-async function gitMetadata(cwd: string) {
-  try {
-    const pointerPath = resolve(cwd, '.git');
-    const pointerStat = await stat(pointerPath);
-    let gitDir: string;
-    if (pointerStat.isDirectory()) gitDir = await realpath(pointerPath);
-    else {
-      const pointer = await readFile(pointerPath, 'utf8');
-      const gitDirValue = pointer.match(/^gitdir:\s*(.+)\s*$/m)?.[1];
-      if (!gitDirValue) return undefined;
-      gitDir = await realpath(resolve(cwd, gitDirValue));
-    }
-    let commonDir = gitDir;
-    try {
-      const common = (await readFile(resolve(gitDir, 'commondir'), 'utf8')).trim();
-      commonDir = await realpath(resolve(gitDir, common));
-    } catch { /* ordinary repositories use one Git directory */ }
-    return { gitDir, commonDir, pointer: pointerPath, pointerFile: !pointerStat.isDirectory() };
-  } catch {
-    return undefined;
-  }
 }
 
 function inside(root: string, candidate: string) {
@@ -87,72 +69,114 @@ function inside(root: string, candidate: string) {
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) && !isAbsolute(rel));
 }
 
-async function sandboxArguments(cwd: string, command: string) {
+const isolatedCommandRunner = String.raw`
+const net=require('node:net'),cp=require('node:child_process');
+const command=process.argv[1],egressSocket=process.argv[2];
+function runProjectCommand(env=process.env){
+  const child=cp.spawn('/bin/sh',['-c',command],{stdio:'inherit',env});
+  child.once('error',error=>{console.error(error.message);process.exit(1)});
+  child.once('exit',code=>process.exit(code??1));
+}
+if(!egressSocket)runProjectCommand();
+else {
+const up=cp.spawnSync('/usr/sbin/ip',['link','set','lo','up'],{stdio:'ignore'});
+if(up.error||up.status!==0){console.error('Isolated outbound networking requires iproute2 and network-namespace loopback capability');process.exit(126)}
+const clients=new Set();
+const server=net.createServer(client=>{
+  clients.add(client);client.on('close',()=>clients.delete(client));
+  client.once('data',chunk=>{
+    const end=chunk.indexOf('\r\n\r\n');
+    const head=(end<0?chunk:chunk.subarray(0,end)).toString('latin1');
+    const match=/^CONNECT ([^\s]+) HTTP\/1\.[01]/i.exec(head);
+    if(!match){client.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');return}
+    const tunnel=net.createConnection('/run/factory-egress.sock');
+    let response='';
+    tunnel.once('connect',()=>tunnel.write('CONNECT '+match[1]+'\n'));
+    tunnel.once('data',function ready(data){
+      response+=data.toString('utf8');const newline=response.indexOf('\n');
+      if(newline<0)return;
+      tunnel.off('data',ready);
+      if(response.slice(0,newline)!=='OK'){client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');tunnel.destroy();return}
+      client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      const rest=chunk.subarray(end+4);if(rest.length)tunnel.write(rest);
+      const extra=data.subarray(Buffer.byteLength(response.slice(0,newline+1)));if(extra.length)client.write(extra);
+      client.pipe(tunnel);tunnel.pipe(client);
+    });
+    tunnel.on('error',()=>client.destroy());client.on('close',()=>tunnel.destroy());
+  });
+});
+server.listen(3128,'127.0.0.1',()=>{
+  const proxy='http://127.0.0.1:3128';
+  const env={...process.env,HTTP_PROXY:proxy,HTTPS_PROXY:proxy,http_proxy:proxy,https_proxy:proxy,
+    ALL_PROXY:proxy,all_proxy:proxy,NO_PROXY:'',no_proxy:''};
+  const child=cp.spawn('/bin/sh',['-c',command],{stdio:'inherit',env});
+  child.once('error',error=>{console.error(error.message);process.exitCode=1;for(const client of clients)client.destroy();server.close()});
+  child.once('exit',code=>{process.exitCode=code??1;for(const client of clients)client.destroy();server.close()});
+});
+}
+`;
+
+async function sandboxArguments(cwd: string, command: string, egressSocket: string | undefined, etcPath: string) {
   const cwdPath = await realpath(cwd);
   const nodeExecutable = await realpath(process.execPath);
   const runtimeRoot = resolve(dirname(nodeExecutable), '..');
   const args = [
-    '--die-with-parent', '--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--new-session',
-    '--ro-bind', '/usr', '/usr',
+    '--die-with-parent', '--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--unshare-net', '--new-session',
+    '--ro-bind', '/usr', '/usr', '--dir', '/etc', '--dir', '/run',
   ];
-  for (const path of ['/usr/local', '/etc', '/lib', '/lib64', '/opt']) {
+  for (const path of ['/lib', '/lib64']) {
     try { await realpath(path); args.push('--ro-bind', path, path); }
-    catch { /* optional system path */ }
+    catch { /* optional system library path */ }
   }
+  // Expose only non-secret runtime configuration; never mount the host's /etc,
+  // which can contain SSH keys, service credentials, and machine-specific secrets.
+  for (const name of ['passwd', 'group', 'hosts', 'nsswitch.conf', 'resolv.conf'])
+    args.push('--ro-bind', resolve(etcPath, name), `/etc/${name}`);
   try {
-    const resolver = await realpath('/etc/resolv.conf');
-    if (!['/usr', '/usr/local', '/etc', '/lib', '/lib64', '/opt'].some((path) => inside(path, resolver))) {
-      const parents: string[] = [];
-      let parent = dirname(resolver);
-      while (parent !== '/') { parents.unshift(parent); parent = dirname(parent); }
-      for (const path of parents) args.push('--dir', path);
-      args.push('--ro-bind', resolver, resolver);
-    }
-  } catch { /* local resolver configuration is optional for offline commands */ }
-  const runtimeInSystem = ['/usr', '/usr/local', '/opt'].some((path) => inside(path, runtimeRoot));
-  const runtimeBin = runtimeInSystem ? resolve(runtimeRoot, 'bin') : '/runtime/bin';
-  if (!runtimeInSystem) args.push('--ro-bind', runtimeRoot, '/runtime');
+    const certs = await realpath('/etc/ssl/certs');
+    args.push('--dir', '/etc/ssl', '--ro-bind', certs, '/etc/ssl/certs');
+  } catch { /* Node's bundled trust store remains available */ }
+  try { await realpath('/etc/ld.so.cache'); args.push('--ro-bind', '/etc/ld.so.cache', '/etc/ld.so.cache'); }
+  catch { /* optional loader cache */ }
+  const runtimeInUsr = inside('/usr', runtimeRoot);
+  const runtimeBin = runtimeInUsr ? resolve(runtimeRoot, 'bin') : '/runtime/bin';
+  if (!runtimeInUsr) args.push('--ro-bind', runtimeRoot, '/runtime');
   args.push('--symlink', '/usr/bin', '/bin', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
     '--dir', '/workspace', '--bind', cwdPath, '/workspace');
 
-  const metadata = await gitMetadata(cwdPath);
-  if (metadata) {
-    // Preserve Git's native worktree layout while exposing only its metadata as read-only.
-    args.push('--ro-bind', metadata.pointer, '/workspace/.git');
-    if (metadata.pointerFile) {
-      const parents: string[] = [];
-      let parent = metadata.commonDir;
-      while (parent !== '/') { parents.unshift(parent); parent = dirname(parent); }
-      for (const path of parents) args.push('--dir', path);
-      args.push('--ro-bind', metadata.commonDir, metadata.commonDir);
-      if (metadata.gitDir !== metadata.commonDir) args.push('--ro-bind', metadata.gitDir, metadata.gitDir);
-    }
-  }
+  // Project code gets source files, not Git metadata, refs, hooks, credentials,
+  // or object data from another mission.
+  args.push('--ro-bind', '/dev/null', '/workspace/.git');
+  if (egressSocket) args.push('--ro-bind', egressSocket, '/run/factory-egress.sock');
   args.push('--chdir', '/workspace', '--setenv', 'HOME', '/tmp', '--setenv', 'TMPDIR', '/tmp',
-    '--setenv', 'PATH', `${runtimeBin}:/usr/local/bin:/usr/bin:/bin`, '--setenv', 'LANG', 'C.UTF-8',
+    '--setenv', 'PATH', `${runtimeBin}:/usr/bin:/bin`, '--setenv', 'LANG', 'C.UTF-8',
     '--setenv', 'CI', 'true', '--setenv', 'npm_config_cache', '/tmp/npm-cache', '--setenv', 'GIT_CONFIG_NOSYSTEM', '1',
     '--setenv', 'GIT_CONFIG_GLOBAL', '/dev/null', '--setenv', 'GIT_OPTIONAL_LOCKS', '0', '--setenv', 'HUSKY', '0');
-  args.push('--', '/bin/sh', '-c', command);
+  args.push('--', runtimeBin + '/node', '-e', isolatedCommandRunner, command, egressSocket ?? '');
   return args;
 }
 
 /** Execute a project command in a filesystem and process namespace, without host credentials or writable Git metadata. */
-export async function runCommand(command: string, { cwd, timeoutMs, signal }: CommandOptions): Promise<CommandResult> {
+export async function runCommand(command: string, { cwd, timeoutMs, signal, input, network = true }: CommandOptions): Promise<CommandResult> {
   if (signal?.aborted) return { exitCode: 130, stdout: '', stderr: '', error: 'Command interrupted' };
   if (!command.trim()) return { exitCode: 1, stdout: '', stderr: '', error: 'Command must not be empty' };
   if (process.platform !== 'linux') return { exitCode: 1, stdout: '', stderr: '', error: 'Engineering commands require Linux bubblewrap (bwrap) isolation' };
-  const args = await sandboxArguments(cwd, command);
-  if (signal?.aborted) return { exitCode: 130, stdout: '', stderr: '', error: 'Command interrupted' };
+  const broker = await createEgressBroker();
+  let args: string[];
+  try { args = await sandboxArguments(cwd, command, network ? broker.socketPath : undefined, broker.etcPath); }
+  catch (error) { await broker.close(); throw error; }
+  if (signal?.aborted) { await broker.close(); return { exitCode: 130, stdout: '', stderr: '', error: 'Command interrupted' }; }
   return new Promise((resolvePromise) => {
     const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C.UTF-8' };
-    const child = spawn('bwrap', args, { cwd, shell: false, detached: processGroups, stdio: ['ignore', 'pipe', 'pipe'], env });
+    const child = spawn('bwrap', args, { cwd, shell: false, detached: processGroups,
+      stdio: ['pipe', 'pipe', 'pipe'], env });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
     let stdoutSize = 0;
     let stderrSize = 0;
     let failure: { exitCode: number; error: string } | undefined;
     const kill = () => {
-      if (child.pid === undefined) return;
+      if (child.pid === undefined) { child.once('spawn', kill); return; }
       try { process.kill(processGroups ? -child.pid : child.pid, 'SIGKILL'); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') child.kill('SIGKILL'); }
     };
@@ -181,12 +205,13 @@ export async function runCommand(command: string, { cwd, timeoutMs, signal }: Co
     };
     capture(child.stdout, stdout, 'stdout');
     capture(child.stderr, stderr, 'stderr');
+    child.stdin.end(input);
     child.once('error', (error) => { failure ??= { exitCode: 1, error: error.message }; });
     child.once('close', (code, exitSignal) => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
-      resolvePromise({ exitCode: code ?? 1, stdout: Buffer.concat(stdout, stdoutSize).toString('utf8'),
-        stderr: Buffer.concat(stderr, stderrSize).toString('utf8'), ...(exitSignal ? { signal: exitSignal } : {}), ...failure });
+      void broker.close().finally(() => resolvePromise({ exitCode: code ?? 1, stdout: Buffer.concat(stdout, stdoutSize).toString('utf8'),
+        stderr: Buffer.concat(stderr, stderrSize).toString('utf8'), ...(exitSignal ? { signal: exitSignal } : {}), ...failure }));
     });
   });
 }

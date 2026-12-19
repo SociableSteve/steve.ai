@@ -1,14 +1,18 @@
-import { mkdir, realpath, stat } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rm, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import type { EngineeringExecution, Mission } from './missions.ts';
 import type { EngineeringResult, EngineeringWorkspace, RepositoryOperations } from './engineering.ts';
+import { isVerificationCommand, parseEngineeringCommand, runCommand } from './command.ts';
 
 const processGroups = process.platform !== 'win32';
 const repositoryCommandTimeoutMs = 120_000;
 
 function git(cwd: string, args: string[], signal?: AbortSignal) {
-  return run('git', ['-c', 'core.hooksPath=/dev/null', '-C', cwd, ...args], cwd, signal);
+  return run('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
+    '-c', 'core.sshCommand=ssh -F /dev/null', '-c', 'credential.helper=', '-c', 'credential.helper=gh auth git-credential',
+    '-c', 'user.name=Factory Engineering Agent', '-c', 'user.email=engineering-agent@users.noreply.github.com',
+    '-C', cwd, ...args], cwd, signal);
 }
 
 async function gitCommonDirectory(cwd: string, signal?: AbortSignal) {
@@ -23,15 +27,30 @@ async function gitRebaseInProgress(cwd: string, signal?: AbortSignal) {
   return false;
 }
 
+async function assertSafeGitConfig(cwd: string, runGit: (cwd: string, args: string[]) => Promise<string>) {
+  const keys = (await runGit(cwd, ['config', '--name-only', '--list'])).split('\n');
+  if (keys.some((key) => /^url\..*\.(?:insteadof|pushinsteadof)$/i.test(key)))
+    throw new Error('Repository URL rewrite rules are not allowed for privileged repository operations');
+  if (keys.some((key) => /^filter\./i.test(key) || /^merge\..*\.driver$/i.test(key) ||
+    /^diff\.(?:external|.*\.(?:command|textconv))$/i.test(key)))
+    throw new Error('Configured Git filters and external drivers are not allowed for privileged repository operations');
+}
+
 function run(program: string, args: string[], cwd: string, signal?: AbortSignal): Promise<string> {
   if (signal?.aborted) return Promise.reject(new Error('Repository operation cancelled'));
   return new Promise((resolvePromise, reject) => {
-    const child = spawn(program, args, { cwd, detached: processGroups, stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
+    const gitEnvironment = program === 'git' ? {
+      PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp',
+      SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK ?? '', GH_TOKEN: process.env.GH_TOKEN ?? '',
+      GITHUB_TOKEN: process.env.GITHUB_TOKEN ?? '', GH_CONFIG_DIR: process.env.GH_CONFIG_DIR ?? '',
+      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_LFS_SKIP_SMUDGE: '1',
+    } : process.env;
+    const child = spawn(program, args, { cwd, detached: processGroups, stdio: ['ignore', 'pipe', 'pipe'], env: gitEnvironment });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
     let settled = false;
     const terminate = () => {
-      if (child.pid === undefined) return;
+      if (child.pid === undefined) { child.once('spawn', terminate); return; }
       try { process.kill(processGroups ? -child.pid : child.pid, 'SIGKILL'); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') child.kill('SIGKILL'); }
     };
@@ -46,6 +65,7 @@ function run(program: string, args: string[], cwd: string, signal?: AbortSignal)
       if (error) reject(error); else resolvePromise(output);
     };
     signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) abort();
     child.stdout.on('data', (chunk: Buffer) => stdout.push(chunk));
     child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
     child.once('error', (error) => finish(error));
@@ -71,12 +91,16 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
   readonly repositoryPath: string;
   readonly worktreeRoot: string;
   readonly baseBranch: string;
+  private readonly commandRunner: typeof runCommand;
+  private readonly gitRemoteUrl?: string;
 
-  constructor(options: { repositoryPath?: string; worktreeRoot?: string; baseBranch?: string }) {
+  constructor(options: { repositoryPath?: string; worktreeRoot?: string; baseBranch?: string; commandRunner?: typeof runCommand; gitRemoteUrl?: string }) {
     if (!options.repositoryPath?.trim()) throw new Error('FACTORY_REPOSITORY_PATH must point to a configured GitHub checkout');
     this.repositoryPath = resolve(options.repositoryPath);
     this.baseBranch = options.baseBranch ?? 'main';
     this.worktreeRoot = resolve(options.worktreeRoot ?? resolve(dirname(this.repositoryPath), '.factory-worktrees'));
+    this.commandRunner = options.commandRunner ?? runCommand;
+    this.gitRemoteUrl = options.gitRemoteUrl;
   }
 
   async prepare(mission: Mission, existing: Partial<EngineeringWorkspace> = {}, signal?: AbortSignal): Promise<EngineeringWorkspace> {
@@ -86,6 +110,7 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     const root = await runGit(repository, ['rev-parse', '--show-toplevel']);
     if (await realpath(root) !== repository) throw new Error('Configured path must be the repository root');
     const remote = await runGit(repository, ['config', '--get', 'remote.origin.url']);
+    await assertSafeGitConfig(repository, runGit);
     if (existing.repositoryUrl && existing.repositoryUrl !== remote)
       throw new Error('Persisted workspace repository URL does not match the configured repository');
     const repositoryUrl = remote;
@@ -108,11 +133,39 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
         !rootRelativeToRepository.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) && !isAbsolute(rootRelativeToRepository));
     if (worktreeRootInsideRepository)
       throw new Error('Configured worktree root must be outside the authorized repository checkout');
-    await runGit(repository, ['fetch', '--prune', 'origin', this.baseBranch]);
+    await runGit(repository, ['fetch', '--prune', this.gitRemoteUrl ?? repositoryUrl,
+      `+refs/heads/${this.baseBranch}:refs/remotes/origin/${this.baseBranch}`]);
 
     let present = false;
     let rebaseConflict: string | undefined;
     try { await stat(worktreePath); present = true; } catch { /* first execution */ }
+    if (present && !existing.worktreePath && !existing.repositoryUrl) {
+      const canonical = await realpath(worktreePath);
+      const pathRelative = relative(canonicalWorktreeRoot, canonical);
+      if (pathRelative === '..' || pathRelative.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(pathRelative))
+        throw new Error('Interrupted worktree path resolves outside the configured worktree root');
+      let repair = false;
+      try {
+        const actual = await runGit(worktreePath, ['rev-parse', '--show-toplevel']);
+        const current = await runGit(worktreePath, ['branch', '--show-current']);
+        repair = await realpath(actual) !== await realpath(worktreePath) || current !== branch ||
+          await gitCommonDirectory(worktreePath, signal) !== repositoryCommonDirectory;
+        if (!repair) {
+          // A worktree created before its DB reference was committed has never been
+          // exposed to an agent, so reset partial checkout state before resuming.
+          await runGit(worktreePath, ['reset', '--hard', 'HEAD']);
+          await runGit(worktreePath, ['clean', '-fd']);
+        }
+      } catch (error) {
+        if (signal?.aborted || !(error instanceof Error) || !/not a git repository|invalid gitfile format|not a gitdir/i.test(error.message)) throw error;
+        repair = true;
+      }
+      if (repair) {
+        await rm(worktreePath, { recursive: true, force: true });
+        await runGit(repository, ['worktree', 'prune', '--expire', 'now']);
+        present = false;
+      }
+    }
     if (present) {
       const canonicalWorktreePath = await realpath(worktreePath);
       const canonicalRelative = relative(canonicalWorktreeRoot, canonicalWorktreePath);
@@ -129,7 +182,8 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
         if (await gitRebaseInProgress(worktreePath, signal)) {
           rebaseConflict = await runGit(worktreePath, ['status', '--short']);
         } else {
-          await runGit(worktreePath, ['fetch', 'origin', `refs/heads/${branch}:refs/remotes/origin/${branch}`]);
+          await runGit(worktreePath, ['fetch', this.gitRemoteUrl ?? repositoryUrl,
+            `+refs/heads/${branch}:refs/remotes/origin/${branch}`]);
           try {
             await runGit(worktreePath, ['rebase', '--autostash', `origin/${branch}`]);
           } catch (error) {
@@ -185,12 +239,16 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
         } } } };
       const pr = response.data?.repository?.pullRequest;
       if (!pr) throw new Error(`Unable to retrieve review feedback for pull request #${workspace.pullRequestNumber}`);
-      reviews.push(...(pr.reviews?.nodes ?? []));
-      threads.push(...(pr.reviewThreads?.nodes ?? []));
-      reviewComplete = !pr.reviews?.pageInfo?.hasNextPage;
-      threadComplete = !pr.reviewThreads?.pageInfo?.hasNextPage;
-      reviewCursor = pr.reviews?.pageInfo?.endCursor;
-      threadCursor = pr.reviewThreads?.pageInfo?.endCursor;
+      if (!reviewComplete) {
+        reviews.push(...(pr.reviews?.nodes ?? []));
+        reviewComplete = !pr.reviews?.pageInfo?.hasNextPage;
+        reviewCursor = pr.reviews?.pageInfo?.endCursor;
+      }
+      if (!threadComplete) {
+        threads.push(...(pr.reviewThreads?.nodes ?? []));
+        threadComplete = !pr.reviewThreads?.pageInfo?.hasNextPage;
+        threadCursor = pr.reviewThreads?.pageInfo?.endCursor;
+      }
     }
     if (!reviewComplete || !threadComplete) throw new Error('Review feedback pagination was incomplete; remediation was not started');
     const commentQuery = 'query($id:ID!,$cursor:String){node(id:$id){... on PullRequestReviewThread{comments(first:100,after:$cursor){nodes{author{login}body url} pageInfo{hasNextPage endCursor}}}}}';
@@ -236,6 +294,7 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
       workspace.baseBranch === workspace.branch ||
       await runGit(workspace.repositoryPath, ['config', '--get', 'remote.origin.url']) !== workspace.repositoryUrl)
       throw new Error('Refusing to publish outside the assigned repository feature branch');
+    await assertSafeGitConfig(workspace.repositoryPath, runGit);
     const canonicalWorktree = await realpath(workspace.worktreePath);
     const canonicalWorktreeRoot = await realpath(this.worktreeRoot);
     const worktreeRelative = relative(canonicalWorktreeRoot, canonicalWorktree);
@@ -272,6 +331,19 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     }
     throwIfAborted(signal);
     if (rebaseInProgress) {
+      // Inspect unmerged files before staging can make unresolved conflicts appear resolved.
+      const unmerged = (await runGit(workspace.worktreePath, ['diff', '--name-only', '--diff-filter=U', '-z']))
+        .split('\0').filter(Boolean);
+      for (const path of unmerged) {
+        const conflictPath = await realpath(resolve(workspace.worktreePath, path));
+        const conflictRelative = relative(canonicalWorktree, conflictPath);
+        if (conflictRelative === '..' || conflictRelative.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(conflictRelative))
+          throw new Error(`Unresolved conflict path escapes the assigned worktree: ${path}`);
+        if (!(await stat(conflictPath)).isFile()) throw new Error(`Conflict resolution must be a regular file: ${path}`);
+        const content = await readFile(conflictPath, 'utf8');
+        if (/^(?:<{7}|={7}|>{7})(?: |$)/m.test(content))
+          throw new Error(`Resolve the remaining rebase conflict markers before publishing: ${path}`);
+      }
       if (await runGit(workspace.worktreePath, ['status', '--porcelain'])) await runGit(workspace.worktreePath, ['add', '-A']);
       const unresolved = await runGit(workspace.worktreePath, ['diff', '--name-only', '--diff-filter=U']);
       if (unresolved) throw new Error(`Resolve the remaining rebase conflicts before publishing: ${unresolved}`);
@@ -281,19 +353,49 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
       if (await runGit(workspace.worktreePath, ['branch', '--show-current']) !== workspace.branch)
         throw new Error('Rebase recovery did not return to the assigned feature branch');
     }
-    const changes = await runGit(workspace.worktreePath, ['status', '--porcelain']);
-    if (changes) {
-      await runGit(workspace.worktreePath, ['add', '-A']);
-      await runGit(workspace.worktreePath, ['-c', 'user.name=Factory Engineering Agent', '-c', 'user.email=engineering-agent@users.noreply.github.com',
-        'commit', '-m', `Implement mission: ${mission.title}`]);
+    if (await runGit(workspace.worktreePath, ['status', '--porcelain'])) await runGit(workspace.worktreePath, ['add', '-A']);
+    const unresolved = await runGit(workspace.worktreePath, ['diff', '--name-only', '--diff-filter=U']);
+    if (unresolved) throw new Error(`Unresolved repository conflicts cannot be published: ${unresolved}`);
+    const evidence = result.verification.filter(({ exit_code }) => exit_code === 0);
+    if (!evidence.length || evidence.length !== result.verification.length)
+      throw new Error('Publication requires successful verification evidence for every recorded check');
+    const verificationCommands = [...new Set(evidence.map(({ command }) => command))];
+    if (verificationCommands.some((command) => {
+      try { return !isVerificationCommand(parseEngineeringCommand(command)); }
+      catch { return true; }
+    })) throw new Error('Publication requires recognized test, build, lint, or typecheck commands');
+    const verifiedTree = await runGit(workspace.worktreePath, ['write-tree']);
+    for (const command of verificationCommands) {
+      throwIfAborted(signal);
+      const checked = await this.commandRunner(command, { cwd: workspace.worktreePath, timeoutMs: repositoryCommandTimeoutMs, signal });
+      if (checked.exitCode !== 0)
+        throw new Error(`Verification failed immediately before publication: ${command}`);
+      if (await runGit(workspace.worktreePath, ['write-tree']) !== verifiedTree)
+        throw new Error('Repository content changed while verification was running; publication was refused');
+      try { await runGit(workspace.worktreePath, ['diff', '--quiet']); }
+      catch { throw new Error('Repository content changed while verification was running; publication was refused'); }
     }
     throwIfAborted(signal);
-    const commitSha = await runGit(workspace.worktreePath, ['rev-parse', 'HEAD']);
+    let commitSha = await runGit(workspace.worktreePath, ['rev-parse', 'HEAD']);
+    if (await runGit(workspace.worktreePath, ['rev-parse', 'HEAD^{tree}']) !== verifiedTree) {
+      await runGit(workspace.worktreePath, ['-c', 'user.name=Factory Engineering Agent', '-c', 'user.email=engineering-agent@users.noreply.github.com',
+        'commit', '-m', `Implement mission: ${mission.title}`]);
+      commitSha = await runGit(workspace.worktreePath, ['rev-parse', 'HEAD']);
+    }
+    if (await runGit(workspace.worktreePath, ['rev-parse', 'HEAD^{tree}']) !== verifiedTree)
+      throw new Error('Published commit tree does not match the verified repository state');
     onUpdate({ commit_sha: commitSha });
     const delta = await runGit(workspace.worktreePath, ['rev-list', '--count', `origin/${workspace.baseBranch}..HEAD`]);
     if (delta === '0') throw new Error('Engineering execution produced no changes to publish');
     throwIfAborted(signal);
-    await runGit(workspace.worktreePath, ['push', '--set-upstream', 'origin', `HEAD:refs/heads/${workspace.branch}`]);
+    if (workspace.pullRequestNumber) {
+      const current = JSON.parse(await run('gh', ['pr', 'view', String(workspace.pullRequestNumber), '--repo', repo,
+        '--json', 'state,headRefName,baseRefName'], workspace.worktreePath, signal)) as { state: string; headRefName: string; baseRefName: string };
+      if (current.state !== 'OPEN' || current.headRefName !== workspace.branch || current.baseRefName !== workspace.baseBranch)
+        throw new Error('Existing pull request changed or closed during verification; publication was refused');
+    }
+    await runGit(workspace.worktreePath, ['push', '--set-upstream', this.gitRemoteUrl ?? workspace.repositoryUrl,
+      `HEAD:refs/heads/${workspace.branch}`]);
 
     const prView = ['pr', 'view', workspace.branch, '--repo', repo, '--json', 'number,url,title'];
     let details: { number: number; url: string; title: string };

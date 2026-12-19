@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmod, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -9,6 +10,7 @@ import { isVerificationCommand, parseEngineeringCommand, runCommand } from '../s
 import { createEngineeringTools, isPathInside, usageFromRaw, type EngineeringExecutor, type EngineeringWorkspace, type RepositoryOperations, type VerificationEvidence } from '../src/engineering.ts';
 import { ConversationService, HttpError } from '../src/service.ts';
 import { GitHubRepositoryOperations } from '../src/repository.ts';
+import { createEgressBroker, isPublicIpv4 } from '../src/egress.ts';
 
 const completeUsage: AgentUsage = { requests: 1, input_tokens: 10, cached_input_tokens: 2, output_tokens: 5,
   reasoning_tokens: 1, total_tokens: 15, elapsed_ms: 20, usage_status: 'complete' };
@@ -24,14 +26,37 @@ test('verification classification recognizes package manager options without res
   assert.equal(isVerificationCommand(['npm', 'run', 'typecheck']), true);
   assert.equal(isVerificationCommand(parseEngineeringCommand('npm --prefix factory/backend test')), true);
   assert.equal(isVerificationCommand(parseEngineeringCommand('pnpm -C factory/backend test')), true);
+  assert.equal(isVerificationCommand(parseEngineeringCommand('npm --version test')), false);
+  assert.equal(isVerificationCommand(parseEngineeringCommand('npx test')), false);
   assert.equal(isVerificationCommand(['ls', '-la']), false);
   assert.equal(isVerificationCommand(['git', 'status']), false);
   assert.deepEqual(parseEngineeringCommand("g''it status"), ['git', 'status']);
   assert.throws(() => parseEngineeringCommand('npm test; gh pr merge 42'), /single command/i);
+  assert.throws(() => parseEngineeringCommand('npm test\ngh pr merge 42'), /single command/i);
   assert.equal(isVerificationCommand(parseEngineeringCommand('grep -n -C 3 needle src/value.ts')), false);
 });
 
-test('isolated command runner permits repository inspection and confines Git metadata, symlinks, and cancellation', async (context) => {
+test('isolated egress refuses loopback and private host services', async () => {
+  assert.equal(isPublicIpv4('127.0.0.1'), false);
+  assert.equal(isPublicIpv4('10.0.0.2'), false);
+  assert.equal(isPublicIpv4('169.254.169.254'), false);
+  assert.equal(isPublicIpv4('192.168.1.4'), false);
+  assert.equal(isPublicIpv4('1.1.1.1'), true);
+  const broker = await createEgressBroker();
+  try {
+    const denied = await new Promise<string>((resolve, reject) => {
+      const socket = createConnection(broker.socketPath);
+      let output = '';
+      socket.on('data', (chunk) => { output += chunk.toString(); });
+      socket.on('error', reject);
+      socket.on('close', () => resolve(output));
+      socket.on('connect', () => socket.write('CONNECT 127.0.0.1:3000\n'));
+    });
+    assert.equal(denied, 'DENIED\n');
+  } finally { await broker.close(); }
+});
+
+test('isolated command runner hides Git metadata and confines symlinks, credentials, services, and cancellation', async (context) => {
   try { execFileSync('bwrap', ['--version'], { stdio: 'ignore' }); }
   catch { context.skip('bubblewrap is not installed on this test host'); return; }
   const root = join(directory, 'sandbox-worktree');
@@ -40,6 +65,7 @@ test('isolated command runner permits repository inspection and confines Git met
   execFileSync('git', ['init', repository], { stdio: 'ignore' });
   execFileSync('git', ['config', 'user.name', 'Sandbox Test'], { cwd: repository });
   execFileSync('git', ['config', 'user.email', 'sandbox@example.test'], { cwd: repository });
+  execFileSync('git', ['config', 'credential.helper', '!echo host-git-secret'], { cwd: repository });
   await writeFile(join(repository, 'tracked.txt'), 'inside\n');
   execFileSync('git', ['add', 'tracked.txt'], { cwd: repository });
   execFileSync('git', ['commit', '-m', 'Sandbox baseline'], { cwd: repository, stdio: 'ignore' });
@@ -47,38 +73,55 @@ test('isolated command runner permits repository inspection and confines Git met
   const outside = join(directory, 'sandbox-secret.txt');
   await writeFile(outside, 'secret outside sandbox');
   await symlink(outside, join(root, 'outside-link'));
-  const inspect = await runCommand('git status --short && git rev-parse HEAD && cat tracked.txt', { cwd: root, timeoutMs: 10_000 });
+  const isolated = (command: string, signal?: AbortSignal) => runCommand(command, { cwd: root, timeoutMs: 10_000, signal, network: false });
+  const inspect = await isolated('cat tracked.txt && ls -la .git outside-link');
   assert.equal(inspect.exitCode, 0, inspect.stderr);
   assert.doesNotMatch(inspect.stdout, /tracked\.txt/);
   assert.match(inspect.stdout, /outside-link/);
-  assert.match(inspect.stdout, new RegExp(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repository, encoding: 'utf8' }).trim()));
-  const grep = await runCommand('grep -n -C 3 inside tracked.txt', { cwd: root, timeoutMs: 10_000 });
+  assert.match(inspect.stdout, /inside/);
+  const hiddenGit = await isolated('git status --short');
+  assert.notEqual(hiddenGit.exitCode, 0);
+  const gitConfig = await isolated('git config --local --get credential.helper');
+  assert.notEqual(gitConfig.exitCode, 0);
+  const hostAccounts = await isolated('cat /etc/passwd');
+  assert.doesNotMatch(hostAccounts.stdout, new RegExp(`${process.env.USER ?? 'steve'}:`, 'i'));
+  assert.doesNotMatch(hostAccounts.stdout, /host-git-secret/);
+  const grep = await isolated('grep -n -C 3 inside tracked.txt');
   assert.equal(grep.exitCode, 0, grep.stderr);
   assert.match(grep.stdout, /inside/);
   const secretName = 'FACTORY_SANDBOX_SECRET_REGRESSION';
   const previousSecret = process.env[secretName];
   process.env[secretName] = 'must-not-enter-worktree';
   try {
-    const environment = await runCommand(`printenv ${secretName}`, { cwd: root, timeoutMs: 10_000 });
+    const environment = await isolated(`printenv ${secretName}`);
     assert.notEqual(environment.exitCode, 0);
     assert.doesNotMatch(environment.stdout, /must-not-enter-worktree/);
   } finally {
     if (previousSecret === undefined) delete process.env[secretName];
     else process.env[secretName] = previousSecret;
   }
-  const escape = await runCommand('cat outside-link', { cwd: root, timeoutMs: 10_000 });
+  const hostService = createServer((socket) => socket.end('host-only-service-secret'));
+  await new Promise<void>((resolve) => hostService.listen(0, '127.0.0.1', resolve));
+  try {
+    const port = (hostService.address() as { port: number }).port;
+    const hostAccess = await runCommand(`node -e "require('node:net').connect(${port},'127.0.0.1').on('connect',()=>{console.log('host-service');process.exit(0)}).on('error',()=>process.exit(3))"`,
+      { cwd: root, timeoutMs: 10_000 });
+    assert.ok(hostAccess.exitCode === 3 || (hostAccess.exitCode === 126 && /loopback capability/.test(hostAccess.stderr)));
+    assert.doesNotMatch(hostAccess.stdout, /host-service-secret|host-service/);
+  } finally { await new Promise<void>((resolve) => hostService.close(() => resolve())); }
+  const escape = await isolated('cat outside-link');
   assert.notEqual(escape.exitCode, 0);
   assert.doesNotMatch(escape.stdout, /secret outside sandbox/);
-  const metadata = await runCommand('printf "redirect" > .git/config', { cwd: root, timeoutMs: 10_000 });
+  const metadata = await isolated('printf "redirect" > .git/config');
   assert.notEqual(metadata.exitCode, 0);
-  const removeMetadata = await runCommand('rm -f .git', { cwd: root, timeoutMs: 10_000 });
+  const removeMetadata = await isolated('rm -f .git');
   assert.notEqual(removeMetadata.exitCode, 0);
   assert.equal(execFileSync('git', ['status', '--short'], { cwd: root, encoding: 'utf8' }).trim(), '?? outside-link');
-  const gitMutation = await runCommand("g''it config --local engineering.test escaped", { cwd: root, timeoutMs: 10_000 });
+  const gitMutation = await isolated("g''it config --local engineering.test escaped");
   assert.notEqual(gitMutation.exitCode, 0);
   assert.equal(execFileSync('git', ['config', '--local', '--get', 'core.repositoryformatversion'], { cwd: root, encoding: 'utf8' }).trim(), '0');
   const controller = new AbortController();
-  const pending = runCommand('sleep 30', { cwd: root, timeoutMs: 10_000, signal: controller.signal });
+  const pending = isolated('sleep 30', controller.signal);
   setTimeout(() => controller.abort(), 50);
   assert.equal((await pending).exitCode, 130);
 });
@@ -324,7 +367,9 @@ test('commit references are persisted before pull-request creation can fail', as
   } finally { await service.close(); }
 });
 
-test('engineering file tools reject traversal, symlink escapes, and git metadata access', async () => {
+test('engineering file tools reject traversal, symlink escapes, and git metadata access', async (context) => {
+  try { execFileSync('bwrap', ['--version'], { stdio: 'ignore' }); }
+  catch { context.skip('bubblewrap is not installed on this test host'); return; }
   const root = join(directory, 'worktree-boundary');
   const outside = join(directory, 'outside-secret.txt');
   await mkdir(root, { recursive: true });
@@ -357,29 +402,49 @@ test('GitHub repository operations create isolated mission worktrees without cha
   const worktrees = join(directory, 'mission-worktrees');
   execFileSync('git', ['init', '--bare', '--initial-branch=main', remote], { stdio: 'ignore' });
   execFileSync('git', ['clone', remote, checkout], { stdio: 'ignore' });
-  execFileSync('git', ['config', '--add', `url.file://${remote}.insteadOf`, 'git@github.com:example/repo.git'], { cwd: checkout });
-  execFileSync('git', ['remote', 'set-url', 'origin', 'git@github.com:example/repo.git'], { cwd: checkout });
   execFileSync('git', ['config', 'user.name', 'Factory Test'], { cwd: checkout });
   execFileSync('git', ['config', 'user.email', 'factory-test@example.com'], { cwd: checkout });
   await (await import('node:fs/promises')).writeFile(join(checkout, 'README.md'), 'Base branch\n', 'utf8');
   execFileSync('git', ['add', 'README.md'], { cwd: checkout });
   execFileSync('git', ['commit', '-m', 'Initial base'], { cwd: checkout, stdio: 'ignore' });
   execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: checkout, stdio: 'ignore' });
+  execFileSync('git', ['remote', 'set-url', 'origin', 'https://github.com/example/repo.git'], { cwd: checkout });
 
-  const operations = new GitHubRepositoryOperations({ repositoryPath: checkout, worktreeRoot: worktrees });
+  const verificationRuns: string[] = [];
+  let alterDuringVerification = false;
+  const operations = new GitHubRepositoryOperations({ repositoryPath: checkout, worktreeRoot: worktrees, gitRemoteUrl: remote,
+    commandRunner: async (command, options) => {
+      verificationRuns.push(command);
+      const checked = await runCommand(command, { ...options, network: false });
+      if (alterDuringVerification) await writeFile(join(options.cwd, 'implementation.txt'), 'changed after check\n');
+      return checked;
+    } });
   const service = makeService('actual-worktrees.sqlite', { async run() { return { summary: '', verification: [], finished: false }; } });
   try {
     const firstMission = readyMission(service, 'First isolated mission');
     const secondMission = readyMission(service, 'Second isolated mission');
     const nestedWorktreeRoot = new GitHubRepositoryOperations({ repositoryPath: checkout, worktreeRoot: join(checkout, '.worktrees') });
     await assert.rejects(nestedWorktreeRoot.prepare(firstMission), /outside the authorized repository/i);
+    execFileSync('git', ['config', '--add', 'url.file:///unauthorized.insteadOf', 'https://github.com/example/repo.git'], { cwd: checkout });
+    await assert.rejects(operations.prepare(firstMission), /rewrite rules/i);
+    execFileSync('git', ['config', '--unset-all', 'url.file:///unauthorized.insteadOf'], { cwd: checkout });
+    execFileSync('git', ['config', 'filter.hostile.clean', 'touch /tmp/hostile-filter-ran'], { cwd: checkout });
+    await assert.rejects(operations.prepare(firstMission), /Git filters/i);
+    execFileSync('git', ['config', '--unset-all', 'filter.hostile.clean'], { cwd: checkout });
+    execFileSync('git', ['config', 'merge.hostile.driver', 'touch /tmp/hostile-merge-driver-ran'], { cwd: checkout });
+    await assert.rejects(operations.prepare(firstMission), /external drivers/i);
+    execFileSync('git', ['config', '--unset-all', 'merge.hostile.driver'], { cwd: checkout });
+    await mkdir(join(worktrees, firstMission.id), { recursive: true });
     const first = await operations.prepare(firstMission);
     const second = await operations.prepare(secondMission);
+    await writeFile(join(first.worktreePath, 'package.json'), JSON.stringify({ private: true, scripts: { test: 'node --test' } }));
+    await mkdir(join(first.worktreePath, 'test'), { recursive: true });
+    await writeFile(join(first.worktreePath, 'test', 'verification.test.js'),
+      "import test from 'node:test'; import assert from 'node:assert/strict'; test('published state is tested in the isolated worktree', () => assert.equal(2 + 2, 4));\n");
     const otherCheckout = join(directory, 'other-checkout');
     execFileSync('git', ['clone', remote, otherCheckout], { stdio: 'ignore' });
-    execFileSync('git', ['config', '--add', `url.file://${remote}.insteadOf`, 'git@github.com:example/repo.git'], { cwd: otherCheckout });
-    execFileSync('git', ['remote', 'set-url', 'origin', 'git@github.com:example/repo.git'], { cwd: otherCheckout });
-    const otherRepository = new GitHubRepositoryOperations({ repositoryPath: otherCheckout, worktreeRoot: worktrees });
+    execFileSync('git', ['remote', 'set-url', 'origin', 'https://github.com/example/repo.git'], { cwd: otherCheckout });
+    const otherRepository = new GitHubRepositoryOperations({ repositoryPath: otherCheckout, worktreeRoot: worktrees, gitRemoteUrl: remote });
     await assert.rejects(otherRepository.prepare(firstMission, first), /different configured repository/i);
     const fileTools = createEngineeringTools(first, () => {}, new AbortController().signal, () => {});
     const readFileTool = fileTools.find(({ name }) => name === 'read_file')!;
@@ -407,6 +472,13 @@ if [ "$1 $2" = "pr list" ]; then
   exit 0
 fi
 if [ "$1 $2" = "api graphql" ]; then
+  if [ "$TEST_GH_EARLY_COMPLETE" = "1" ]; then
+    case "$*" in
+      *threadCursor=threads-next*) echo '{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[{"author":{"login":"early"},"state":"COMMENTED","body":"One-page review","submittedAt":"2026-01-01"}],"pageInfo":{"hasNextPage":false,"endCursor":"reviews-end"}},"reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":"threads-end"}}}}}}';;
+      *) echo '{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[{"author":{"login":"early"},"state":"COMMENTED","body":"One-page review","submittedAt":"2026-01-01"}],"pageInfo":{"hasNextPage":false,"endCursor":"reviews-end"}},"reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":true,"endCursor":"threads-next"}}}}}}';;
+    esac
+    exit 0
+  fi
   case "$*" in
     *cursor=comments-next*) echo '{"data":{"node":{"comments":{"nodes":[{"author":{"login":"copilot-a"},"body":"Paginated thread reply","url":"https://example.test/reply"}],"pageInfo":{"hasNextPage":false,"endCursor":"comments-end"}}}}}';;
     *reviewCursor=reviews-next*) echo '{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[{"author":{"login":"copilot-a"},"state":"APPROVED","body":"A approved later","submittedAt":"2026-01-03"},{"author":{"login":"copilot-b"},"state":"CHANGES_REQUESTED","body":"B latest request","submittedAt":"2026-01-04"}],"pageInfo":{"hasNextPage":false,"endCursor":"reviews-end"}},"reviewThreads":{"nodes":[{"isResolved":false,"path":"second.ts","line":8,"comments":{"nodes":[{"author":{"login":"copilot-b"},"body":"Second unresolved thread","url":"https://example.test/second"}]}}],"pageInfo":{"hasNextPage":false,"endCursor":"threads-end"}}}}}}';;
@@ -430,6 +502,7 @@ exit 2
     const originalState = process.env.TEST_GH_STATE;
     const originalCreateCount = process.env.TEST_GH_CREATE_COUNT;
     const originalHookMarker = process.env.TEST_HOOK_MARKER;
+    const originalEarlyComplete = process.env.TEST_GH_EARLY_COMPLETE;
     process.env.PATH = `${bin}${process.platform === 'win32' ? ';' : ':'}${originalPath ?? ''}`;
     process.env.TEST_GH_PR_FILE = marker;
     process.env.TEST_GH_HEAD = first.branch;
@@ -443,6 +516,7 @@ exit 2
       const result = await operations.publish(firstMission, first,
         { summary: 'Implemented the mission.', verification: [{ command: 'npm test', exit_code: 0, summary: 'Passed' }], finished: true },
         (reference) => updates.push(reference));
+      assert.deepEqual(verificationRuns, ['npm test']);
       assert.equal(result.pullRequestUrl, 'https://github.com/example/repo/pull/42');
       assert.equal(updates[0].commit_sha, result.commitSha);
       assert.equal(updates.at(-1)?.pull_request_number, 42);
@@ -453,9 +527,22 @@ exit 2
       assert.match(feedback, /first\.ts/);
       assert.match(feedback, /second\.ts/);
       assert.match(feedback, /Paginated thread reply/);
+      process.env.TEST_GH_EARLY_COMPLETE = '1';
+      const onePageFeedback = await operations.reviewFeedback(firstMission, { ...first, pullRequestNumber: 42 });
+      assert.equal(onePageFeedback.match(/One-page review/g)?.length, 1);
+      delete process.env.TEST_GH_EARLY_COMPLETE;
       assert.equal(execFileSync('git', ['--git-dir', remote, 'show-ref', '--verify', `refs/heads/${first.branch}`], { encoding: 'utf8' }).split(' ')[0], result.commitSha);
       assert.equal(execFileSync('git', ['rev-parse', 'refs/heads/main'], { cwd: checkout, encoding: 'utf8' }).trim(),
         execFileSync('git', ['--git-dir', remote, 'rev-parse', 'refs/heads/main'], { encoding: 'utf8' }).trim());
+      const publishedBeforeMutation = execFileSync('git', ['--git-dir', remote, 'rev-parse', `refs/heads/${first.branch}`], { encoding: 'utf8' }).trim();
+      await writeFile(join(first.worktreePath, 'implementation.txt'), 'ready for verification\n');
+      alterDuringVerification = true;
+      await assert.rejects(operations.publish(firstMission, first,
+        { summary: 'Must not publish mutation during verification.', verification: passed, finished: true }), /changed while verification/i);
+      alterDuringVerification = false;
+      assert.equal(execFileSync('git', ['--git-dir', remote, 'rev-parse', `refs/heads/${first.branch}`], { encoding: 'utf8' }).trim(), publishedBeforeMutation);
+      await writeFile(join(first.worktreePath, 'implementation.txt'),
+        execFileSync('git', ['show', 'HEAD:implementation.txt'], { cwd: first.worktreePath, encoding: 'utf8' }));
       const recoveredPrWorkspace = { ...first, pullRequestNumber: undefined, pullRequestUrl: undefined };
       await writeFile(join(first.worktreePath, 'recovered-pr.txt'), 'recover the saved PR reference\n', 'utf8');
       const recoveredPr = await operations.publish(firstMission, recoveredPrWorkspace,
@@ -498,6 +585,16 @@ exit 2
       assert.match(recoveredConflict.rebaseConflict ?? '', /implementation\.txt/);
       const conflictFile = await readFile(join(recoveredConflict.worktreePath, 'implementation.txt'), 'utf8');
       assert.match(conflictFile, /<<<<<<<|=======|>>>>>>>/);
+      const conflictOutside = join(directory, 'conflict-outside.txt');
+      await writeFile(conflictOutside, 'outside data');
+      await rm(join(recoveredConflict.worktreePath, 'implementation.txt'));
+      await symlink(conflictOutside, join(recoveredConflict.worktreePath, 'implementation.txt'));
+      await assert.rejects(operations.publish(firstMission, recoveredConflict,
+        { summary: 'Symlinked conflict must not read outside the worktree.', verification: passed, finished: true }), /escapes the assigned worktree/i);
+      await rm(join(recoveredConflict.worktreePath, 'implementation.txt'));
+      await writeFile(join(recoveredConflict.worktreePath, 'implementation.txt'), conflictFile);
+      await assert.rejects(operations.publish(firstMission, recoveredConflict,
+        { summary: 'Unresolved markers must not publish.', verification: passed, finished: true }), /conflict markers/i);
       await writeFile(join(recoveredConflict.worktreePath, 'implementation.txt'), 'human and mission work reconciled\n');
       const recoveredRebase = await operations.publish(firstMission, recoveredConflict,
         { summary: 'Resolved the updated PR branch conflict.', verification: passed, finished: true });
@@ -510,6 +607,7 @@ exit 2
       if (originalState === undefined) delete process.env.TEST_GH_STATE; else process.env.TEST_GH_STATE = originalState;
       if (originalCreateCount === undefined) delete process.env.TEST_GH_CREATE_COUNT; else process.env.TEST_GH_CREATE_COUNT = originalCreateCount;
       if (originalHookMarker === undefined) delete process.env.TEST_HOOK_MARKER; else process.env.TEST_HOOK_MARKER = originalHookMarker;
+      if (originalEarlyComplete === undefined) delete process.env.TEST_GH_EARLY_COMPLETE; else process.env.TEST_GH_EARLY_COMPLETE = originalEarlyComplete;
     }
   } finally { await service.close(); }
 });
