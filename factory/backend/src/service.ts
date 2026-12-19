@@ -78,23 +78,61 @@ export class ConversationService {
     ).all(conversationId) as ConversationMessage[];
   }
 
-  submitMessage(conversationId: string, content: string) {
+  getTurns(conversationId: string) {
+    this.getConversation(conversationId);
+    const turns = this.database.connection.prepare(
+      'SELECT id, conversation_id, status, model, error, created_at, started_at, completed_at, usage_json, usage_status FROM turns WHERE conversation_id=? ORDER BY created_at, rowid',
+    ).all(conversationId) as Turn[];
+    return turns.map((turn) => ({
+      id: turn.id,
+      conversation_id: turn.conversation_id,
+      status: turn.status,
+      model: turn.model,
+      error: turn.error,
+      created_at: turn.created_at,
+      started_at: turn.started_at,
+      completed_at: turn.completed_at,
+      usage: JSON.parse(turn.usage_json) as AgentUsage,
+      usage_status: turn.usage_status,
+    }));
+  }
+
+  submitMessage(conversationId: string, content: string, idempotencyKey?: string) {
     if (this.stopping) throw new HttpError(503, 'Application is shutting down');
     this.getConversation(conversationId);
-    const activeTurn = this.database.connection.prepare(
-      "SELECT id FROM turns WHERE conversation_id=? AND status IN ('queued','running')",
-    ).get(conversationId) as { id: string } | undefined;
-    if (activeTurn) throw new HttpError(409, `Conversation already has active turn ${activeTurn.id}`);
-
     const turnId = randomUUID();
     const userMessageId = randomUUID();
     const assistantMessageId = randomUUID();
     const timestamp = now();
     this.database.connection.exec('BEGIN IMMEDIATE');
     try {
+      if (idempotencyKey) {
+        const previous = this.database.connection.prepare(
+          'SELECT content, turn_id FROM turn_submissions WHERE conversation_id=? AND idempotency_key=?',
+        ).get(conversationId, idempotencyKey) as
+          | { content: string; turn_id: string }
+          | undefined;
+        if (previous) {
+          if (previous.content !== content)
+            throw new HttpError(409, 'Idempotency key was already used for different content');
+          this.database.connection.exec('COMMIT');
+          return this.getTurn(conversationId, previous.turn_id);
+        }
+      }
+      const activeTurn = this.database.connection.prepare(
+        "SELECT id FROM turns WHERE conversation_id=? AND status IN ('queued','running')",
+      ).get(conversationId) as { id: string } | undefined;
+      if (activeTurn)
+        throw new HttpError(409, `Conversation already has active turn ${activeTurn.id}`);
+
       this.database.connection.prepare(
         'INSERT INTO turns(id, conversation_id, status, model, created_at, usage_json, usage_status) VALUES (?, ?, ?, ?, ?, ?, ?)',
       ).run(turnId, conversationId, 'queued', this.model, timestamp, JSON.stringify(emptyUsage), 'partial');
+      if (idempotencyKey) {
+        this.database.connection.prepare(
+          'INSERT INTO turn_submissions(conversation_id, idempotency_key, content, turn_id) VALUES (?, ?, ?, ?)',
+        ).run(conversationId, idempotencyKey, content, turnId);
+      }
       this.database.connection.prepare(
         'INSERT INTO messages(id, conversation_id, turn_id, role, content, created_at) VALUES (?, ?, ?, ?, ?, ?)',
       ).run(userMessageId, conversationId, turnId, 'user', content, timestamp);

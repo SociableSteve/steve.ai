@@ -55,6 +55,13 @@ type Snapshot = {
 };
 
 const api = '/api';
+class NetworkError extends Error {}
+class HttpRequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
 const terminal = (status: TurnStatus) =>
   ['completed', 'failed', 'interrupted'].includes(status);
 const number = (value: number | undefined) =>
@@ -65,12 +72,22 @@ const duration = (ms: number | undefined) => {
 };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${api}${path}`, init);
+  let response: Response;
+  try {
+    response = await fetch(`${api}${path}`, init);
+  } catch (error) {
+    throw new NetworkError(
+      error instanceof Error ? error.message : 'Network request failed',
+    );
+  }
   const body = (await response.json().catch(() => ({}))) as T & {
     error?: string;
   };
   if (!response.ok)
-    throw new Error(body.error || `Request failed (${response.status})`);
+    throw new HttpRequestError(
+      body.error || `Request failed (${response.status})`,
+      response.status,
+    );
   return body;
 }
 
@@ -80,7 +97,7 @@ async function readSnapshot(
 ): Promise<Snapshot> {
   const load = async () => {
     const [messageResponse, usageResponse] = await Promise.all([
-      request<{ messages: Message[] }>(
+      request<{ messages: Message[]; turns?: Turn[] }>(
         `/conversations/${conversationId}/messages`,
         { signal },
       ),
@@ -97,7 +114,7 @@ async function readSnapshot(
           .map((message) => message.turn_id!),
       ),
     ];
-    const turnResults = await Promise.all(
+    const turnResults = messageResponse.turns ?? await Promise.all(
       turnIds.map(
         async (turnId) =>
           (
@@ -108,9 +125,7 @@ async function readSnapshot(
           ).turn,
       ),
     );
-    const turns = Object.fromEntries(
-      turnResults.map((item) => [item.id, item]),
-    );
+    const turns = Object.fromEntries(turnResults.map((item) => [item.id, item]));
     return {
       messages,
       latestTurn: turnIds.length ? turns[turnIds.at(-1)!] : null,
@@ -122,9 +137,35 @@ async function readSnapshot(
   const snapshot = await load();
   // Terminal status and its final delta/usage are committed atomically. If a
   // turn completed between the message read and turn lookup, reload afterward.
-  return snapshot.latestTurn && terminal(snapshot.latestTurn.status)
-    ? load()
-    : snapshot;
+  if (!snapshot.latestTurn || !terminal(snapshot.latestTurn.status))
+    return snapshot;
+  const [messageResponse, usageResponse] = await Promise.all([
+    request<{ messages: Message[]; turns?: Turn[] }>(
+      `/conversations/${conversationId}/messages`,
+      { signal },
+    ),
+    request<{ usage: ConversationUsage }>(
+      `/conversations/${conversationId}/usage`,
+      { signal },
+    ),
+  ]);
+  const messages = messageResponse.messages;
+  const refreshedTurns: Turn[] =
+    messageResponse.turns ?? Object.values(snapshot.turns);
+  const turns = Object.fromEntries(refreshedTurns.map((item) => [item.id, item]));
+  const turnIds = [
+    ...new Set(
+      messages
+        .filter((message) => message.role === 'assistant' && message.turn_id)
+        .map((message) => message.turn_id!),
+    ),
+  ];
+  return {
+    messages,
+    latestTurn: turnIds.length ? turns[turnIds.at(-1)!] : null,
+    turns,
+    usage: usageResponse.usage,
+  };
 }
 
 function StatusPill({
@@ -196,6 +237,14 @@ function UsageDetails({ turn }: { turn: Turn }) {
   );
 }
 
+const MemoizedMarkdown = React.memo(function MemoizedMarkdown({
+  content,
+}: {
+  content: string;
+}) {
+  return <ReactMarkdown remarkPlugins={[remarkGfm]}>{content}</ReactMarkdown>;
+});
+
 export function ConversationApp() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -221,6 +270,13 @@ export function ConversationApp() {
   selectedIdRef.current = selectedId;
   const loadedConversationRef = useRef<string | null>(null);
   const selectionGenerationRef = useRef(0);
+  const locallyCreatedIdsRef = useRef(new Set<string>());
+  const idempotencyKeysRef = useRef(
+    new Map<string, { content: string; key: string }>(),
+  );
+  const uncertainSubmissionsRef = useRef(
+    new Map<string, { content: string; key: string }>(),
+  );
   const reconnectAttemptRef = useRef(0);
   const shouldAutoScrollRef = useRef(true);
   const draft = selectedId ? drafts[selectedId] ?? '' : '';
@@ -228,6 +284,7 @@ export function ConversationApp() {
   const isRecovering = Boolean(selectedId && recoveryIds.includes(selectedId));
 
   const selectConversation = (conversationId: string) => {
+    if (selectedIdRef.current === conversationId) return;
     selectionGenerationRef.current += 1;
     shouldAutoScrollRef.current = true;
     setSelectedId(conversationId);
@@ -238,7 +295,14 @@ export function ConversationApp() {
       '/conversations',
       { signal },
     );
-    setConversations(result.conversations);
+    const listedIds = new Set(result.conversations.map((item) => item.id));
+    setConversations((current) => [
+      ...current.filter(
+        (item) =>
+          locallyCreatedIdsRef.current.has(item.id) && !listedIds.has(item.id),
+      ),
+      ...result.conversations,
+    ]);
     return result.conversations;
   }, []);
 
@@ -275,7 +339,7 @@ export function ConversationApp() {
     }
     const controller = new AbortController();
     setLoadingConversation(true);
-    setPageError('');
+    if (!uncertainSubmissionsRef.current.has(selectedId)) setPageError('');
     setConnection('connecting');
     readSnapshot(selectedId, controller.signal)
       .then((snapshot) => {
@@ -284,10 +348,21 @@ export function ConversationApp() {
         setTurn(snapshot.latestTurn);
         setTurns(snapshot.turns);
         setUsage(snapshot.usage);
-        setRecoveryIds((current) => current.filter((id) => id !== selectedId));
+        if (uncertainSubmissionsRef.current.has(selectedId)) {
+          setPageError(
+            'A message submission may have been accepted. Retry to safely confirm it before sending another message.',
+          );
+        } else {
+          setRecoveryIds((current) => current.filter((id) => id !== selectedId));
+        }
       })
       .catch((error: Error) => {
-        if (!controller.signal.aborted) setPageError(error.message);
+        if (!controller.signal.aborted) {
+          setRecoveryIds((current) =>
+            current.includes(selectedId) ? current : [...current, selectedId],
+          );
+          setPageError(error.message);
+        }
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoadingConversation(false);
@@ -446,6 +521,7 @@ export function ConversationApp() {
         '/conversations',
         { method: 'POST' },
       );
+      locallyCreatedIdsRef.current.add(result.conversation.id);
       setConversations((current) => [result.conversation, ...current]);
       selectConversation(result.conversation.id);
     } catch (error) {
@@ -457,6 +533,40 @@ export function ConversationApp() {
 
   const retry = async () => {
     setPageError('');
+    const uncertain = selectedId
+      ? uncertainSubmissionsRef.current.get(selectedId)
+      : undefined;
+    if (selectedId && uncertain) {
+      const conversationId = selectedId;
+      setSubmittingIds((current) => [...current, conversationId]);
+      setLoadingConversation(true);
+      try {
+        await request<{ turn: Turn }>(
+          `/conversations/${conversationId}/messages`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'idempotency-key': uncertain.key,
+            },
+            body: JSON.stringify({ content: uncertain.content }),
+          },
+        );
+        uncertainSubmissionsRef.current.delete(conversationId);
+        idempotencyKeysRef.current.delete(conversationId);
+        setDrafts((current) => ({ ...current, [conversationId]: '' }));
+        setRefreshVersion((version) => version + 1);
+        void refreshList().catch(() => undefined);
+      } catch (error) {
+        setLoadingConversation(false);
+        setPageError((error as Error).message);
+      } finally {
+        setSubmittingIds((current) =>
+          current.filter((id) => id !== conversationId),
+        );
+      }
+      return;
+    }
     eventSourceRef.current?.close();
     eventSourceRef.current = null;
     setLoadingConversation(Boolean(selectedId));
@@ -478,10 +588,18 @@ export function ConversationApp() {
       !conversationId ||
       !content ||
       submittingIds.includes(conversationId) ||
+      recoveryIds.includes(conversationId) ||
       (turn?.conversation_id === conversationId && !terminal(turn.status))
     )
       return;
     const generation = selectionGenerationRef.current;
+    const savedKey = idempotencyKeysRef.current.get(conversationId);
+    const idempotencyKey =
+      savedKey?.content === content ? savedKey.key : crypto.randomUUID();
+    idempotencyKeysRef.current.set(conversationId, {
+      content,
+      key: idempotencyKey,
+    });
     setSubmittingIds((current) => [...current, conversationId]);
     let accepted = false;
     setPageError('');
@@ -490,23 +608,34 @@ export function ConversationApp() {
         `/conversations/${conversationId}/messages`,
         {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': idempotencyKey,
+          },
           body: JSON.stringify({ content }),
         },
       );
       accepted = true;
+      uncertainSubmissionsRef.current.delete(conversationId);
+      idempotencyKeysRef.current.delete(conversationId);
       setRecoveryIds((current) =>
         current.includes(conversationId)
           ? current
           : [...current, conversationId],
       );
-      if (selectedIdRef.current === conversationId)
-        setLoadingConversation(true);
-      setDrafts((current) => ({ ...current, [conversationId]: '' }));
+      const selectionIsCurrent =
+        selectedIdRef.current === conversationId &&
+        selectionGenerationRef.current === generation;
       if (selectedIdRef.current === conversationId) {
-        setTurn(result.turn);
-        setTurns((current) => ({ ...current, [result.turn.id]: result.turn }));
+        setLoadingConversation(true);
+        if (selectionIsCurrent) {
+          setTurn(result.turn);
+          setTurns((current) => ({ ...current, [result.turn.id]: result.turn }));
+        } else {
+          setRefreshVersion((version) => version + 1);
+        }
       }
+      setDrafts((current) => ({ ...current, [conversationId]: '' }));
       const snapshot = await readSnapshot(conversationId);
       if (
         selectedIdRef.current === conversationId &&
@@ -523,6 +652,25 @@ export function ConversationApp() {
         void refreshList().catch(() => undefined);
       }
     } catch (error) {
+      if (
+        !accepted &&
+        (error instanceof NetworkError ||
+          (error instanceof HttpRequestError && error.status >= 500))
+      ) {
+        uncertainSubmissionsRef.current.set(conversationId, {
+          content,
+          key: idempotencyKey,
+        });
+        setRecoveryIds((current) =>
+          current.includes(conversationId)
+            ? current
+            : [...current, conversationId],
+        );
+        if (selectedIdRef.current === conversationId) {
+          setLoadingConversation(true);
+          setRefreshVersion((version) => version + 1);
+        }
+      }
       if (
         selectedIdRef.current === conversationId &&
         selectionGenerationRef.current === generation
@@ -573,7 +721,7 @@ export function ConversationApp() {
           YOUR CONVERSATIONS <span>{conversations.length}</span>
         </div>
         <nav className="conversation-list" aria-label="Conversations">
-          {conversations.map((conversation, index) => (
+          {conversations.map((conversation) => (
             <button
               key={conversation.id}
               type="button"
@@ -585,7 +733,7 @@ export function ConversationApp() {
                 ▤
               </span>
               <span className="conversation-copy">
-                <strong>{conversationTitle(conversation, index)}</strong>
+                <strong>{conversationTitle(conversation)}</strong>
                 <small>
                   {conversation.message_count
                     ? `${Math.ceil(conversation.message_count / 2)} messages`
@@ -625,7 +773,7 @@ export function ConversationApp() {
             <span className="crumb-separator">/</span>
             <strong>
               {selected
-                ? conversationTitle(selected, conversations.indexOf(selected))
+                ? conversationTitle(selected)
                 : 'Conversations'}
             </strong>
           </div>
@@ -686,10 +834,7 @@ export function ConversationApp() {
                 <p className="eyebrow">CONVERSATION</p>
                 <h1>
                   {selected
-                    ? conversationTitle(
-                        selected,
-                        conversations.indexOf(selected),
-                      )
+                    ? conversationTitle(selected)
                     : 'Conversation'}
                 </h1>
               </div>
@@ -790,9 +935,9 @@ export function ConversationApp() {
                       </div>
                       {message.role === 'assistant' ? (
                         <div className="markdown-body">
-                          <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                            {message.content || (isActive ? ' ' : '')}
-                          </ReactMarkdown>
+                          <MemoizedMarkdown
+                            content={message.content || (isActive ? ' ' : '')}
+                          />
                           {!message.content && isActive && (
                             <span
                               className="typing-indicator"
@@ -912,10 +1057,11 @@ export function ConversationApp() {
   );
 }
 
-function conversationTitle(conversation: Conversation, index: number) {
+function conversationTitle(conversation: Conversation) {
+  const shortId = conversation.id.slice(-8);
   return conversation.message_count
-    ? `Conversation ${new Date(conversation.updated_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`
-    : `New conversation ${index + 1}`;
+    ? `Conversation ${new Date(conversation.updated_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} · ${shortId}`
+    : `New conversation ${shortId}`;
 }
 
 const root = document.getElementById('root');

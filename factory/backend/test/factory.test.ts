@@ -106,6 +106,45 @@ let tempDirectory: string;
 before(async () => { tempDirectory = await mkdtemp(join(tmpdir(), 'steve-factory-')); });
 after(async () => { await rm(tempDirectory, { recursive: true, force: true }); });
 
+test('idempotency keys return the original turn and reject different content', async () => {
+  const { app, baseUrl } = await startApp(tempDirectory, {
+    async run() {
+      await delay(20);
+      return completeUsage;
+    },
+  }, 'idempotency.sqlite');
+  try {
+    const conversationId = await createConversation(baseUrl);
+    const submitWithKey = (content: string) => fetch(
+      `${baseUrl}/conversations/${conversationId}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'idempotency-key': 'client-request-1',
+        },
+        body: JSON.stringify({ content }),
+      },
+    );
+    const firstResponse = await submitWithKey('same request');
+    const first = await json<{ turn: { id: string } }>(firstResponse);
+    const replayResponse = await submitWithKey('same request');
+    const replay = await json<{ turn: { id: string } }>(replayResponse);
+    assert.equal(firstResponse.status, 202);
+    assert.equal(replayResponse.status, 202);
+    assert.equal(replay.turn.id, first.turn.id);
+
+    const conflict = await submitWithKey('different request');
+    assert.equal(conflict.status, 409);
+    const history = await json<{ messages: unknown[] }>(
+      await fetch(`${baseUrl}/conversations/${conversationId}/messages`),
+    );
+    assert.equal(history.messages.length, 2);
+  } finally {
+    await app.close();
+  }
+});
+
 test('persists conversations, completed history, resumable context and usage across restart', async () => {
   const seen: ChatMessage[][] = [];
   const executor: AgentExecutor = {
@@ -122,10 +161,17 @@ test('persists conversations, completed history, resumable context and usage acr
   assert.equal(await waitForStatus(baseUrl, conversationId, first.body.turn.id, ['completed']), 'completed');
 
   const messagesResponse = await fetch(`${baseUrl}/conversations/${conversationId}/messages`);
-  const messages = await json<{ messages: { role: string; content: string }[] }>(messagesResponse);
+  const messages = await json<{
+    messages: { role: string; content: string }[];
+    turns: { id: string; status: string; usage_status: string }[];
+  }>(messagesResponse);
   assert.deepEqual(messages.messages.map(({ role, content }) => [role, content]), [
     ['user', 'first question'], ['assistant', 'answer'],
   ]);
+  assert.deepEqual(
+    messages.turns.map(({ id, status, usage_status }) => [id, status, usage_status]),
+    [[first.body.turn.id, 'completed', 'complete']],
+  );
   const usageResponse = await fetch(`${baseUrl}/conversations/${conversationId}/usage`);
   const usage = await json<{ usage: { totals: AgentUsage; usage_status: string } }>(usageResponse);
   assert.equal(usage.usage.usage_status, 'complete');

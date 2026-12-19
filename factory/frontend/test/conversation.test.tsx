@@ -216,7 +216,7 @@ describe('conversation workspace', () => {
     });
     expect(stream.url).toContain('after=3');
     await user.click(
-      screen.getByRole('button', { name: /New conversation 2/ }),
+      screen.getByRole('button', { name: /New conversation sation-b/ }),
     );
     expect(stream.closed).toBe(true);
     expect(
@@ -225,7 +225,7 @@ describe('conversation workspace', () => {
 
     executionDone = true;
     await user.click(
-      screen.getByRole('button', { name: /New conversation 1/ }),
+      screen.getByRole('button', { name: /New conversation sation-a/ }),
     );
     const answer = await screen.findByText(
       (_content, element) =>
@@ -428,6 +428,104 @@ describe('conversation workspace', () => {
     expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
   });
 
+  it('retries an uncertain submission with the same idempotency key', async () => {
+    const postKeys: string[] = [];
+    let acceptedSubmissions = 0;
+    let posts = 0;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path.endsWith('/conversations'))
+        return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages') && init?.method === 'POST') {
+        posts += 1;
+        postKeys.push(new Headers(init.headers).get('idempotency-key') ?? '');
+        if (posts === 1) {
+          acceptedSubmissions += 1;
+          throw new TypeError('connection lost after server accepted the request');
+        }
+        return jsonResponse({ turn: activeTurn }, 202);
+      }
+      if (path.endsWith('/conversations/conversation-a/messages'))
+        return jsonResponse({
+          messages: acceptedSubmissions
+            ? [
+                userMessage(conversationA.id, activeTurn.id, 'Retry safely'),
+                assistantMessage(conversationA.id, activeTurn.id, '', 1),
+              ]
+            : [],
+          turns: acceptedSubmissions ? [activeTurn] : [],
+        });
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({
+          usage: {
+            turn_count: acceptedSubmissions ? 1 : 0,
+            models: acceptedSubmissions ? ['test-model'] : [],
+            usage_status: 'partial',
+            totals: { ...totals, total_tokens: 0 },
+          },
+        });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    const input = await screen.findByRole('textbox', {
+      name: 'Message the assistant',
+    });
+    await user.type(input, 'Retry safely');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'safely confirm it before sending another message',
+    );
+    expect(input).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(posts).toBe(2));
+    expect(postKeys[0]).toBeTruthy();
+    expect(postKeys[1]).toBe(postKeys[0]);
+    expect(acceptedSubmissions).toBe(1);
+    await waitFor(() => expect(input).toBeDisabled());
+    expect(input).toHaveValue('');
+  });
+
+  it('keeps a conversation locked until its initial failed snapshot is recovered', async () => {
+    let messageReads = 0;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith('/conversations'))
+        return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages')) {
+        messageReads += 1;
+        if (messageReads === 1)
+          return jsonResponse({ error: 'History is temporarily unavailable' }, 503);
+        return jsonResponse({ messages: [], turns: [] });
+      }
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({
+          usage: {
+            turn_count: 0,
+            models: [],
+            usage_status: 'complete',
+            totals: { ...totals, total_tokens: 0 },
+          },
+        });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    const input = await screen.findByRole('textbox', {
+      name: 'Message the assistant',
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'History is temporarily unavailable',
+    );
+    expect(input).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(input).toBeEnabled());
+    expect(messageReads).toBe(2);
+  });
+
   it('reloads persisted content and final usage when a snapshot observes a terminal turn', async () => {
     let messageReads = 0;
     let usageReads = 0;
@@ -565,14 +663,14 @@ describe('conversation workspace', () => {
     await user.click(screen.getByRole('button', { name: 'Send message' }));
     await waitFor(() => expect(aSnapshotStarted).toBe(true));
 
-    await user.click(screen.getByRole('button', { name: /New conversation 2/ }));
+    await user.click(screen.getByRole('button', { name: /New conversation sation-b/ }));
     await screen.findByText('What would you like to explore?');
     await user.type(input, 'Message for B');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
     expect(await screen.findByText('Message for B')).toBeInTheDocument();
     expect(postedB).toBe(true);
 
-    await user.click(screen.getByRole('button', { name: /New conversation 1/ }));
+    await user.click(screen.getByRole('button', { name: /New conversation sation-a/ }));
     expect(await screen.findByText('Current A answer')).toBeInTheDocument();
     oldSnapshotResolved = true;
     resolveA(
@@ -597,6 +695,43 @@ describe('conversation workspace', () => {
     expect(screen.queryByText('Stale A answer')).not.toBeInTheDocument();
   });
 
+  it('loads historical turn details in bulk rather than requesting every turn separately', async () => {
+    const historicalTurns = Array.from({ length: 40 }, (_, index) => ({
+      ...activeTurn,
+      id: `turn-${index}`,
+      status: 'completed',
+      completed_at: '2025-01-01',
+      usage_status: 'complete',
+    }));
+    const messages = historicalTurns.flatMap((item, index) => [
+      userMessage(conversationA.id, item.id, `Question ${index}`),
+      assistantMessage(conversationA.id, item.id, `Answer ${index}`, 2),
+    ]);
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith('/conversations'))
+        return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages'))
+        return jsonResponse({ messages, turns: historicalTurns });
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({
+          usage: {
+            turn_count: historicalTurns.length,
+            models: ['test-model'],
+            usage_status: 'complete',
+            totals,
+          },
+        });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    render(<ConversationApp />);
+    expect(await screen.findByText('Answer 39')).toBeInTheDocument();
+    expect(
+      fetchMock.mock.calls.filter(([path]) => String(path).includes('/turns/')),
+    ).toHaveLength(0);
+  });
+
   it('keeps unsent drafts isolated to each conversation', async () => {
     const user = userEvent.setup();
     render(<ConversationApp />);
@@ -604,12 +739,12 @@ describe('conversation workspace', () => {
       name: 'Message the assistant',
     });
     await user.type(input, 'Draft for A');
-    await user.click(screen.getByRole('button', { name: /New conversation 2/ }));
+    await user.click(screen.getByRole('button', { name: /New conversation sation-b/ }));
     expect(input).toHaveValue('');
     await user.type(input, 'Draft for B');
-    await user.click(screen.getByRole('button', { name: /New conversation 1/ }));
+    await user.click(screen.getByRole('button', { name: /New conversation sation-a/ }));
     expect(input).toHaveValue('Draft for A');
-    await user.click(screen.getByRole('button', { name: /New conversation 2/ }));
+    await user.click(screen.getByRole('button', { name: /New conversation sation-b/ }));
     expect(input).toHaveValue('Draft for B');
   });
 
@@ -659,16 +794,16 @@ describe('conversation workspace', () => {
         headers: { 'content-type': 'application/json' },
       }),
     );
-    await screen.findByRole('button', { name: /New conversation 1/ });
+    await screen.findByRole('button', { name: /New conversation sation-a/ });
     await user.click(screen.getByRole('button', { name: 'New conversation' }));
     expect(
-      await screen.findByRole('button', { name: /New conversation 1/ }),
+      await screen.findByRole('button', { name: /New conversation sation-a/ }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole('button', { name: /New conversation 2/ }),
+      screen.getByRole('button', { name: /New conversation sation-b/ }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole('heading', { name: 'New conversation 1' }),
+      screen.getByRole('heading', { name: 'New conversation sation-b' }),
     ).toBeInTheDocument();
   });
 

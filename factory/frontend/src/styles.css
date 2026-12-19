@@ -49,7 +49,8 @@ summary:focus-visible {
 }
 .app-shell {
   display: flex;
-  min-height: 100vh;
+  height: 100vh;
+  min-height: 0;
 }
 .sidebar {
   width: 268px;
@@ -123,11 +124,13 @@ summary:focus-visible {
   font-weight: 700;
 }
 .sidebar-heading span {
-  color: #656b79;
+  color: #a0a6b2;
 }
 .conversation-list {
   display: flex;
   flex-direction: column;
+  flex: 1;
+  min-height: 0;
   gap: 4px;
   overflow: auto;
 }
@@ -197,7 +200,7 @@ summary:focus-visible {
   display: flex;
   align-items: center;
   gap: 8px;
-  color: #888e9b;
+  color: #a0a6b2;
   font-size: 11px;
 }
 .online-dot {
@@ -208,7 +211,7 @@ summary:focus-visible {
 }
 .footer-version {
   margin-left: auto;
-  color: #686e7a;
+  color: #a0a6b2;
   font-size: 9px;
   letter-spacing: 0.1em;
 }
@@ -649,13 +652,13 @@ summary:focus-visible {
   line-height: 1.5;
 }
 .composer textarea::placeholder {
-  color: #737a88;
+  color: #a0a6b2;
 }
 .composer-bottom {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  color: #737987;
+  color: #a0a6b2;
   font-size: 9px;
 }
 .send-button {
@@ -683,7 +686,7 @@ summary:focus-visible {
 .disclaimer {
   margin: 8px 0 0;
   text-align: center;
-  color: #686e7a;
+  color: #a0a6b2;
   font-size: 9px;
 }
 .active-notice {
