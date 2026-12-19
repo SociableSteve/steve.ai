@@ -109,6 +109,19 @@ export class FactoryDatabase {
         created_at TEXT NOT NULL,
         PRIMARY KEY(turn_id, sequence)
       );
+      CREATE TABLE IF NOT EXISTS missions (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        objective TEXT NOT NULL,
+        requirements_json TEXT NOT NULL DEFAULT '[]',
+        acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+        constraints_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL CHECK(status IN ('draft','ready')),
+        conversation_id TEXT NOT NULL REFERENCES conversations(id),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS missions_by_updated ON missions(updated_at DESC);
     `);
     try {
       this.connection.exec('ALTER TABLE application_owner ADD COLUMN process_start TEXT');

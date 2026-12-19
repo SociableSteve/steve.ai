@@ -1282,6 +1282,42 @@ describe('conversation workspace', () => {
     expect(screen.getAllByLabelText('Assistant is responding')).toHaveLength(1);
   });
 
+  it('shows a mission overview and details while preserving the conversation workspace', async () => {
+    const mission = {
+      id: 'mission-1',
+      title: 'Saved search',
+      objective: 'Help people find relevant records quickly.',
+      requirements: ['Search by title'],
+      acceptance_criteria: ['Matching records appear for a title query'],
+      constraints: ['No new dependencies'],
+      status: 'ready',
+      conversation_id: 'conversation-a',
+      created_at: '2025-01-01',
+      updated_at: '2025-01-02',
+    };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith('/missions')) return jsonResponse({ missions: [mission] });
+      if (path.endsWith('/conversations')) return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages')) return jsonResponse({ messages: [] });
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({ usage: { turn_count: 0, models: [], usage_status: 'complete', totals } });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    await user.click(await screen.findByRole('button', { name: /Missions/ }));
+    expect(await screen.findByRole('heading', { name: 'Missions' })).toBeInTheDocument();
+    expect(screen.getByRole('navigation', { name: 'Mission overview' })).toHaveTextContent('Saved search');
+    expect(screen.getByRole('article', { name: 'Mission detail' })).toHaveTextContent('Help people find relevant records quickly.');
+    expect(screen.getByRole('article', { name: 'Mission detail' })).toHaveTextContent('Search by title');
+    expect(screen.getByRole('article', { name: 'Mission detail' })).toHaveTextContent('Matching records appear for a title query');
+    expect(screen.getByRole('article', { name: 'Mission detail' })).toHaveTextContent('Ready for engineering');
+    await user.click(screen.getByRole('button', { name: 'Conversations' }));
+    expect(await screen.findByLabelText('Conversation messages')).toBeInTheDocument();
+  });
+
   it('shows API failures and retries the conversation list', async () => {
     let failed = false;
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {

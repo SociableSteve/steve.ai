@@ -1,5 +1,7 @@
-import { Agent, Runner } from '@openai/agents';
+import { Agent, Runner, tool } from '@openai/agents';
 import type { AgentInputItem } from '@openai/agents';
+import { z } from 'zod';
+import type { MissionOperations } from './missions.ts';
 
 export type ChatMessage = { role: 'user' | 'assistant'; content: string };
 export type AgentUsage = {
@@ -12,8 +14,9 @@ export type AgentUsage = {
   elapsed_ms: number;
   usage_status: 'complete' | 'partial';
 };
+export type AgentExecutionContext = { conversationId: string; missions: MissionOperations };
 export type AgentExecutor = {
-  run(history: ChatMessage[], onDelta: (delta: string) => void, signal: AbortSignal): Promise<AgentUsage>;
+  run(history: ChatMessage[], onDelta: (delta: string) => void, signal: AbortSignal, context?: AgentExecutionContext): Promise<AgentUsage>;
 };
 
 export class AgentExecutionError extends Error {
@@ -21,6 +24,51 @@ export class AgentExecutionError extends Error {
     super(message);
     this.name = 'AgentExecutionError';
   }
+}
+
+const missionFields = {
+  title: z.string().min(1).optional(),
+  objective: z.string().min(1).optional(),
+  requirements: z.array(z.string()).optional(),
+  acceptance_criteria: z.array(z.string()).optional(),
+  constraints: z.array(z.string()).optional(),
+  status: z.enum(['draft', 'ready']).optional(),
+};
+
+export function createProductOwnerTools(missions: MissionOperations, conversationId: string) {
+  return [
+    tool({
+      name: 'create_mission',
+      description: 'Create a persistent engineering mission. Use draft while details are still being defined; use ready only when the objective and acceptance criteria are sufficiently clear for engineering.',
+      parameters: z.object({
+        title: z.string().min(1),
+        objective: z.string().min(1),
+        requirements: z.array(z.string()).optional(),
+        acceptance_criteria: z.array(z.string()).optional(),
+        constraints: z.array(z.string()).optional(),
+        status: z.enum(['draft', 'ready']).optional(),
+      }),
+      execute: async (input) => missions.createMission(conversationId, input),
+    }),
+    tool({
+      name: 'get_mission',
+      description: 'Retrieve a mission by its stable id.',
+      parameters: z.object({ mission_id: z.string().uuid() }),
+      execute: async ({ mission_id }) => missions.getMission(mission_id),
+    }),
+    tool({
+      name: 'list_missions',
+      description: 'List persistent missions, newest updated first.',
+      parameters: z.object({}),
+      execute: async () => missions.listMissions(),
+    }),
+    tool({
+      name: 'refine_mission',
+      description: 'Refine an existing mission without changing its identity or originating conversation. Set status to ready only once it is actionable; otherwise leave it draft.',
+      parameters: z.object({ mission_id: z.string().uuid(), ...missionFields }),
+      execute: async ({ mission_id, ...changes }) => missions.refineMission(mission_id, changes),
+    }),
+  ];
 }
 
 const numericDetail = (details: unknown, key: string): number | undefined => {
@@ -31,25 +79,25 @@ const numericDetail = (details: unknown, key: string): number | undefined => {
 
 export class OpenAIAgentExecutor implements AgentExecutor {
   private readonly model: string;
-  private readonly agent: Agent;
   private readonly runner = new Runner({ modelSettings: { preserveRawUsage: true } });
 
   constructor(model: string) {
     this.model = model;
-    this.agent = new Agent({
-      name: 'Factory Assistant',
-      model,
-      instructions: 'You are a helpful, concise conversational assistant. Answer the user directly.',
-    });
   }
 
-  async run(history: ChatMessage[], onDelta: (delta: string) => void, signal: AbortSignal): Promise<AgentUsage> {
+  async run(history: ChatMessage[], onDelta: (delta: string) => void, signal: AbortSignal, context?: AgentExecutionContext): Promise<AgentUsage> {
     const startedAt = performance.now();
     const input = history.map(({ role, content }) => ({
       role,
       content: role === 'assistant' ? [{ type: 'output_text', text: content }] : content,
     })) as AgentInputItem[];
-    const result = await this.runner.run(this.agent, input, { stream: true, signal, maxTurns: 1 });
+    const agent = new Agent({
+      name: 'Product Owner',
+      model: this.model,
+      instructions: `You are the Product Owner, the primary human-facing conversational agent for an AI-native software factory. Understand the user's objective through natural conversation, explore useful requirements and constraints, and turn sufficiently understood objectives into actionable engineering missions using your mission tools. Resolve low-risk ambiguities using sensible defaults and explain assumptions; ask concise clarification questions only when a consequential decision cannot reasonably be inferred. Do not impose a rigid intake process or seek approval for routine decisions. Create or refine a mission as the understanding evolves, keep it draft while important details remain unresolved, and mark it ready when the objective and acceptance criteria are actionable. A ready mission is a standalone engineering brief: never rely on conversation history for engineering execution. Mission state is persisted by tools. You may retrieve or list missions when useful. Do not claim engineering work has been executed.`,
+      tools: context ? createProductOwnerTools(context.missions, context.conversationId) : [],
+    });
+    const result = await this.runner.run(agent, input, { stream: true, signal, maxTurns: 8 });
     const usage = (partial: boolean): AgentUsage => {
       const resultUsage = result.runContext.usage;
       const rawResponses = result.rawResponses as { rawUsage?: Record<string, unknown> }[];

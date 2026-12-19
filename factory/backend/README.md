@@ -30,8 +30,7 @@ need no API key.
 ## HTTP API
 
 All request and response bodies are JSON except the event stream. IDs are UUIDs.
-There is intentionally no authentication or CORS policy in this local Phase 1
-API; deploy it only in a trusted environment.
+There is intentionally no authentication or CORS policy in this local application; deploy it only in a trusted environment.
 
 | Method and path | Behavior |
 | --- | --- |
@@ -43,6 +42,8 @@ API; deploy it only in a trusted environment.
 | `GET /conversations/:conversationId/turns/:turnId` | Retrieve status, model, error and per-turn usage. Status is `queued`, `running`, `completed`, `failed` or `interrupted`. |
 | `GET /conversations/:conversationId/usage` | Retrieve aggregated per-conversation resource usage, models used, and completeness status. |
 | `GET /conversations/:conversationId/turns/:turnId/events` | Subscribe to turn events using Server-Sent Events. |
+| `GET /missions` | List persistent engineering missions, newest updated first. |
+| `GET /missions/:missionId` | Retrieve a mission by its stable UUID. |
 
 SSE emits `queued`, `started`, `delta`, and one terminal `completed`, `failed` or
 `interrupted` event. Each event has a monotonically increasing, turn-local `id`;
@@ -60,10 +61,16 @@ Errors use `{ "error": "..." }`; common statuses are `400` for invalid input,
 
 ## Architecture and lifecycle
 
-- Fastify owns the HTTP API; `@openai/agents` runs one generic agent with no
-  tools. Its model is configured with `OPENAI_MODEL`.
+- Fastify owns the HTTP API; `@openai/agents` runs the Product Owner, the
+  primary human-facing conversational agent. Its model is configured with
+  `OPENAI_MODEL`. The agent's create, retrieve, list and refine mission tools
+  call deterministic service operations; reasoning never writes database state
+  directly.
 - SQLite (`node:sqlite`) is the authoritative store for conversation metadata,
-  ordered messages, turn status, SSE event cursors, and per-turn resource usage.
+  ordered messages, turn status, SSE event cursors, per-turn resource usage, and
+  missions. Mission state (stable UUID, title, objective, requirements, acceptance
+  criteria, constraints, draft/ready status, originating conversation and
+  timestamps) is independent of conversation message history.
   The default database is in `factory/backend/data/` (ignored by Git).
   Only one live backend process may own a database; startup refuses a second
   owner before recovering turns. On Linux, ownership includes the kernel process
@@ -85,9 +92,17 @@ Errors use `{ "error": "..." }`; common statuses are `400` for invalid input,
 - SSE event replay is read in bounded batches and pauses on writable backpressure,
   so slow clients do not cause an unbounded per-connection event buffer.
 
+Missions are either `draft` (still being defined) or `ready` (actionable for
+engineering); a ready mission must include acceptance criteria. Refinement keeps
+the mission UUID and originating conversation unchanged. Each Product Owner run
+receives only the selected conversation's persisted user/assistant messages; tool
+call state and mission content are not appended to future conversation context.
+
 Execution state is in memory only for the lifetime of the process; no distributed
-queue, worker service, or persistent agent session is used.
+queue, worker service, or persistent agent session is used. Engineering execution,
+repository manipulation, delegation, automated assurance, webhooks and deployment
+infrastructure are not implemented.
 
 The React conversation frontend lives in [`../frontend/README.md`](../frontend/README.md).
-No engineering agents, tool access, delegation, orchestration, authentication,
-or repository access is included.
+No engineering agents, repository tools, delegation, orchestration, or
+authentication are included.

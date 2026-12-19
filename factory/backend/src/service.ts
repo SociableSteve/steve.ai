@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { FactoryDatabase, type ConversationMessage, type Turn, type TurnStatus, type Usage } from './database.ts';
 import { AgentExecutionError } from './agent.ts';
-import type { AgentExecutor, AgentUsage, ChatMessage } from './agent.ts';
+import type { AgentExecutionContext, AgentExecutor, AgentUsage, ChatMessage } from './agent.ts';
+import type { Mission, MissionInput, MissionOperations, MissionRefinement, MissionStatus } from './missions.ts';
 
 const now = () => new Date().toISOString();
 const shutdownGracePeriodMs = 1_000;
@@ -24,7 +25,7 @@ export class HttpError extends Error {
 
 type ActiveExecution = { controller: AbortController; task: Promise<void> };
 
-export class ConversationService {
+export class ConversationService implements MissionOperations {
   private readonly database: FactoryDatabase;
   private readonly executor: AgentExecutor;
   private readonly model: string;
@@ -67,6 +68,72 @@ export class ConversationService {
     ).get(id);
     if (!conversation) throw new HttpError(404, 'Conversation not found');
     return conversation;
+  }
+
+  createMission(conversationId: string, input: MissionInput): Mission {
+    this.getConversation(conversationId);
+    const title = input.title.trim();
+    const objective = input.objective.trim();
+    const requirements = input.requirements ?? [];
+    const acceptanceCriteria = input.acceptance_criteria ?? [];
+    const constraints = input.constraints ?? [];
+    const status = input.status ?? 'draft';
+    this.validateMission(title, objective, acceptanceCriteria, status);
+    const id = randomUUID();
+    const timestamp = now();
+    this.database.connection.prepare(
+      'INSERT INTO missions(id, title, objective, requirements_json, acceptance_criteria_json, constraints_json, status, conversation_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(id, title, objective, JSON.stringify(requirements), JSON.stringify(acceptanceCriteria), JSON.stringify(constraints), status, conversationId, timestamp, timestamp);
+    return this.getMission(id);
+  }
+
+  getMission(id: string): Mission {
+    const row = this.database.connection.prepare(
+      'SELECT id, title, objective, requirements_json, acceptance_criteria_json, constraints_json, status, conversation_id, created_at, updated_at FROM missions WHERE id=?',
+    ).get(id) as (Omit<Mission, 'requirements' | 'acceptance_criteria' | 'constraints'> & {
+      requirements_json: string; acceptance_criteria_json: string; constraints_json: string;
+    }) | undefined;
+    if (!row) throw new HttpError(404, 'Mission not found');
+    return {
+      id: row.id,
+      title: row.title,
+      objective: row.objective,
+      requirements: JSON.parse(row.requirements_json) as string[],
+      acceptance_criteria: JSON.parse(row.acceptance_criteria_json) as string[],
+      constraints: JSON.parse(row.constraints_json) as string[],
+      status: row.status as MissionStatus,
+      conversation_id: row.conversation_id,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    };
+  }
+
+  listMissions(): Mission[] {
+    const ids = this.database.connection.prepare(
+      'SELECT id FROM missions ORDER BY updated_at DESC, rowid DESC',
+    ).all() as { id: string }[];
+    return ids.map(({ id }) => this.getMission(id));
+  }
+
+  refineMission(id: string, changes: MissionRefinement): Mission {
+    const existing = this.getMission(id);
+    const title = changes.title?.trim() ?? existing.title;
+    const objective = changes.objective?.trim() ?? existing.objective;
+    const requirements = changes.requirements ?? existing.requirements;
+    const acceptanceCriteria = changes.acceptance_criteria ?? existing.acceptance_criteria;
+    const constraints = changes.constraints ?? existing.constraints;
+    const status = changes.status ?? existing.status;
+    this.validateMission(title, objective, acceptanceCriteria, status);
+    this.database.connection.prepare(
+      'UPDATE missions SET title=?, objective=?, requirements_json=?, acceptance_criteria_json=?, constraints_json=?, status=?, updated_at=? WHERE id=?',
+    ).run(title, objective, JSON.stringify(requirements), JSON.stringify(acceptanceCriteria), JSON.stringify(constraints), status, now(), id);
+    return this.getMission(id);
+  }
+
+  private validateMission(title: string, objective: string, acceptanceCriteria: string[], status: MissionStatus) {
+    if (!title || !objective) throw new HttpError(400, 'Mission title and objective must not be empty');
+    if (status === 'ready' && acceptanceCriteria.length === 0)
+      throw new HttpError(400, 'A ready mission must include acceptance criteria');
   }
 
   getMessages(conversationId: string) {
@@ -229,6 +296,7 @@ export class ConversationService {
         "SELECT role, content FROM messages WHERE conversation_id=? AND turn_id=? AND role='user' ORDER BY rowid",
       ).all(conversationId, turnId) as ChatMessage[];
 
+      const context: AgentExecutionContext = { conversationId, missions: this };
       const usage = await this.executor.run([...history, ...current], (delta) => {
         if (!delta || signal.aborted || this.databaseClosed) return;
         const state = this.database.connection.prepare('SELECT status FROM turns WHERE id=?').get(turnId) as { status: TurnStatus } | undefined;
@@ -244,7 +312,7 @@ export class ConversationService {
           this.database.connection.exec('ROLLBACK');
           throw error;
         }
-      }, signal);
+      }, signal, context);
       if (this.databaseClosed) return;
       this.finishTurn(turnId, 'completed', usage);
     } catch (error) {

@@ -1,8 +1,8 @@
 # Factory frontend
 
-A small React + TypeScript conversation client built with Vite. It uses the
-backend's existing conversation, message, turn, usage and SSE endpoints. The
-Vite development server proxies `/api` to `http://127.0.0.1:3000`; no separate
+A React + TypeScript client built with Vite. It retains the persisted
+conversation experience and adds a mission overview and detail view backed by the
+mission API. The Vite development server proxies `/api` to `http://127.0.0.1:3000`; no separate
 CORS configuration is required for local development.
 
 ## Run locally
@@ -24,3 +24,5 @@ When returning to an in-flight turn, the client reconnects to its persisted SSE
 cursor, so already-rendered text is not appended a second time. Switching the
 selected conversation closes only that browser stream; the backend execution
 continues independently.
+
+The Product Owner captures understood objectives as persistent missions. The mission overview distinguishes briefs still being defined from those ready for engineering; details show the objective, requirements, acceptance criteria, constraints, status and originating conversation. Use the workspace switcher to move between missions and conversations.

@@ -6,9 +6,11 @@ default model.
 
 ## AI-native software factory
 
-The conversational software factory is a separate application under
+The AI-native software factory (currently Phase 3) is a separate application under
 [`factory/`](factory/backend/README.md), with an API backend and React frontend,
-each with its own package and lockfile. It does not use the bootstrap CLI. To run
+each with its own package and lockfile. Its Product Owner agent captures
+understood objectives as persistent missions, with a mission overview/detail in
+the frontend. It does not use the bootstrap CLI. To run
 the complete application locally, install dependencies in `factory/backend` and
 `factory/frontend`, set `OPENAI_API_KEY`, then start each in a separate terminal:
 

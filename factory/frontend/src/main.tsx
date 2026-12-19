@@ -4,6 +4,18 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import './styles.css';
 
+type Mission = {
+  id: string;
+  title: string;
+  objective: string;
+  requirements: string[];
+  acceptance_criteria: string[];
+  constraints: string[];
+  status: 'draft' | 'ready';
+  conversation_id: string;
+  created_at: string;
+  updated_at: string;
+};
 type Conversation = {
   id: string;
   created_at: string;
@@ -259,6 +271,9 @@ const MemoizedMarkdown = React.memo(function MemoizedMarkdown({
 });
 
 export function ConversationApp() {
+  const [workspace, setWorkspace] = useState<'conversation' | 'missions'>('conversation');
+  const [missions, setMissions] = useState<Mission[]>([]);
+  const [selectedMissionId, setSelectedMissionId] = useState<string | null>(null);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -303,6 +318,17 @@ export function ConversationApp() {
     shouldAutoScrollRef.current = true;
     setSelectedId(conversationId);
   };
+
+  const refreshMissions = useCallback(async () => {
+    const result = await request<{ missions: Mission[] }>('/missions');
+    setMissions(result.missions);
+    setSelectedMissionId((current) => current && result.missions.some(({ id }) => id === current)
+      ? current : result.missions[0]?.id ?? null);
+  }, []);
+
+  useEffect(() => {
+    void refreshMissions().catch(() => undefined);
+  }, [refreshMissions]);
 
   const refreshList = useCallback(async (signal?: AbortSignal) => {
     const result = await request<{ conversations: Conversation[] }>(
@@ -802,7 +828,20 @@ export function ConversationApp() {
             <span>AI workspace</span>
           </div>
         </div>
-        <button
+        <div className="workspace-switch" aria-label="Workspace views">
+          <button type="button" className={workspace === 'conversation' ? 'active' : ''}
+            aria-pressed={workspace === 'conversation'} onClick={() => setWorkspace('conversation')}>
+            Conversations
+          </button>
+          <button type="button" className={workspace === 'missions' ? 'active' : ''}
+            aria-pressed={workspace === 'missions'} onClick={() => {
+              setWorkspace('missions');
+              void refreshMissions().catch((error: Error) => setPageError(error.message));
+            }}>
+            Missions <span>{missions.length}</span>
+          </button>
+        </div>
+        {workspace === 'conversation' && <button
           className="new-chat"
           type="button"
           onClick={createConversation}
@@ -810,7 +849,8 @@ export function ConversationApp() {
         >
           <span aria-hidden="true">＋</span>
           {creating ? 'Creating…' : 'New conversation'}
-        </button>
+        </button>}
+        {workspace === 'conversation' && <>
         <div className="sidebar-heading">
           YOUR CONVERSATIONS <span>{conversations.length}</span>
         </div>
@@ -851,9 +891,10 @@ export function ConversationApp() {
             </p>
           )}
         </nav>
+        </>}
         <div className="sidebar-footer">
           <span className="online-dot" /> Local workspace{' '}
-          <span className="footer-version">PHASE 2</span>
+          <span className="footer-version">PHASE 3</span>
         </div>
       </aside>
 
@@ -898,7 +939,10 @@ export function ConversationApp() {
           </div>
         )}
 
-        {!selectedId ? (
+        {workspace === 'missions' ? (
+          <MissionWorkspace missions={missions} selectedId={selectedMissionId}
+            onSelect={setSelectedMissionId} onRefresh={() => refreshMissions().catch((error: Error) => setPageError(error.message))} />
+        ) : !selectedId ? (
           <section className="welcome-screen">
             <div className="welcome-icon">✳</div>
             <p className="eyebrow">YOUR AI WORKSPACE</p>
@@ -908,7 +952,7 @@ export function ConversationApp() {
               for your next idea.
             </h1>
             <p className="welcome-copy">
-              Start a conversation with your AI assistant. Your history stays
+              Start a conversation with your Product Owner. Your history stays
               here, ready whenever you return.
             </p>
             <button
@@ -1021,7 +1065,7 @@ export function ConversationApp() {
                     <div className="message-content">
                       <div className="message-author">
                         {message.role === 'assistant'
-                          ? 'Factory assistant'
+                          ? 'Product Owner'
                           : 'You'}
                         {turnDetails && !terminal(turnDetails.status) && (
                           <StatusPill status={turnDetails.status} />
@@ -1105,7 +1149,7 @@ export function ConversationApp() {
                       }));
                   }}
                   placeholder={
-                    isActive ? 'Response in progress…' : 'Message Factory…'
+                    isActive ? 'Response in progress…' : 'Message the Product Owner…'
                   }
                   rows={1}
                   onKeyDown={(event) => {
@@ -1154,6 +1198,64 @@ export function ConversationApp() {
       </main>
     </div>
   );
+}
+
+function MissionWorkspace({
+  missions, selectedId, onSelect, onRefresh,
+}: {
+  missions: Mission[];
+  selectedId: string | null;
+  onSelect: (id: string) => void;
+  onRefresh: () => void;
+}) {
+  const selected = missions.find(({ id }) => id === selectedId);
+  return (
+    <section className="mission-workspace" aria-label="Mission workspace">
+      <header className="mission-heading">
+        <div>
+          <p className="eyebrow">ENGINEERING BRIEFS</p>
+          <h1>Missions</h1>
+          <p>Objectives understood by the Product Owner, preserved independently from chat.</p>
+        </div>
+        <button type="button" className="mission-refresh" onClick={onRefresh}>Refresh</button>
+      </header>
+      <div className="mission-layout">
+        <nav className="mission-list" aria-label="Mission overview">
+          <div className="mission-list-heading">ALL MISSIONS <span>{missions.length}</span></div>
+          {missions.map((mission) => (
+            <button key={mission.id} type="button"
+              className={`mission-card ${selectedId === mission.id ? 'selected' : ''}`}
+              aria-current={selectedId === mission.id ? 'page' : undefined}
+              onClick={() => onSelect(mission.id)}>
+              <span className={`mission-status status-${mission.status}`}>{mission.status === 'ready' ? 'Ready' : 'Defining'}</span>
+              <strong>{mission.title}</strong>
+              <small>{mission.objective}</small>
+            </button>
+          ))}
+          {!missions.length && <p className="mission-empty">No missions yet. Describe an objective in a conversation and the Product Owner can capture it here.</p>}
+        </nav>
+        {selected ? (
+          <article className="mission-detail" aria-label="Mission detail">
+            <div className="mission-detail-top">
+              <div><p className="eyebrow">MISSION DETAIL</p><h2>{selected.title}</h2></div>
+              <span className={`mission-status status-${selected.status}`}>{selected.status === 'ready' ? 'Ready for engineering' : 'Still defining'}</span>
+            </div>
+            <section><h3>Objective</h3><p>{selected.objective}</p></section>
+            <MissionList title="Requirements" items={selected.requirements} />
+            <MissionList title="Acceptance criteria" items={selected.acceptance_criteria} />
+            <MissionList title="Constraints" items={selected.constraints} />
+            <div className="mission-origin">Originating conversation <code>{selected.conversation_id}</code></div>
+          </article>
+        ) : (
+          <div className="mission-detail mission-detail-empty"><div className="empty-spark">✳</div><h2>Select a mission</h2><p>Mission objectives, requirements, acceptance criteria and status will appear here.</p></div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function MissionList({ title, items }: { title: string; items: string[] }) {
+  return <section className="mission-detail-section"><h3>{title}</h3>{items.length ? <ul>{items.map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}</ul> : <p className="mission-unspecified">Not specified</p>}</section>;
 }
 
 function conversationTitle(conversation: Conversation) {
