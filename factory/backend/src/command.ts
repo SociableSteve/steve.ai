@@ -1,18 +1,16 @@
 import { spawn } from 'node:child_process';
-import { realpath } from 'node:fs/promises';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 
 export const defaultTimeoutMs = 120_000;
 const maxBuffer = 10 * 1024 * 1024;
 const processGroups = process.platform !== 'win32';
-const allowedPrograms = new Set(['npm', 'npx', 'pnpm', 'yarn', 'bun', 'node', 'tsc', 'ls', 'cat', 'grep']);
 
 type CommandOptions = { cwd: string; timeoutMs: number; signal?: AbortSignal };
 type CommandResult = { exitCode: number; stdout: string; stderr: string; error?: string; signal?: NodeJS.Signals };
 
-/** Tokenize the deliberately small, shell-free command syntax accepted by engineering tools. */
+/** Best-effort argv recognition used only to classify verification evidence, never to authorize execution. */
 export function parseEngineeringCommand(input: string): string[] {
-  if (/[\n\r;|&`$<>\\~]/.test(input)) throw new Error('Shell operators, expansions, and escapes are not available');
   const tokens: string[] = [];
   let token = '';
   let quote: "'" | '"' | undefined;
@@ -26,84 +24,128 @@ export function parseEngineeringCommand(input: string): string[] {
       started = true;
     } else if (/\s/.test(char)) {
       if (started) { tokens.push(token); token = ''; started = false; }
+    } else if (';|&`$<>\\'.includes(char)) {
+      throw new Error('Not a single command');
     } else {
       token += char;
       started = true;
     }
   }
-  if (quote) throw new Error('Unterminated quoted command argument');
+  if (quote) throw new Error('Not a single command');
   if (started) tokens.push(token);
-  if (!tokens.length) throw new Error('Command must not be empty');
-  const [program, ...args] = tokens;
-  if (program.includes('/') || program.includes('\\') || !allowedPrograms.has(program))
-    throw new Error('Only approved project tools may be executed directly; launchers and arbitrary executables are blocked');
-  if (program === 'node' && args.some((arg) => /^-(?:e|p|c)$/.test(arg)))
-    throw new Error('Inline code execution is not available');
   return tokens;
+}
+
+function packageManagerCommand(args: string[]): string | undefined {
+  // Skip supported package-manager options and their values before the script name.
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === '--') return args[index + 1];
+    if (arg === '--prefix' || arg === '--cwd' || arg === '-C' || arg === '-c') { index++; continue; }
+    if (arg.startsWith('--prefix=') || arg.startsWith('--cwd=')) continue;
+    if (arg.startsWith('-')) continue;
+    if (arg === 'run') return args[index + 1];
+    return arg;
+  }
+  return undefined;
 }
 
 export function isVerificationCommand(argv: string[]): boolean {
   const [program, ...args] = argv;
-  if (['npm', 'pnpm', 'yarn', 'bun'].includes(program)) {
-    return args.some((arg, index) => /^(?:test|build|typecheck|lint|check|verify)$/.test(arg) &&
-      (index === 0 || args[index - 1] === 'run'));
-  }
+  if (['npm', 'pnpm', 'yarn', 'bun', 'npx'].includes(program))
+    return /^(?:test|build|typecheck|lint|check|verify)$/.test(packageManagerCommand(args) ?? '');
   if (program === 'node') return args.includes('--test');
   if (program === 'tsc') return args.includes('--noEmit');
   return false;
 }
 
-async function assertCommandPathsAreScoped(argv: string[], cwd: string) {
-  const cwdPath = await realpath(cwd);
-  const [program, ...args] = argv;
-  let pathArgs: string[] = [];
-  if (program === 'cat' || program === 'ls') pathArgs = args.filter((arg) => arg !== '--' && !arg.startsWith('-'));
-  if (program === 'grep') {
-    const positional = args.filter((arg) => arg !== '--' && !arg.startsWith('-'));
-    pathArgs = positional.slice(1);
-  }
-  const root = cwdPath;
-  for (const input of pathArgs) {
-    if (isAbsolute(input)) throw new Error('Commands may not access paths outside the assigned worktree');
-    const canonical = await realpath(resolve(root, input));
-    const rel = relative(root, canonical);
-    if (rel === '..' || rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(rel))
-      throw new Error('Commands may not access paths outside the assigned worktree');
+async function gitMetadata(cwd: string) {
+  try {
+    const pointerPath = resolve(cwd, '.git');
+    const pointerStat = await stat(pointerPath);
+    let gitDir: string;
+    if (pointerStat.isDirectory()) gitDir = await realpath(pointerPath);
+    else {
+      const pointer = await readFile(pointerPath, 'utf8');
+      const gitDirValue = pointer.match(/^gitdir:\s*(.+)\s*$/m)?.[1];
+      if (!gitDirValue) return undefined;
+      gitDir = await realpath(resolve(cwd, gitDirValue));
+    }
+    let commonDir = gitDir;
+    try {
+      const common = (await readFile(resolve(gitDir, 'commondir'), 'utf8')).trim();
+      commonDir = await realpath(resolve(gitDir, common));
+    } catch { /* ordinary repositories use one Git directory */ }
+    return { gitDir, commonDir, pointer: pointerPath, pointerFile: !pointerStat.isDirectory() };
+  } catch {
+    return undefined;
   }
 }
 
-/** Execute parsed argv directly, without invoking a shell. */
-export async function runCommand(argv: string[], { cwd, timeoutMs, signal }: CommandOptions): Promise<CommandResult> {
-  if (signal?.aborted) return Promise.resolve({ exitCode: 130, stdout: '', stderr: '', error: 'Command interrupted' });
-  if (!argv.length || !argv[0]) return Promise.resolve({ exitCode: 1, stdout: '', stderr: '', error: 'Command must not be empty' });
-  if (['cat', 'ls', 'grep'].includes(argv[0])) await assertCommandPathsAreScoped(argv, cwd);
-  if (process.platform !== 'linux') return Promise.resolve({ exitCode: 1, stdout: '', stderr: '', error: 'Engineering commands require Linux bubblewrap (bwrap) isolation' });
+function inside(root: string, candidate: string) {
+  const rel = relative(root, candidate);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) && !isAbsolute(rel));
+}
+
+async function sandboxArguments(cwd: string, command: string) {
   const cwdPath = await realpath(cwd);
-  const [program, ...args] = argv;
   const nodeExecutable = await realpath(process.execPath);
   const runtimeRoot = resolve(dirname(nodeExecutable), '..');
-  const libraryDirectories: string[] = [];
-  for (const directory of ['/lib', '/lib64']) {
-    try { await realpath(directory); libraryDirectories.push(directory); }
-    catch { /* some Linux distributions have no separate library directory */ }
+  const args = [
+    '--die-with-parent', '--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--new-session',
+    '--ro-bind', '/usr', '/usr',
+  ];
+  for (const path of ['/usr/local', '/etc', '/lib', '/lib64', '/opt']) {
+    try { await realpath(path); args.push('--ro-bind', path, path); }
+    catch { /* optional system path */ }
   }
+  try {
+    const resolver = await realpath('/etc/resolv.conf');
+    if (!['/usr', '/usr/local', '/etc', '/lib', '/lib64', '/opt'].some((path) => inside(path, resolver))) {
+      const parents: string[] = [];
+      let parent = dirname(resolver);
+      while (parent !== '/') { parents.unshift(parent); parent = dirname(parent); }
+      for (const path of parents) args.push('--dir', path);
+      args.push('--ro-bind', resolver, resolver);
+    }
+  } catch { /* local resolver configuration is optional for offline commands */ }
+  const runtimeInSystem = ['/usr', '/usr/local', '/opt'].some((path) => inside(path, runtimeRoot));
+  const runtimeBin = runtimeInSystem ? resolve(runtimeRoot, 'bin') : '/runtime/bin';
+  if (!runtimeInSystem) args.push('--ro-bind', runtimeRoot, '/runtime');
+  args.push('--symlink', '/usr/bin', '/bin', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
+    '--dir', '/workspace', '--bind', cwdPath, '/workspace');
+
+  const metadata = await gitMetadata(cwdPath);
+  if (metadata) {
+    // Preserve Git's native worktree layout while exposing only its metadata as read-only.
+    args.push('--ro-bind', metadata.pointer, '/workspace/.git');
+    if (metadata.pointerFile) {
+      const parents: string[] = [];
+      let parent = metadata.commonDir;
+      while (parent !== '/') { parents.unshift(parent); parent = dirname(parent); }
+      for (const path of parents) args.push('--dir', path);
+      args.push('--ro-bind', metadata.commonDir, metadata.commonDir);
+      if (metadata.gitDir !== metadata.commonDir) args.push('--ro-bind', metadata.gitDir, metadata.gitDir);
+    }
+  }
+  args.push('--chdir', '/workspace', '--setenv', 'HOME', '/tmp', '--setenv', 'TMPDIR', '/tmp',
+    '--setenv', 'PATH', `${runtimeBin}:/usr/local/bin:/usr/bin:/bin`, '--setenv', 'LANG', 'C.UTF-8',
+    '--setenv', 'CI', 'true', '--setenv', 'npm_config_cache', '/tmp/npm-cache', '--setenv', 'GIT_CONFIG_NOSYSTEM', '1',
+    '--setenv', 'GIT_CONFIG_GLOBAL', '/dev/null', '--setenv', 'GIT_OPTIONAL_LOCKS', '0', '--setenv', 'HUSKY', '0');
+  args.push('--', '/bin/sh', '-c', command);
+  return args;
+}
+
+/** Execute a project command in a filesystem and process namespace, without host credentials or writable Git metadata. */
+export async function runCommand(command: string, { cwd, timeoutMs, signal }: CommandOptions): Promise<CommandResult> {
+  if (signal?.aborted) return { exitCode: 130, stdout: '', stderr: '', error: 'Command interrupted' };
+  if (!command.trim()) return { exitCode: 1, stdout: '', stderr: '', error: 'Command must not be empty' };
+  if (process.platform !== 'linux') return { exitCode: 1, stdout: '', stderr: '', error: 'Engineering commands require Linux bubblewrap (bwrap) isolation' };
+  const args = await sandboxArguments(cwd, command);
   if (signal?.aborted) return { exitCode: 130, stdout: '', stderr: '', error: 'Command interrupted' };
   return new Promise((resolvePromise) => {
-    const relativeToUsr = relative('/usr', runtimeRoot);
-    const runtimeIsSystem = relativeToUsr === '' ||
-      (relativeToUsr !== '..' && !relativeToUsr.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) && !isAbsolute(relativeToUsr));
-    const runtimeBin = runtimeIsSystem ? resolve(runtimeRoot, 'bin') : '/runtime/bin';
-    const commandPath = `${runtimeBin}:/usr/local/bin:/usr/bin`;
-    const env: NodeJS.ProcessEnv = { HOME: '/tmp', PATH: commandPath, TMPDIR: '/tmp', LANG: 'C.UTF-8',
-      npm_config_cache: '/tmp/npm-cache', GH_CONFIG_DIR: '/tmp/gh', GIT_CONFIG_GLOBAL: '/dev/null', CI: 'true' };
-    const sandboxArgs = ['--die-with-parent', '--unshare-all', '--new-session', '--ro-bind', '/usr', '/usr', '--symlink', '/usr/bin', '/bin'];
-    if (!runtimeIsSystem) sandboxArgs.push('--ro-bind', runtimeRoot, '/runtime');
-    for (const libraryDirectory of libraryDirectories) sandboxArgs.push('--ro-bind', libraryDirectory, libraryDirectory);
-    sandboxArgs.push(
-      '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--dir', '/workspace', '--bind', cwdPath, '/workspace', '--chdir', '/workspace',
-      '--setenv', 'HOME', '/tmp', '--setenv', 'PATH', commandPath,
-      '--setenv', 'npm_config_cache', '/tmp/npm-cache', '--', program, ...args);
-    const child = spawn('bwrap', sandboxArgs, { cwd: cwdPath, shell: false, detached: processGroups, stdio: ['ignore', 'pipe', 'pipe'], env });
+    const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C.UTF-8' };
+    const child = spawn('bwrap', args, { cwd, shell: false, detached: processGroups, stdio: ['ignore', 'pipe', 'pipe'], env });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
     let stdoutSize = 0;
@@ -124,6 +166,7 @@ export async function runCommand(argv: string[], { cwd, timeoutMs, signal }: Com
     const abort = () => stop(130, 'Command interrupted');
     const timer = setTimeout(() => stop(124, `Command timed out after ${timeoutMs} ms`), timeoutMs);
     signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) abort();
     const capture = (stream: typeof child.stdout, target: Buffer[], name: string) => {
       let size = 0;
       stream.on('data', (chunk: Buffer) => {
@@ -139,7 +182,6 @@ export async function runCommand(argv: string[], { cwd, timeoutMs, signal }: Com
     capture(child.stdout, stdout, 'stdout');
     capture(child.stderr, stderr, 'stderr');
     child.once('error', (error) => { failure ??= { exitCode: 1, error: error.message }; });
-    if (processGroups) child.once('exit', () => { if (!failure) kill(); });
     child.once('close', (code, exitSignal) => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);

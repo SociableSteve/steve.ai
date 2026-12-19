@@ -212,7 +212,7 @@ export class ConversationService implements MissionOperations {
         const attemptHistory = [...previous.attempt_history, { attempt: previous.attempt, status: previous.status,
           usage: attemptUsage, verification: previous.verification, outcome: previous.error ?? previous.status,
           completed_at: previous.completed_at }];
-        this.database.connection.prepare("UPDATE engineering_executions SET status='queued', progress_json=?, attempts_json=?, error=NULL, attempt=attempt+1, updated_at=?, started_at=NULL, completed_at=NULL WHERE execution_id=? AND status IN ('failed','budget_exhausted')")
+        this.database.connection.prepare("UPDATE engineering_executions SET status='queued', progress_json=?, attempts_json=?, verification_json='[]', error=NULL, attempt=attempt+1, updated_at=?, started_at=NULL, completed_at=NULL WHERE execution_id=? AND status IN ('failed','budget_exhausted')")
           .run(JSON.stringify(progress), JSON.stringify(attemptHistory), timestamp, executionId);
       } else {
         this.database.connection.prepare("INSERT INTO engineering_executions(execution_id,mission_id,status,progress_json,usage_json,verification_json,attempt,created_at,updated_at) VALUES (?,?,'queued',?,?,?,1,?,?)")
@@ -275,8 +275,10 @@ export class ConversationService implements MissionOperations {
     let budgetExhausted = false;
     const controller = new AbortController();
     const abort = () => controller.abort();
+    if (signal.aborted) return;
     signal.addEventListener('abort', abort, { once: true });
     try {
+      if (mission.status !== 'ready') throw new Error('Mission is no longer ready for engineering execution');
       const workspace = await repository.prepare(mission, { repositoryUrl: execution.repository_url ?? undefined,
         branch: execution.branch ?? undefined, worktreePath: execution.worktree_path ?? undefined,
         pullRequestNumber: execution.pull_request_number ?? undefined, pullRequestUrl: execution.pull_request_url ?? undefined }, controller.signal);

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { createProductOwnerTools, type AgentExecutor, type AgentUsage } from '../src/agent.ts';
-import { isVerificationCommand, parseEngineeringCommand } from '../src/command.ts';
+import { isVerificationCommand, parseEngineeringCommand, runCommand } from '../src/command.ts';
 import { createEngineeringTools, isPathInside, usageFromRaw, type EngineeringExecutor, type EngineeringWorkspace, type RepositoryOperations, type VerificationEvidence } from '../src/engineering.ts';
 import { ConversationService, HttpError } from '../src/service.ts';
 import { GitHubRepositoryOperations } from '../src/repository.ts';
@@ -18,15 +18,69 @@ before(async () => { directory = await mkdtemp(join(tmpdir(), 'factory-engineeri
 after(async () => { await rm(directory, { recursive: true, force: true }); });
 const delay = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
 
-test('engineering commands are tokenized without a shell and only test/build checks satisfy verification', () => {
+test('verification classification recognizes package manager options without restricting sandboxed commands', () => {
   assert.deepEqual(parseEngineeringCommand(`npm --prefix 'factory/backend' run typecheck`), ['npm', '--prefix', 'factory/backend', 'run', 'typecheck']);
   assert.equal(isVerificationCommand(['npm', 'run', 'test']), true);
   assert.equal(isVerificationCommand(['npm', 'run', 'typecheck']), true);
+  assert.equal(isVerificationCommand(parseEngineeringCommand('npm --prefix factory/backend test')), true);
+  assert.equal(isVerificationCommand(parseEngineeringCommand('pnpm -C factory/backend test')), true);
   assert.equal(isVerificationCommand(['ls', '-la']), false);
   assert.equal(isVerificationCommand(['git', 'status']), false);
-  assert.throws(() => parseEngineeringCommand("g''it push origin main"), /approved project tools|read-only Git/i);
-  assert.throws(() => parseEngineeringCommand('env gh pr merge 42'), /approved project tools/i);
-  assert.throws(() => parseEngineeringCommand('npm test; gh pr merge 42'), /Shell operators/i);
+  assert.deepEqual(parseEngineeringCommand("g''it status"), ['git', 'status']);
+  assert.throws(() => parseEngineeringCommand('npm test; gh pr merge 42'), /single command/i);
+  assert.equal(isVerificationCommand(parseEngineeringCommand('grep -n -C 3 needle src/value.ts')), false);
+});
+
+test('isolated command runner permits repository inspection and confines Git metadata, symlinks, and cancellation', async (context) => {
+  try { execFileSync('bwrap', ['--version'], { stdio: 'ignore' }); }
+  catch { context.skip('bubblewrap is not installed on this test host'); return; }
+  const root = join(directory, 'sandbox-worktree');
+  const repository = join(directory, 'sandbox-repository');
+  await mkdir(repository, { recursive: true });
+  execFileSync('git', ['init', repository], { stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Sandbox Test'], { cwd: repository });
+  execFileSync('git', ['config', 'user.email', 'sandbox@example.test'], { cwd: repository });
+  await writeFile(join(repository, 'tracked.txt'), 'inside\n');
+  execFileSync('git', ['add', 'tracked.txt'], { cwd: repository });
+  execFileSync('git', ['commit', '-m', 'Sandbox baseline'], { cwd: repository, stdio: 'ignore' });
+  execFileSync('git', ['worktree', 'add', '--detach', root, 'HEAD'], { cwd: repository, stdio: 'ignore' });
+  const outside = join(directory, 'sandbox-secret.txt');
+  await writeFile(outside, 'secret outside sandbox');
+  await symlink(outside, join(root, 'outside-link'));
+  const inspect = await runCommand('git status --short && git rev-parse HEAD && cat tracked.txt', { cwd: root, timeoutMs: 10_000 });
+  assert.equal(inspect.exitCode, 0, inspect.stderr);
+  assert.doesNotMatch(inspect.stdout, /tracked\.txt/);
+  assert.match(inspect.stdout, /outside-link/);
+  assert.match(inspect.stdout, new RegExp(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repository, encoding: 'utf8' }).trim()));
+  const grep = await runCommand('grep -n -C 3 inside tracked.txt', { cwd: root, timeoutMs: 10_000 });
+  assert.equal(grep.exitCode, 0, grep.stderr);
+  assert.match(grep.stdout, /inside/);
+  const secretName = 'FACTORY_SANDBOX_SECRET_REGRESSION';
+  const previousSecret = process.env[secretName];
+  process.env[secretName] = 'must-not-enter-worktree';
+  try {
+    const environment = await runCommand(`printenv ${secretName}`, { cwd: root, timeoutMs: 10_000 });
+    assert.notEqual(environment.exitCode, 0);
+    assert.doesNotMatch(environment.stdout, /must-not-enter-worktree/);
+  } finally {
+    if (previousSecret === undefined) delete process.env[secretName];
+    else process.env[secretName] = previousSecret;
+  }
+  const escape = await runCommand('cat outside-link', { cwd: root, timeoutMs: 10_000 });
+  assert.notEqual(escape.exitCode, 0);
+  assert.doesNotMatch(escape.stdout, /secret outside sandbox/);
+  const metadata = await runCommand('printf "redirect" > .git/config', { cwd: root, timeoutMs: 10_000 });
+  assert.notEqual(metadata.exitCode, 0);
+  const removeMetadata = await runCommand('rm -f .git', { cwd: root, timeoutMs: 10_000 });
+  assert.notEqual(removeMetadata.exitCode, 0);
+  assert.equal(execFileSync('git', ['status', '--short'], { cwd: root, encoding: 'utf8' }).trim(), '?? outside-link');
+  const gitMutation = await runCommand("g''it config --local engineering.test escaped", { cwd: root, timeoutMs: 10_000 });
+  assert.notEqual(gitMutation.exitCode, 0);
+  assert.equal(execFileSync('git', ['config', '--local', '--get', 'core.repositoryformatversion'], { cwd: root, encoding: 'utf8' }).trim(), '0');
+  const controller = new AbortController();
+  const pending = runCommand('sleep 30', { cwd: root, timeoutMs: 10_000, signal: controller.signal });
+  setTimeout(() => controller.abort(), 50);
+  assert.equal((await pending).exitCode, 130);
 });
 
 test('streamed response_done raw usage accumulates snake_case token details', () => {
@@ -150,6 +204,41 @@ test('independent missions execute concurrently while duplicate commissioning is
   }
 });
 
+test('queued engineering work is rejected if its mission is refined back to draft before a slot opens', async () => {
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  let firstMissionId = '';
+  const prepared: Partial<EngineeringWorkspace>[] = [];
+  const repository = fakeRepository(directory, { prepared });
+  const entered = new Promise<void>((resolve) => { (globalThis as typeof globalThis & { __firstEngineeringReady?: () => void }).__firstEngineeringReady = resolve; });
+  const executor: EngineeringExecutor = { async run(mission, _workspace, _progress, usage, verification) {
+    if (mission.id === firstMissionId) {
+      (globalThis as typeof globalThis & { __firstEngineeringReady?: () => void }).__firstEngineeringReady?.();
+      await firstGate;
+    }
+    usage(completeUsage); verification(passed);
+    return { summary: 'Done', verification: passed, finished: true };
+  } };
+  const service = makeService('queued-readiness.sqlite', executor, repository, { concurrency: 1 });
+  try {
+    const first = readyMission(service, 'Occupies engineering slot');
+    firstMissionId = first.id;
+    const second = readyMission(service, 'Must remain actionable');
+    service.commissionMission(first.id);
+    await entered;
+    service.commissionMission(second.id);
+    service.refineMission(second.id, { status: 'draft' });
+    releaseFirst();
+    await waitFor(service, first.id, ['completed']);
+    const rejected = await waitFor(service, second.id, ['failed']);
+    assert.match(rejected.error ?? '', /no longer ready/i);
+    assert.equal(prepared.length, 1);
+  } finally {
+    delete (globalThis as typeof globalThis & { __firstEngineeringReady?: () => void }).__firstEngineeringReady;
+    await service.close();
+  }
+});
+
 test('failed executions retain incremental usage and resume on the same worktree and branch', async () => {
   const calls: { prepared: Partial<EngineeringWorkspace>[] } = { prepared: [] };
   const repository = fakeRepository(directory, calls);
@@ -157,7 +246,7 @@ test('failed executions retain incremental usage and resume on the same worktree
   const executor: EngineeringExecutor = { async run(_mission, _workspace, _progress, usage, verification) {
     attempt++;
     usage({ ...completeUsage, requests: 2, total_tokens: 31, usage_status: 'partial' });
-    verification([{ command: 'npm test', exit_code: attempt < 3 ? 1 : 0, summary: attempt < 3 ? `Attempt ${attempt} test failure` : 'Tests pass after fix' }]);
+    if (attempt !== 2) verification([{ command: 'npm test', exit_code: attempt < 3 ? 1 : 0, summary: attempt < 3 ? `Attempt ${attempt} test failure` : 'Tests pass after fix' }]);
     if (attempt < 3) throw new Error('temporary model interruption');
     return { summary: 'Fixed the test failure and completed the implementation.', verification: passed, finished: true };
   } };
@@ -171,6 +260,7 @@ test('failed executions retain incremental usage and resume on the same worktree
     service.commissionMission(mission.id);
     const secondFailed = await waitFor(service, mission.id, ['failed']);
     assert.equal(secondFailed.usage.total_tokens, 62);
+    assert.deepEqual(secondFailed.verification, []);
     service.commissionMission(mission.id);
     const done = await waitFor(service, mission.id, ['completed']);
     assert.equal(done.attempt, 3);
@@ -180,7 +270,7 @@ test('failed executions retain incremental usage and resume on the same worktree
     assert.equal(done.attempt_history[0].verification[0].summary, 'Attempt 1 test failure');
     assert.equal(done.attempt_history[0].outcome, 'temporary model interruption');
     assert.equal(done.attempt_history[1].usage.total_tokens, 31);
-    assert.equal(done.attempt_history[1].verification[0].summary, 'Attempt 2 test failure');
+    assert.deepEqual(done.attempt_history[1].verification, []);
     assert.equal(done.usage.usage_status, 'partial');
     assert.equal(service.getMission(mission.id).engineering_usage.usage_status, 'partial');
     assert.equal(calls.prepared.length, 3);
@@ -234,7 +324,7 @@ test('commit references are persisted before pull-request creation can fail', as
   } finally { await service.close(); }
 });
 
-test('engineering filesystem and command tools reject traversal and protected git mutations', async () => {
+test('engineering file tools reject traversal, symlink escapes, and git metadata access', async () => {
   const root = join(directory, 'worktree-boundary');
   const outside = join(directory, 'outside-secret.txt');
   await mkdir(root, { recursive: true });
@@ -251,17 +341,11 @@ test('engineering filesystem and command tools reject traversal and protected gi
   assert.equal(isPathInside(root, outside), false);
   assert.equal(await call('read_file', { path: '../outside-secret.txt' }), 'An error occurred while running the tool.');
   assert.equal(await call('write_file', { path: outside, content: 'overwrite' }), 'An error occurred while running the tool.');
-  assert.equal(await call('execute_command', { command: 'git push origin main' }), 'An error occurred while running the tool.');
-  assert.equal(await call('execute_command', { command: 'gh repo list' }), 'An error occurred while running the tool.');
   assert.equal(await call('read_file', { path: 'outside-link' }), 'An error occurred while running the tool.');
   assert.equal(await call('write_file', { path: 'outside-link', content: 'overwrite' }), 'An error occurred while running the tool.');
   assert.equal(await call('write_file', { path: 'dangling-link', content: 'overwrite' }), 'An error occurred while running the tool.');
   assert.equal(await call('read_file', { path: '.git/config' }), 'An error occurred while running the tool.');
   assert.equal(await call('write_file', { path: '.git', content: 'gitdir: /tmp/redirect' }), 'An error occurred while running the tool.');
-  assert.equal(await call('execute_command', { command: 'cat ../outside-secret.txt' }), 'An error occurred while running the tool.');
-  assert.equal(await call('execute_command', { command: "g''it push origin main" }), 'An error occurred while running the tool.');
-  assert.equal(await call('execute_command', { command: 'env gh pr merge 42' }), 'An error occurred while running the tool.');
-  assert.equal(await call('execute_command', { command: 'cat outside-link' }), 'An error occurred while running the tool.');
   await call('finish_engineering', { summary: 'Claimed success', verification: passed });
   assert.deepEqual(verification, []);
   assert.equal(await readFile(outside, 'utf8'), 'secret');
@@ -318,6 +402,18 @@ test('GitHub repository operations create isolated mission worktrees without cha
     const marker = join(directory, 'mock-gh-pr-created');
     const gh = join(bin, 'gh');
     const ghScript = `#!/bin/sh
+if [ "$1 $2" = "pr list" ]; then
+  if [ -f "$TEST_GH_PR_FILE" ]; then printf '[{"number":42,"url":"https://github.com/example/repo/pull/42","title":"Mission PR","state":"OPEN","headRefName":"%s","baseRefName":"main"}]\\n' "$TEST_GH_HEAD"; else echo '[]'; fi
+  exit 0
+fi
+if [ "$1 $2" = "api graphql" ]; then
+  case "$*" in
+    *cursor=comments-next*) echo '{"data":{"node":{"comments":{"nodes":[{"author":{"login":"copilot-a"},"body":"Paginated thread reply","url":"https://example.test/reply"}],"pageInfo":{"hasNextPage":false,"endCursor":"comments-end"}}}}}';;
+    *reviewCursor=reviews-next*) echo '{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[{"author":{"login":"copilot-a"},"state":"APPROVED","body":"A approved later","submittedAt":"2026-01-03"},{"author":{"login":"copilot-b"},"state":"CHANGES_REQUESTED","body":"B latest request","submittedAt":"2026-01-04"}],"pageInfo":{"hasNextPage":false,"endCursor":"reviews-end"}},"reviewThreads":{"nodes":[{"isResolved":false,"path":"second.ts","line":8,"comments":{"nodes":[{"author":{"login":"copilot-b"},"body":"Second unresolved thread","url":"https://example.test/second"}]}}],"pageInfo":{"hasNextPage":false,"endCursor":"threads-end"}}}}}}';;
+    *) echo '{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[{"author":{"login":"copilot-a"},"state":"CHANGES_REQUESTED","body":"A requested fix","submittedAt":"2026-01-01"},{"author":{"login":"copilot-b"},"state":"COMMENTED","body":"B earlier comment","submittedAt":"2026-01-02"}],"pageInfo":{"hasNextPage":true,"endCursor":"reviews-next"}},"reviewThreads":{"nodes":[{"id":"thread-first","isResolved":false,"path":"first.ts","line":4,"comments":{"nodes":[{"author":{"login":"copilot-a"},"body":"First unresolved thread","url":"https://example.test/first"}],"pageInfo":{"hasNextPage":true,"endCursor":"comments-next"}}}],"pageInfo":{"hasNextPage":true,"endCursor":"threads-next"}}}}}}';;
+  esac
+  exit 0
+fi
 if [ "$1 $2" = "pr view" ]; then
   if [ "$3" = "42" ]; then printf '{"number":42,"url":"https://github.com/example/repo/pull/42","title":"Mission PR","headRefName":"%s","baseRefName":"main","state":"%s"}\n' "$TEST_GH_HEAD" "$TEST_GH_STATE"; exit 0; fi
   if [ -f "$TEST_GH_PR_FILE" ]; then echo '{"number":42,"url":"https://github.com/example/repo/pull/42","title":"Mission PR"}'; exit 0; fi
@@ -333,11 +429,15 @@ exit 2
     const originalHead = process.env.TEST_GH_HEAD;
     const originalState = process.env.TEST_GH_STATE;
     const originalCreateCount = process.env.TEST_GH_CREATE_COUNT;
+    const originalHookMarker = process.env.TEST_HOOK_MARKER;
     process.env.PATH = `${bin}${process.platform === 'win32' ? ';' : ':'}${originalPath ?? ''}`;
     process.env.TEST_GH_PR_FILE = marker;
     process.env.TEST_GH_HEAD = first.branch;
     process.env.TEST_GH_STATE = 'OPEN';
     process.env.TEST_GH_CREATE_COUNT = join(directory, 'mock-gh-create-count');
+    process.env.TEST_HOOK_MARKER = join(directory, 'platform-hook-ran');
+    await writeFile(join(checkout, '.git', 'hooks', 'pre-commit'), `#!/bin/sh\nprintf unsafe > "$TEST_HOOK_MARKER"\n`, 'utf8');
+    await chmod(join(checkout, '.git', 'hooks', 'pre-commit'), 0o755);
     try {
       const updates: Record<string, unknown>[] = [];
       const result = await operations.publish(firstMission, first,
@@ -346,9 +446,21 @@ exit 2
       assert.equal(result.pullRequestUrl, 'https://github.com/example/repo/pull/42');
       assert.equal(updates[0].commit_sha, result.commitSha);
       assert.equal(updates.at(-1)?.pull_request_number, 42);
+      await assert.rejects(readFile(process.env.TEST_HOOK_MARKER!));
+      const feedback = await operations.reviewFeedback(firstMission, { ...first, pullRequestNumber: 42 });
+      assert.doesNotMatch(feedback, /A requested fix/);
+      assert.match(feedback, /B latest request/);
+      assert.match(feedback, /first\.ts/);
+      assert.match(feedback, /second\.ts/);
+      assert.match(feedback, /Paginated thread reply/);
       assert.equal(execFileSync('git', ['--git-dir', remote, 'show-ref', '--verify', `refs/heads/${first.branch}`], { encoding: 'utf8' }).split(' ')[0], result.commitSha);
       assert.equal(execFileSync('git', ['rev-parse', 'refs/heads/main'], { cwd: checkout, encoding: 'utf8' }).trim(),
         execFileSync('git', ['--git-dir', remote, 'rev-parse', 'refs/heads/main'], { encoding: 'utf8' }).trim());
+      const recoveredPrWorkspace = { ...first, pullRequestNumber: undefined, pullRequestUrl: undefined };
+      await writeFile(join(first.worktreePath, 'recovered-pr.txt'), 'recover the saved PR reference\n', 'utf8');
+      const recoveredPr = await operations.publish(firstMission, recoveredPrWorkspace,
+        { summary: 'Recover PR after lost response.', verification: passed, finished: true });
+      assert.equal(recoveredPr.pullRequestNumber, 42);
       const existingWorkspace = await operations.prepare(firstMission, { ...first, pullRequestNumber: 42,
         pullRequestUrl: 'https://github.com/example/repo/pull/42' });
       assert.equal(existingWorkspace.worktreePath, first.worktreePath);
@@ -372,6 +484,7 @@ exit 2
       if (originalHead === undefined) delete process.env.TEST_GH_HEAD; else process.env.TEST_GH_HEAD = originalHead;
       if (originalState === undefined) delete process.env.TEST_GH_STATE; else process.env.TEST_GH_STATE = originalState;
       if (originalCreateCount === undefined) delete process.env.TEST_GH_CREATE_COUNT; else process.env.TEST_GH_CREATE_COUNT = originalCreateCount;
+      if (originalHookMarker === undefined) delete process.env.TEST_HOOK_MARKER; else process.env.TEST_HOOK_MARKER = originalHookMarker;
     }
   } finally { await service.close(); }
 });

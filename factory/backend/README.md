@@ -134,14 +134,28 @@ The backend creates a `factory/mission/<mission-uuid>` branch and one worktree
 per mission beneath `FACTORY_WORKTREE_ROOT` (by default a sibling
 `.factory-worktrees` directory). Keep that root outside the checkout. Agent file
 tools canonicalize paths and reject traversal, Git metadata, and symlink escapes.
-Agent commands are parsed to argv and executed without a shell inside a bubblewrap
-namespace: the assigned worktree and private temporary directory are writable,
-the exact Node runtime installation is mounted read-only, other host home data
-and credentials are not mounted or passed through the environment, and network
-access is disabled.
-Repository Git and GitHub operations run as platform-managed, time-bounded
-subprocesses with cancellation support. Only the configured
-repository is passed to repository operations.
+Project commands run in a bubblewrap filesystem/process namespace. The assigned
+worktree is the only writable host mount; system runtime files are read-only,
+Git metadata is read-only (so ordinary commands such as `git status` work), and
+each command gets a private temporary home. Host environment variables,
+credentials, SSH agents, and GitHub CLI authentication are not passed into the
+namespace. The host network remains available inside the namespace so a fresh
+mission worktree can run normal dependency setup (`npm ci`) and repository
+test/build commands without borrowing ignored `node_modules` from the configured
+checkout. The package manifests explicitly approve only the pinned esbuild
+install scripts required by the frontend/backend toolchains; other dependency
+scripts follow the package manager's default policy. Repository scripts and
+hooks are untrusted: they have no platform credentials and cannot write Git
+refs, the index, hooks, or the `.git` worktree pointer. Install bubblewrap
+(`bwrap`) on a Linux host with unprivileged user namespaces enabled; engineering
+fails closed when the isolation runtime is unavailable.
+
+Platform Git/GitHub operations use bounded, cancellable subprocesses and disable
+repository hooks explicitly. They retain the backend's Git/GitHub credentials
+only for the managed fetch, commit, push, and pull-request lifecycle. Only the
+configured repository is passed to repository operations. `npm ci` and the
+project's existing test/build scripts are run by the engineering agent in the
+isolated worktree; there is no dependency sharing or manual provisioning step.
 
 Engineering executions are scheduled independently of chat turns and browser
 connections, with configurable concurrency and a database-enforced limit of one
