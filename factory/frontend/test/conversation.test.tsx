@@ -1044,6 +1044,175 @@ describe('conversation workspace', () => {
     await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
   });
 
+  it('treats an unreadable successful submission response as uncertain', async () => {
+    const keys: string[] = [];
+    let submissions = 0;
+    const queued = { ...activeTurn, status: 'queued', started_at: null };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path.endsWith('/conversations'))
+        return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages') && init?.method === 'POST') {
+        keys.push(new Headers(init.headers).get('idempotency-key') ?? '');
+        submissions += 1;
+        return submissions === 1
+          ? Promise.resolve(new Response('not-json', { status: 202 }))
+          : jsonResponse({ turn: queued }, 202);
+      }
+      if (path.endsWith('/conversations/conversation-a/messages'))
+        return jsonResponse({
+          messages: submissions
+            ? [
+                userMessage(conversationA.id, 'turn-a', 'Keep this once'),
+                assistantMessage(conversationA.id, 'turn-a', '', 1),
+              ]
+            : [],
+          turns: submissions ? [queued] : [],
+        });
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({
+          usage: {
+            turn_count: submissions ? 1 : 0,
+            models: [],
+            usage_status: 'partial',
+            totals: { ...totals, total_tokens: 0 },
+          },
+        });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    const input = await screen.findByRole('textbox', { name: 'Message the assistant' });
+    await user.type(input, 'Keep this once');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('may have been accepted');
+    expect(input).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('Keep this once')).toBeInTheDocument();
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toBeTruthy();
+    expect(keys[1]).toBe(keys[0]);
+  });
+
+  it('unlocks an uncertain draft after a definitive validation rejection', async () => {
+    let posts = 0;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path.endsWith('/conversations'))
+        return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages') && init?.method === 'POST') {
+        posts += 1;
+        if (posts === 1) throw new TypeError('connection lost');
+        return jsonResponse({ error: 'Message is too long' }, 413);
+      }
+      if (path.endsWith('/conversations/conversation-a/messages'))
+        return jsonResponse({ messages: [], turns: [] });
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({
+          usage: {
+            turn_count: 0,
+            models: [],
+            usage_status: 'complete',
+            totals: { ...totals, total_tokens: 0 },
+          },
+        });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    const input = await screen.findByRole('textbox', { name: 'Message the assistant' });
+    await user.type(input, 'Please keep this draft');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    await screen.findByRole('alert');
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Message is too long');
+    expect(input).toBeEnabled();
+    expect(input).toHaveValue('Please keep this draft');
+  });
+
+  it('uses the bulk terminal snapshot without refetching the full message history', async () => {
+    let messageReads = 0;
+    let usageReads = 0;
+    const completed = {
+      ...activeTurn,
+      status: 'completed',
+      completed_at: '2025-01-01',
+      usage_status: 'complete',
+    };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith('/conversations'))
+        return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages')) {
+        messageReads += 1;
+        return jsonResponse({
+          messages: [
+            userMessage(conversationA.id, completed.id, 'Question'),
+            assistantMessage(conversationA.id, completed.id, 'Final answer', 4),
+          ],
+          turns: [completed],
+        });
+      }
+      if (path.endsWith('/conversations/conversation-a/usage')) {
+        usageReads += 1;
+        return jsonResponse({
+          usage: {
+            turn_count: 1,
+            models: ['test-model'],
+            usage_status: 'complete',
+            totals,
+          },
+        });
+      }
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    render(<ConversationApp />);
+    expect(await screen.findByText('Final answer')).toBeInTheDocument();
+    expect(messageReads).toBe(1);
+    expect(usageReads).toBe(2);
+  });
+
+  it('shows a typing indicator only for the currently active assistant turn', async () => {
+    const previous = {
+      ...activeTurn,
+      id: 'turn-previous',
+      status: 'failed',
+      error: 'Interrupted',
+    };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith('/conversations'))
+        return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages'))
+        return jsonResponse({
+          messages: [
+            userMessage(conversationA.id, previous.id, 'First'),
+            assistantMessage(conversationA.id, previous.id, '', 1),
+            userMessage(conversationA.id, activeTurn.id, 'Second'),
+            assistantMessage(conversationA.id, activeTurn.id, '', 1),
+          ],
+          turns: [previous, activeTurn],
+        });
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({
+          usage: {
+            turn_count: 2,
+            models: ['test-model'],
+            usage_status: 'partial',
+            totals,
+          },
+        });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    render(<ConversationApp />);
+    await screen.findByText('Second');
+    expect(screen.getAllByLabelText('Assistant is responding')).toHaveLength(1);
+  });
+
   it('shows API failures and retries the conversation list', async () => {
     let failed = false;
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {

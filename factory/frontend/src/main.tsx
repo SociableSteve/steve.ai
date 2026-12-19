@@ -52,6 +52,7 @@ type Snapshot = {
   latestTurn: Turn | null;
   turns: Record<string, Turn>;
   usage: ConversationUsage;
+  hasBulkTurns?: boolean;
 };
 
 const api = '/api';
@@ -80,15 +81,19 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       error instanceof Error ? error.message : 'Network request failed',
     );
   }
-  const body = (await response.json().catch(() => ({}))) as T & {
-    error?: string;
-  };
+  let body: (T & { error?: string }) | undefined;
+  try {
+    body = (await response.json()) as T & { error?: string };
+  } catch {
+    if (response.ok)
+      throw new NetworkError('The server response could not be read');
+  }
   if (!response.ok)
     throw new HttpRequestError(
-      body.error || `Request failed (${response.status})`,
+      body?.error || `Request failed (${response.status})`,
       response.status,
     );
-  return body;
+  return body as T;
 }
 
 async function readSnapshot(
@@ -131,6 +136,7 @@ async function readSnapshot(
       latestTurn: turnIds.length ? turns[turnIds.at(-1)!] : null,
       turns,
       usage: usageResponse.usage,
+      hasBulkTurns: messageResponse.turns !== undefined,
     };
   };
 
@@ -139,6 +145,13 @@ async function readSnapshot(
   // turn completed between the message read and turn lookup, reload afterward.
   if (!snapshot.latestTurn || !terminal(snapshot.latestTurn.status))
     return snapshot;
+  if (snapshot.hasBulkTurns) {
+    const { usage } = await request<{ usage: ConversationUsage }>(
+      `/conversations/${conversationId}/usage`,
+      { signal },
+    );
+    return { ...snapshot, usage };
+  }
   const [messageResponse, usageResponse] = await Promise.all([
     request<{ messages: Message[]; turns?: Turn[] }>(
       `/conversations/${conversationId}/messages`,
@@ -270,6 +283,7 @@ export function ConversationApp() {
   selectedIdRef.current = selectedId;
   const loadedConversationRef = useRef<string | null>(null);
   const selectionGenerationRef = useRef(0);
+  const snapshotSequenceRef = useRef(0);
   const locallyCreatedIdsRef = useRef(new Set<string>());
   const idempotencyKeysRef = useRef(
     new Map<string, { content: string; key: string }>(),
@@ -311,10 +325,11 @@ export function ConversationApp() {
     setLoadingList(true);
     refreshList(controller.signal)
       .then((items) => {
-        if (!selectedId && items.length) setSelectedId(items[0].id);
+        if (!controller.signal.aborted && !selectedIdRef.current && items.length)
+          selectConversation(items[0].id);
       })
       .catch((error: Error) => {
-        if (error.name !== 'AbortError') setPageError(error.message);
+        if (!controller.signal.aborted) setPageError(error.message);
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoadingList(false);
@@ -338,12 +353,19 @@ export function ConversationApp() {
       return;
     }
     const controller = new AbortController();
+    const snapshotSequence = ++snapshotSequenceRef.current;
+    const generation = selectionGenerationRef.current;
     setLoadingConversation(true);
     if (!uncertainSubmissionsRef.current.has(selectedId)) setPageError('');
     setConnection('connecting');
     readSnapshot(selectedId, controller.signal)
       .then((snapshot) => {
-        if (controller.signal.aborted) return;
+        if (
+          controller.signal.aborted ||
+          snapshotSequence !== snapshotSequenceRef.current ||
+          selectedIdRef.current !== selectedId ||
+          selectionGenerationRef.current !== generation
+        ) return;
         setMessages(snapshot.messages);
         setTurn(snapshot.latestTurn);
         setTurns(snapshot.turns);
@@ -357,7 +379,12 @@ export function ConversationApp() {
         }
       })
       .catch((error: Error) => {
-        if (!controller.signal.aborted) {
+        if (
+          !controller.signal.aborted &&
+          snapshotSequence === snapshotSequenceRef.current &&
+          selectedIdRef.current === selectedId &&
+          selectionGenerationRef.current === generation
+        ) {
           setRecoveryIds((current) =>
             current.includes(selectedId) ? current : [...current, selectedId],
           );
@@ -365,7 +392,12 @@ export function ConversationApp() {
         }
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoadingConversation(false);
+        if (
+          !controller.signal.aborted &&
+          snapshotSequence === snapshotSequenceRef.current &&
+          selectedIdRef.current === selectedId &&
+          selectionGenerationRef.current === generation
+        ) setLoadingConversation(false);
       });
     return () => controller.abort();
   }, [selectedId, refreshVersion]);
@@ -533,6 +565,7 @@ export function ConversationApp() {
 
   const retry = async () => {
     setPageError('');
+    const generation = selectionGenerationRef.current;
     const uncertain = selectedId
       ? uncertainSubmissionsRef.current.get(selectedId)
       : undefined;
@@ -541,7 +574,7 @@ export function ConversationApp() {
       setSubmittingIds((current) => [...current, conversationId]);
       setLoadingConversation(true);
       try {
-        await request<{ turn: Turn }>(
+        const result = await request<{ turn: Turn }>(
           `/conversations/${conversationId}/messages`,
           {
             method: 'POST',
@@ -552,14 +585,53 @@ export function ConversationApp() {
             body: JSON.stringify({ content: uncertain.content }),
           },
         );
+        if (!result?.turn?.id)
+          throw new NetworkError('The server response could not be read');
         uncertainSubmissionsRef.current.delete(conversationId);
         idempotencyKeysRef.current.delete(conversationId);
         setDrafts((current) => ({ ...current, [conversationId]: '' }));
-        setRefreshVersion((version) => version + 1);
+        setRecoveryIds((current) =>
+          current.includes(conversationId) ? current : [...current, conversationId],
+        );
+        if (
+          selectedIdRef.current === conversationId &&
+          selectionGenerationRef.current === generation
+        ) {
+          setLoadingConversation(true);
+          setRefreshVersion((version) => version + 1);
+        }
         void refreshList().catch(() => undefined);
       } catch (error) {
-        setLoadingConversation(false);
-        setPageError((error as Error).message);
+        const definitive = error instanceof HttpRequestError && error.status < 500;
+        if (definitive) {
+          uncertainSubmissionsRef.current.delete(conversationId);
+          idempotencyKeysRef.current.delete(conversationId);
+          if (error.status === 409) {
+            setRecoveryIds((current) =>
+              current.includes(conversationId) ? current : [...current, conversationId],
+            );
+            if (
+              selectedIdRef.current === conversationId &&
+              selectionGenerationRef.current === generation
+            ) {
+              setLoadingConversation(true);
+              setRefreshVersion((version) => version + 1);
+            }
+          } else {
+            setRecoveryIds((current) =>
+              current.filter((id) => id !== conversationId),
+            );
+          }
+        }
+        if (
+          selectedIdRef.current === conversationId &&
+          selectionGenerationRef.current === generation
+        ) {
+          setLoadingConversation(
+            error instanceof HttpRequestError && error.status === 409,
+          );
+          setPageError((error as Error).message);
+        }
       } finally {
         setSubmittingIds((current) =>
           current.filter((id) => id !== conversationId),
@@ -571,12 +643,20 @@ export function ConversationApp() {
     eventSourceRef.current = null;
     setLoadingConversation(Boolean(selectedId));
     try {
+      const generation = selectionGenerationRef.current;
       const items = await refreshList();
-      if (!selectedId && items.length) selectConversation(items[0].id);
-      else if (selectedId) setRefreshVersion((version) => version + 1);
+      if (
+        selectedIdRef.current === selectedId &&
+        selectionGenerationRef.current === generation
+      ) {
+        if (!selectedId && items.length) selectConversation(items[0].id);
+        else if (selectedId) setRefreshVersion((version) => version + 1);
+      }
     } catch (error) {
-      if (selectedId) setLoadingConversation(false);
-      setPageError((error as Error).message);
+      if (selectedIdRef.current === selectedId) {
+        if (selectedId) setLoadingConversation(false);
+        setPageError((error as Error).message);
+      }
     }
   };
 
@@ -593,6 +673,7 @@ export function ConversationApp() {
     )
       return;
     const generation = selectionGenerationRef.current;
+    const snapshotSequence = ++snapshotSequenceRef.current;
     const savedKey = idempotencyKeysRef.current.get(conversationId);
     const idempotencyKey =
       savedKey?.content === content ? savedKey.key : crypto.randomUUID();
@@ -615,6 +696,8 @@ export function ConversationApp() {
           body: JSON.stringify({ content }),
         },
       );
+      if (!result?.turn?.id)
+        throw new NetworkError('The server response could not be read');
       accepted = true;
       uncertainSubmissionsRef.current.delete(conversationId);
       idempotencyKeysRef.current.delete(conversationId);
@@ -639,7 +722,8 @@ export function ConversationApp() {
       const snapshot = await readSnapshot(conversationId);
       if (
         selectedIdRef.current === conversationId &&
-        selectionGenerationRef.current === generation
+        selectionGenerationRef.current === generation &&
+        snapshotSequence === snapshotSequenceRef.current
       ) {
         setMessages(snapshot.messages);
         setTurn(snapshot.latestTurn ?? result.turn);
@@ -669,6 +753,22 @@ export function ConversationApp() {
         if (selectedIdRef.current === conversationId) {
           setLoadingConversation(true);
           setRefreshVersion((version) => version + 1);
+        }
+      }
+      if (
+        !accepted &&
+        error instanceof HttpRequestError &&
+        error.status < 500
+      ) {
+        idempotencyKeysRef.current.delete(conversationId);
+        if (error.status === 409) {
+          setRecoveryIds((current) =>
+            current.includes(conversationId) ? current : [...current, conversationId],
+          );
+          if (selectedIdRef.current === conversationId) {
+            setLoadingConversation(true);
+            setRefreshVersion((version) => version + 1);
+          }
         }
       }
       if (
@@ -936,9 +1036,14 @@ export function ConversationApp() {
                       {message.role === 'assistant' ? (
                         <div className="markdown-body">
                           <MemoizedMarkdown
-                            content={message.content || (isActive ? ' ' : '')}
+                            content={
+                              message.content ||
+                              (isActive && message.turn_id === turn?.id ? ' ' : '')
+                            }
                           />
-                          {!message.content && isActive && (
+                          {!message.content &&
+                            isActive &&
+                            message.turn_id === turn?.id && (
                             <span
                               className="typing-indicator"
                               aria-label="Assistant is responding"
