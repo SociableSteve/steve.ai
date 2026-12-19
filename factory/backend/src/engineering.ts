@@ -364,3 +364,4 @@ export function isPathInside(root: string, candidate: string) {
   const rel = relative(resolve(root), resolve(candidate));
   return rel === '' || (!rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) && rel !== '..' && !isAbsolute(rel));
 }
+export { streamedMessageText };

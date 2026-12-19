@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setDefaultModelProvider } from '@openai/agents';
+import { Agent, RunMessageOutputItem } from '@openai/agents';
 import { assistantMessage, functionCall, ScriptedModel } from '@openai/agents/testing';
 import { OpenAIEngineeringExecutor, type EngineeringWorkspace } from '../src/engineering.ts';
+import { streamedMessageText } from '../src/engineering.ts';
 import type { Mission } from '../src/missions.ts';
 
 const mission: Mission = {
@@ -34,4 +36,14 @@ test('OpenAI executor completes against real Agents SDK streamed message items',
   assert.equal(usages.at(-1)?.requests, 2);
   assert.ok((usages.at(-1)?.total_tokens ?? -1) >= 0);
   assert.equal(usages.at(-1)?.usage_status, 'partial');
+});
+
+test('streamed message extraction returns SDK string content and ignores unexpected shapes', () => {
+  const sdkItem = new RunMessageOutputItem(assistantMessage('Extracted from the SDK content getter.'),
+    new Agent({ name: 'streamed-message-test' }));
+  assert.equal(typeof sdkItem.content, 'string');
+  assert.equal(streamedMessageText(sdkItem),
+    'Extracted from the SDK content getter.');
+  assert.equal(streamedMessageText({ content: { text: 'not an SDK content string or array' } }), '');
+  assert.equal(streamedMessageText({ content: [{ text: 'array ' }, null, { text: 5 }, { text: 'parts' }] }), 'array parts');
 });
