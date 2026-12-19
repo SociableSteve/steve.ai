@@ -419,10 +419,11 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     if (pr) await runGit(workspace.repositoryPath, ['fetch', '--no-tags', '--no-write-fetch-head', '--no-auto-maintenance',
       this.gitRemoteUrl ?? workspace.repositoryUrl, `+refs/heads/${workspace.branch}:${upstream}`]);
     const currentPullRequestHead = pr ? await runGit(workspace.repositoryPath, ['rev-parse', upstream]) : undefined;
-    const noOp = noTreeChanges && Boolean(pr) && parent === currentPullRequestHead;
+    const currentHeadHasNoChanges = noTreeChanges && Boolean(pr) && parent === currentPullRequestHead;
+    const noOp = currentHeadHasNoChanges && result.noChangesJustified === true;
     if (result.noChangesJustified && !noOp)
       throw new Error('No-op disposition requires an unchanged candidate tree at the current existing pull-request head');
-    if (noTreeChanges && !noOp && (!pr || parent === currentPullRequestHead))
+    if (noTreeChanges && !noOp && (!pr || currentHeadHasNoChanges))
       throw new Error('Engineering execution produced no changes to publish');
     const commitSha = noTreeChanges ? parent
       : await runGit(workspace.repositoryPath, ['commit-tree', tree, '-p', parent, '-m', `Implement mission: ${mission.title}`]);
