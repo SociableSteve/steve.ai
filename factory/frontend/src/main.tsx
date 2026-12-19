@@ -1,9 +1,21 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import './styles.css';
 
+type Mission = {
+  id: string;
+  title: string;
+  objective: string;
+  requirements: string[];
+  acceptance_criteria: string[];
+  constraints: string[];
+  status: 'draft' | 'ready';
+  conversation_id: string;
+  created_at: string;
+  updated_at: string;
+};
 type Conversation = {
   id: string;
   created_at: string;
@@ -259,6 +271,9 @@ const MemoizedMarkdown = React.memo(function MemoizedMarkdown({
 });
 
 export function ConversationApp() {
+  const [workspace, setWorkspace] = useState<'conversation' | 'missions'>('conversation');
+  const [missions, setMissions] = useState<Mission[]>([]);
+  const [selectedMissionId, setSelectedMissionId] = useState<string | null>(null);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -271,12 +286,15 @@ export function ConversationApp() {
   const [loadingConversation, setLoadingConversation] = useState(false);
   const [creating, setCreating] = useState(false);
   const [submittingIds, setSubmittingIds] = useState<string[]>([]);
-  const [pageError, setPageError] = useState('');
+  const [conversationError, setConversationError] = useState('');
+  const [missionError, setMissionError] = useState('');
   const [connection, setConnection] = useState<
     'connecting' | 'connected' | 'reconnecting'
   >('connecting');
   const [refreshVersion, setRefreshVersion] = useState(0);
   const endRef = useRef<HTMLDivElement>(null);
+  const transcriptRef = useRef<HTMLElement>(null);
+  const transcriptScrollTopRef = useRef(0);
   const textAreaRef = useRef<HTMLTextAreaElement>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
   const selectedIdRef = useRef(selectedId);
@@ -293,6 +311,7 @@ export function ConversationApp() {
   );
   const reconnectAttemptRef = useRef(0);
   const shouldAutoScrollRef = useRef(true);
+  const missionRequestGenerationRef = useRef(0);
   const draft = selectedId ? drafts[selectedId] ?? '' : '';
   const isSubmitting = Boolean(selectedId && submittingIds.includes(selectedId));
   const isRecovering = Boolean(selectedId && recoveryIds.includes(selectedId));
@@ -303,6 +322,34 @@ export function ConversationApp() {
     shouldAutoScrollRef.current = true;
     setSelectedId(conversationId);
   };
+
+  const showPageError = (message: string, source: 'conversation' | 'missions' = 'conversation') => {
+    if (source === 'missions') setMissionError(message);
+    else setConversationError(message);
+  };
+
+  const clearPageError = (source: 'conversation' | 'missions' = 'conversation') => {
+    if (source === 'missions') setMissionError('');
+    else setConversationError('');
+  };
+
+  const refreshMissions = useCallback(async () => {
+    const generation = ++missionRequestGenerationRef.current;
+    try {
+      const result = await request<{ missions: Mission[] }>('/missions');
+      if (generation !== missionRequestGenerationRef.current) return;
+      setMissions(result.missions);
+      setSelectedMissionId((current) => current && result.missions.some(({ id }) => id === current)
+        ? current : result.missions[0]?.id ?? null);
+      clearPageError('missions');
+    } catch (error) {
+      if (generation === missionRequestGenerationRef.current) throw error;
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshMissions().catch(() => undefined);
+  }, [refreshMissions]);
 
   const refreshList = useCallback(async (signal?: AbortSignal) => {
     const result = await request<{ conversations: Conversation[] }>(
@@ -329,7 +376,7 @@ export function ConversationApp() {
           selectConversation(items[0].id);
       })
       .catch((error: Error) => {
-        if (!controller.signal.aborted) setPageError(error.message);
+        if (!controller.signal.aborted) showPageError(error.message);
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoadingList(false);
@@ -356,7 +403,7 @@ export function ConversationApp() {
     const snapshotSequence = ++snapshotSequenceRef.current;
     const generation = selectionGenerationRef.current;
     setLoadingConversation(true);
-    if (!uncertainSubmissionsRef.current.has(selectedId)) setPageError('');
+    if (!uncertainSubmissionsRef.current.has(selectedId)) clearPageError('conversation');
     setConnection('connecting');
     readSnapshot(selectedId, controller.signal)
       .then((snapshot) => {
@@ -371,7 +418,7 @@ export function ConversationApp() {
         setTurns(snapshot.turns);
         setUsage(snapshot.usage);
         if (uncertainSubmissionsRef.current.has(selectedId)) {
-          setPageError(
+          showPageError(
             'A message submission may have been accepted. Retry to safely confirm it before sending another message.',
           );
         } else {
@@ -388,7 +435,7 @@ export function ConversationApp() {
           setRecoveryIds((current) =>
             current.includes(selectedId) ? current : [...current, selectedId],
           );
-          setPageError(error.message);
+          showPageError(error.message);
         }
       })
       .finally(() => {
@@ -544,10 +591,18 @@ export function ConversationApp() {
       endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages]);
 
+  useLayoutEffect(() => {
+    if (workspace === 'conversation' && transcriptRef.current) {
+      if (shouldAutoScrollRef.current)
+        endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      else transcriptRef.current.scrollTop = transcriptScrollTopRef.current;
+    }
+  }, [workspace]);
+
   const createConversation = async () => {
     if (loadingList) return;
     setCreating(true);
-    setPageError('');
+    clearPageError();
     try {
       const result = await request<{ conversation: Conversation }>(
         '/conversations',
@@ -557,14 +612,22 @@ export function ConversationApp() {
       setConversations((current) => [result.conversation, ...current]);
       selectConversation(result.conversation.id);
     } catch (error) {
-      setPageError((error as Error).message);
+      showPageError((error as Error).message);
     } finally {
       setCreating(false);
     }
   };
 
   const retry = async () => {
-    setPageError('');
+    if (workspace === 'missions') {
+      try {
+        await refreshMissions();
+      } catch (error) {
+        showPageError((error as Error).message, 'missions');
+      }
+      return;
+    }
+    clearPageError();
     const generation = selectionGenerationRef.current;
     const uncertain = selectedId
       ? uncertainSubmissionsRef.current.get(selectedId)
@@ -624,7 +687,7 @@ export function ConversationApp() {
           setLoadingConversation(
             error instanceof HttpRequestError && error.status === 409,
           );
-          setPageError((error as Error).message);
+          showPageError((error as Error).message);
         }
       } finally {
         setSubmittingIds((current) =>
@@ -649,7 +712,7 @@ export function ConversationApp() {
     } catch (error) {
       if (selectedIdRef.current === selectedId) {
         if (selectedId) setLoadingConversation(false);
-        setPageError((error as Error).message);
+        showPageError((error as Error).message);
       }
     }
   };
@@ -677,7 +740,7 @@ export function ConversationApp() {
     });
     setSubmittingIds((current) => [...current, conversationId]);
     let accepted = false;
-    setPageError('');
+    clearPageError();
     try {
       const result = await request<{ turn: Turn }>(
         `/conversations/${conversationId}/messages`,
@@ -770,7 +833,7 @@ export function ConversationApp() {
         selectionGenerationRef.current === generation
       ) {
         if (accepted) setLoadingConversation(true);
-        setPageError((error as Error).message);
+        showPageError((error as Error).message);
       }
     } finally {
       setSubmittingIds((current) =>
@@ -802,7 +865,20 @@ export function ConversationApp() {
             <span>AI workspace</span>
           </div>
         </div>
-        <button
+        <div className="workspace-switch" aria-label="Workspace views">
+          <button type="button" className={workspace === 'conversation' ? 'active' : ''}
+            aria-pressed={workspace === 'conversation'} onClick={() => setWorkspace('conversation')}>
+            Conversations
+          </button>
+          <button type="button" className={workspace === 'missions' ? 'active' : ''}
+            aria-pressed={workspace === 'missions'} onClick={() => {
+              setWorkspace('missions');
+              void refreshMissions().catch((error: Error) => showPageError(error.message, 'missions'));
+            }}>
+            Missions <span>{missions.length}</span>
+          </button>
+        </div>
+        {workspace === 'conversation' && <button
           className="new-chat"
           type="button"
           onClick={createConversation}
@@ -810,7 +886,8 @@ export function ConversationApp() {
         >
           <span aria-hidden="true">＋</span>
           {creating ? 'Creating…' : 'New conversation'}
-        </button>
+        </button>}
+        {workspace === 'conversation' && <>
         <div className="sidebar-heading">
           YOUR CONVERSATIONS <span>{conversations.length}</span>
         </div>
@@ -851,9 +928,10 @@ export function ConversationApp() {
             </p>
           )}
         </nav>
+        </>}
         <div className="sidebar-footer">
           <span className="online-dot" /> Local workspace{' '}
-          <span className="footer-version">PHASE 2</span>
+          <span className="footer-version">PHASE 3</span>
         </div>
       </aside>
 
@@ -889,16 +967,19 @@ export function ConversationApp() {
           </div>
         </header>
 
-        {pageError && (
+        {(workspace === 'missions' ? missionError : conversationError) && (
           <div className="error-banner" role="alert">
-            <span>{pageError}</span>
+            <span>{workspace === 'missions' ? missionError : conversationError}</span>
             <button type="button" onClick={retry}>
               Try again
             </button>
           </div>
         )}
 
-        {!selectedId ? (
+        {workspace === 'missions' ? (
+          <MissionWorkspace missions={missions} selectedId={selectedMissionId}
+            onSelect={setSelectedMissionId} onRefresh={() => refreshMissions().catch((error: Error) => showPageError(error.message, 'missions'))} />
+        ) : !selectedId ? (
           <section className="welcome-screen">
             <div className="welcome-icon">✳</div>
             <p className="eyebrow">YOUR AI WORKSPACE</p>
@@ -908,7 +989,7 @@ export function ConversationApp() {
               for your next idea.
             </h1>
             <p className="welcome-copy">
-              Start a conversation with your AI assistant. Your history stays
+              Start a conversation with your Product Owner. Your history stays
               here, ready whenever you return.
             </p>
             <button
@@ -979,9 +1060,11 @@ export function ConversationApp() {
             </section>
             <section
               className="message-scroll"
+              ref={transcriptRef}
               aria-label="Conversation messages"
               onScroll={(event) => {
                 const element = event.currentTarget;
+                transcriptScrollTopRef.current = element.scrollTop;
                 shouldAutoScrollRef.current =
                   element.scrollHeight - element.scrollTop - element.clientHeight < 80;
               }}
@@ -1021,7 +1104,7 @@ export function ConversationApp() {
                     <div className="message-content">
                       <div className="message-author">
                         {message.role === 'assistant'
-                          ? 'Factory assistant'
+                          ? 'Product Owner'
                           : 'You'}
                         {turnDetails && !terminal(turnDetails.status) && (
                           <StatusPill status={turnDetails.status} />
@@ -1105,7 +1188,7 @@ export function ConversationApp() {
                       }));
                   }}
                   placeholder={
-                    isActive ? 'Response in progress…' : 'Message Factory…'
+                    isActive ? 'Response in progress…' : 'Message the Product Owner…'
                   }
                   rows={1}
                   onKeyDown={(event) => {
@@ -1154,6 +1237,64 @@ export function ConversationApp() {
       </main>
     </div>
   );
+}
+
+function MissionWorkspace({
+  missions, selectedId, onSelect, onRefresh,
+}: {
+  missions: Mission[];
+  selectedId: string | null;
+  onSelect: (id: string) => void;
+  onRefresh: () => void;
+}) {
+  const selected = missions.find(({ id }) => id === selectedId);
+  return (
+    <section className="mission-workspace" aria-label="Mission workspace">
+      <header className="mission-heading">
+        <div>
+          <p className="eyebrow">ENGINEERING BRIEFS</p>
+          <h1>Missions</h1>
+          <p>Objectives understood by the Product Owner, preserved independently from chat.</p>
+        </div>
+        <button type="button" className="mission-refresh" onClick={onRefresh}>Refresh</button>
+      </header>
+      <div className="mission-layout">
+        <nav className="mission-list" aria-label="Mission overview">
+          <div className="mission-list-heading">ALL MISSIONS <span>{missions.length}</span></div>
+          {missions.map((mission) => (
+            <button key={mission.id} type="button"
+              className={`mission-card ${selectedId === mission.id ? 'selected' : ''}`}
+              aria-current={selectedId === mission.id ? 'page' : undefined}
+              onClick={() => onSelect(mission.id)}>
+              <span className={`mission-status status-${mission.status}`}>{mission.status === 'ready' ? 'Ready' : 'Defining'}</span>
+              <strong>{mission.title}</strong>
+              <small>{mission.objective}</small>
+            </button>
+          ))}
+          {!missions.length && <p className="mission-empty">No missions yet. Describe an objective in a conversation and the Product Owner can capture it here.</p>}
+        </nav>
+        {selected ? (
+          <article className="mission-detail" aria-label="Mission detail">
+            <div className="mission-detail-top">
+              <div><p className="eyebrow">MISSION DETAIL</p><h2>{selected.title}</h2></div>
+              <span className={`mission-status status-${selected.status}`}>{selected.status === 'ready' ? 'Ready for engineering' : 'Still defining'}</span>
+            </div>
+            <section><h3>Objective</h3><p>{selected.objective}</p></section>
+            <MissionList title="Requirements" items={selected.requirements} />
+            <MissionList title="Acceptance criteria" items={selected.acceptance_criteria} />
+            <MissionList title="Constraints" items={selected.constraints} />
+            <div className="mission-origin">Originating conversation <code>{selected.conversation_id}</code></div>
+          </article>
+        ) : (
+          <div className="mission-detail mission-detail-empty"><div className="empty-spark">✳</div><h2>Select a mission</h2><p>Mission objectives, requirements, acceptance criteria and status will appear here.</p></div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function MissionList({ title, items }: { title: string; items: string[] }) {
+  return <section className="mission-detail-section"><h3>{title}</h3>{items.length ? <ul>{items.map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}</ul> : <p className="mission-unspecified">Not specified</p>}</section>;
 }
 
 function conversationTitle(conversation: Conversation) {

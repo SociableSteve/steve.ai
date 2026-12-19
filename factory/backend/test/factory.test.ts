@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import type { AddressInfo } from 'node:net';
 import { FactoryDatabase } from '../src/database.ts';
-import { AgentExecutionError } from '../src/agent.ts';
+import { AgentExecutionError, createProductOwnerTools } from '../src/agent.ts';
 import type { AgentExecutor, AgentUsage, ChatMessage } from '../src/agent.ts';
 import { createApp, writeEvent } from '../src/app.ts';
 import { ConversationService } from '../src/service.ts';
@@ -777,4 +777,140 @@ test('startup recovery accurately marks an uncleanly interrupted SQLite turn', a
   const events = await eventsResponse.text();
   assert.match(events, /event: interrupted/);
   await app.close();
+});
+
+test('persists mission fields and stable identity, and supports draft refinement to ready', async () => {
+  const executor: AgentExecutor = { async run() { return completeUsage; } };
+  const databasePath = join(tempDirectory, 'missions.sqlite');
+  const service = new ConversationService({ databasePath, executor, model: 'test-model' });
+  const conversation = service.createConversation();
+  const draft = service.createMission(conversation.id, {
+    title: 'Improve onboarding',
+    objective: 'Help new users complete setup',
+    requirements: ['Keep the current account flow'],
+    constraints: ['Do not add a new dependency'],
+  });
+  assert.equal(draft.status, 'draft');
+  assert.equal(draft.conversation_id, conversation.id);
+  assert.deepEqual(draft.acceptance_criteria, []);
+  assert.throws(() => service.refineMission(draft.id, { status: 'ready' }), /acceptance criteria/);
+  assert.throws(() => service.refineMission(draft.id, {
+    acceptance_criteria: ['  ', '\t\n'], status: 'ready',
+  }), /acceptance criteria/);
+  assert.throws(() => service.createMission(conversation.id, {
+    title: 'Empty criteria', objective: 'Must not be marked ready',
+    acceptance_criteria: ['  '], status: 'ready',
+  }), /acceptance criteria/);
+  const refined = service.refineMission(draft.id, {
+    acceptance_criteria: ['A new user can complete setup without assistance'],
+    status: 'ready',
+  });
+  assert.equal(refined.id, draft.id);
+  assert.equal(refined.status, 'ready');
+  assert.equal(refined.title, draft.title);
+  assert.equal(refined.conversation_id, conversation.id);
+  assert.deepEqual(service.listMissions().map(({ id }) => id), [draft.id]);
+  await service.close();
+
+  const resumed = new ConversationService({ databasePath, executor, model: 'test-model' });
+  assert.deepEqual(resumed.getMission(draft.id), refined);
+  await resumed.close();
+});
+
+test('Product Owner SDK tools create, retrieve, list and refine persistent missions', async () => {
+  const executor: AgentExecutor = { async run() { return completeUsage; } };
+  const service = new ConversationService({
+    databasePath: join(tempDirectory, 'mission-tools.sqlite'), executor, model: 'test-model',
+  });
+  const conversation = service.createConversation();
+  try {
+    const tools = createProductOwnerTools(service, conversation.id);
+    const call = async (name: string, input: object = {}) => {
+      const selected = tools.find((item) => item.name === name)!;
+      const result = await selected.invoke({} as never, JSON.stringify(input));
+      return typeof result === 'string' ? JSON.parse(result) as unknown : result;
+    };
+    const created = await call('create_mission', {
+      title: 'Search', objective: 'Let users find items', requirements: ['Search titles'],
+    }) as { id: string; status: string; conversation_id: string };
+    assert.equal(created.status, 'draft');
+    assert.equal(created.conversation_id, conversation.id);
+    assert.equal((await call('get_mission', { mission_id: created.id }) as { id: string }).id, created.id);
+    assert.deepEqual((await call('list_missions') as { id: string }[]).map(({ id }) => id), [created.id]);
+    const updated = await call('refine_mission', {
+      mission_id: created.id,
+      objective: 'Let users quickly find items by title',
+      acceptance_criteria: ['Matching items are shown for a title query'],
+      status: 'ready',
+    }) as { id: string; objective: string; status: string };
+    assert.equal(updated.id, created.id);
+    assert.equal(updated.objective, 'Let users quickly find items by title');
+    assert.equal(updated.status, 'ready');
+  } finally {
+    await service.close();
+  }
+});
+
+test('mission state stays outside conversation history and tool scope follows the originating conversation', async () => {
+  const seen: { history: ChatMessage[]; conversationId: string }[] = [];
+  const executor: AgentExecutor = {
+    async run(history, _onDelta, _signal, context) {
+      assert.ok(context);
+      if (history.at(-1)?.content === 'Create a mission') {
+        context.missions.createMission(context.conversationId, {
+          title: 'Independent mission', objective: 'Persist outside conversation context',
+        });
+      }
+      seen.push({ history, conversationId: context.conversationId });
+      return completeUsage;
+    },
+  };
+  const { app, baseUrl } = await startApp(tempDirectory, executor, 'mission-isolation.sqlite');
+  try {
+    const firstId = await createConversation(baseUrl);
+    const secondId = await createConversation(baseUrl);
+    // Exercise mission operations through the context passed with each persisted turn.
+    await submit(baseUrl, firstId, 'Create a mission');
+    await submit(baseUrl, secondId, 'Separate conversation');
+    for (let count = 0; count < 100 && seen.length < 2; count++) await delay(10);
+    assert.deepEqual(seen.map(({ conversationId }) => conversationId).sort(), [firstId, secondId].sort());
+    assert.deepEqual(seen.find(({ conversationId }) => conversationId === firstId)?.history.map(({ role, content }) => ({ role, content })), [
+      { role: 'user', content: 'Create a mission' },
+    ]);
+    assert.deepEqual(seen.find(({ conversationId }) => conversationId === secondId)?.history.map(({ role, content }) => ({ role, content })), [
+      { role: 'user', content: 'Separate conversation' },
+    ]);
+    assert.equal(seen.find(({ conversationId }) => conversationId === secondId)?.history.some(({ content }) => content.includes('Independent mission')), false);
+  } finally {
+    await app.close();
+  }
+});
+
+
+test('mission list and detail endpoints expose stored mission briefs', async () => {
+  const service = new ConversationService({
+    databasePath: join(tempDirectory, 'mission-api.sqlite'),
+    executor: { async run() { return completeUsage; } },
+    model: 'test-model',
+  });
+  const app = createApp(service);
+  try {
+    const conversation = service.createConversation();
+    const mission = service.createMission(conversation.id, {
+      title: 'Improve reports',
+      objective: 'Make reports easier to scan',
+      acceptance_criteria: ['Key findings are visible at a glance'],
+      status: 'ready',
+    });
+    const listed = await app.inject({ method: 'GET', url: '/missions' });
+    assert.equal(listed.statusCode, 200);
+    assert.deepEqual(listed.json().missions.map(({ id }: { id: string }) => id), [mission.id]);
+    const retrieved = await app.inject({ method: 'GET', url: `/missions/${mission.id}` });
+    assert.equal(retrieved.statusCode, 200);
+    assert.equal(retrieved.json().mission.objective, mission.objective);
+    const missing = await app.inject({ method: 'GET', url: '/missions/unknown' });
+    assert.equal(missing.statusCode, 404);
+  } finally {
+    await app.close();
+  }
 });

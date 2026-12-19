@@ -934,7 +934,11 @@ describe('conversation workspace', () => {
     const user = userEvent.setup();
     render(<ConversationApp />);
     await screen.findByText('Hello');
-    const first = await waitFor(() => MockEventSource.instances[0]);
+    const first = await waitFor(() => {
+      const stream = MockEventSource.instances[0];
+      expect(stream).toBeDefined();
+      return stream!;
+    });
     await user.click(screen.getByRole('button', { name: 'New conversation' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Creation failed');
     await user.click(screen.getByRole('button', { name: 'Try again' }));
@@ -1033,7 +1037,11 @@ describe('conversation workspace', () => {
 
     render(<ConversationApp />);
     await screen.findByText('Partial');
-    const stream = await waitFor(() => MockEventSource.instances[0]);
+    const stream = await waitFor(() => {
+      const active = MockEventSource.instances[0];
+      expect(active).toBeDefined();
+      return active!;
+    });
     const transcript = screen.getByLabelText('Conversation messages');
     Object.defineProperties(transcript, {
       scrollHeight: { configurable: true, value: 800 },
@@ -1280,6 +1288,218 @@ describe('conversation workspace', () => {
     render(<ConversationApp />);
     await screen.findByText('Second');
     expect(screen.getAllByLabelText('Assistant is responding')).toHaveLength(1);
+  });
+
+  it('shows a mission overview and details while preserving the conversation workspace', async () => {
+    const mission = {
+      id: 'mission-1',
+      title: 'Saved search',
+      objective: 'Help people find relevant records quickly.',
+      requirements: ['Search by title'],
+      acceptance_criteria: ['Matching records appear for a title query'],
+      constraints: ['No new dependencies'],
+      status: 'ready',
+      conversation_id: 'conversation-a',
+      created_at: '2025-01-01',
+      updated_at: '2025-01-02',
+    };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith('/missions')) return jsonResponse({ missions: [mission] });
+      if (path.endsWith('/conversations')) return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages')) return jsonResponse({ messages: [] });
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({ usage: { turn_count: 0, models: [], usage_status: 'complete', totals } });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    await user.click(await screen.findByRole('button', { name: /Missions/ }));
+    expect(await screen.findByRole('heading', { name: 'Missions' })).toBeInTheDocument();
+    expect(screen.getByRole('navigation', { name: 'Mission overview' })).toHaveTextContent('Saved search');
+    expect(screen.getByRole('article', { name: 'Mission detail' })).toHaveTextContent('Help people find relevant records quickly.');
+    expect(screen.getByRole('article', { name: 'Mission detail' })).toHaveTextContent('Search by title');
+    expect(screen.getByRole('article', { name: 'Mission detail' })).toHaveTextContent('Matching records appear for a title query');
+    expect(screen.getByRole('article', { name: 'Mission detail' })).toHaveTextContent('Ready for engineering');
+    await user.click(screen.getByRole('button', { name: 'Conversations' }));
+    expect(await screen.findByLabelText('Conversation messages')).toBeInTheDocument();
+  });
+
+  it('ignores stale mission responses when refresh requests overlap', async () => {
+    const pending: ((response: Response) => void)[] = [];
+    const makeMission = (id: string, title: string) => ({
+      id, title, objective: `Objective for ${title}`, requirements: [],
+      acceptance_criteria: [], constraints: [], status: 'draft',
+      conversation_id: conversationA.id, created_at: '2025-01-01', updated_at: '2025-01-01',
+    });
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith('/missions'))
+        return new Promise<Response>((resolve) => pending.push(resolve));
+      if (path.endsWith('/conversations')) return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages')) return jsonResponse({ messages: [] });
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({ usage: { turn_count: 0, models: [], usage_status: 'complete', totals } });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await user.click(screen.getByRole('button', { name: /Missions/ }));
+    await waitFor(() => expect(pending).toHaveLength(2));
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(pending).toHaveLength(3));
+
+    await act(async () => pending[2](await jsonResponse({ missions: [makeMission('new', 'Newest result')] })));
+    expect(await screen.findByRole('heading', { name: 'Newest result' })).toBeInTheDocument();
+    await act(async () => {
+      pending[0](await jsonResponse({ missions: [makeMission('old-mount', 'Stale mount result')] }));
+      pending[1](await jsonResponse({ missions: [makeMission('old-switch', 'Stale switch result')] }));
+    });
+    expect(screen.getByRole('heading', { name: 'Newest result' })).toBeInTheDocument();
+    expect(screen.queryByText('Stale mount result')).not.toBeInTheDocument();
+    expect(screen.queryByText('Stale switch result')).not.toBeInTheDocument();
+  });
+
+  it('retries mission loading by refreshing missions and clears the error on success', async () => {
+    let missionReads = 0;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith('/missions')) {
+        missionReads += 1;
+        if (missionReads === 2) return jsonResponse({ error: 'Mission list unavailable' }, 503);
+        return jsonResponse({ missions: missionReads > 2 ? [{
+          id: 'recovered', title: 'Recovered mission', objective: 'Loaded after retry',
+          requirements: [], acceptance_criteria: [], constraints: [], status: 'draft',
+          conversation_id: conversationA.id, created_at: '2025-01-01', updated_at: '2025-01-01',
+        }] : [] });
+      }
+      if (path.endsWith('/conversations')) return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages')) return jsonResponse({ messages: [] });
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({ usage: { turn_count: 0, models: [], usage_status: 'complete', totals } });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    await waitFor(() => expect(missionReads).toBe(1));
+    await user.click(screen.getByRole('button', { name: /Missions/ }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Mission list unavailable');
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByRole('heading', { name: 'Recovered mission' })).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(missionReads).toBe(3);
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/conversations'))).toHaveLength(1);
+  });
+
+  it('keeps conversation recovery errors available across mission retries', async () => {
+    let missionReads = 0;
+    let messageReads = 0;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith('/missions')) {
+        missionReads += 1;
+        return missionReads === 2
+          ? jsonResponse({ error: 'Mission refresh failed' }, 503)
+          : jsonResponse({ missions: [] });
+      }
+      if (path.endsWith('/conversations')) return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages')) {
+        messageReads += 1;
+        return messageReads === 1
+          ? jsonResponse({ error: 'Conversation recovery failed' }, 503)
+          : jsonResponse({ messages: [], turns: [] });
+      }
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({ usage: { turn_count: 0, models: [], usage_status: 'complete', totals } });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    const input = await screen.findByRole('textbox', { name: 'Message the assistant' });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Conversation recovery failed');
+    expect(input).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: /Missions/ }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Mission refresh failed');
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(missionReads).toBe(3));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Conversations' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Conversation recovery failed');
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    const recoveredInput = screen.getByRole('textbox', { name: 'Message the assistant' });
+    await waitFor(() => expect(recoveredInput).toBeEnabled());
+    expect(messageReads).toBe(2);
+  });
+
+  it('scrolls to new response text after returning from Missions when following the response', async () => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith('/missions')) return jsonResponse({ missions: [] });
+      if (path.endsWith('/conversations')) return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages'))
+        return jsonResponse({
+          messages: [
+            userMessage(conversationA.id, activeTurn.id, 'Continue'),
+            assistantMessage(conversationA.id, activeTurn.id, 'Partial', 3),
+          ],
+        });
+      if (path.endsWith('/conversations/conversation-a/turns/turn-a'))
+        return jsonResponse({ turn: activeTurn });
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({ usage: { turn_count: 1, models: ['test-model'], usage_status: 'partial', totals } });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+    const scrollIntoView = vi.spyOn(Element.prototype, 'scrollIntoView');
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    await screen.findByText('Partial');
+    const stream = await waitFor(() => {
+      const active = MockEventSource.instances[0];
+      expect(active).toBeDefined();
+      return active!;
+    });
+    await user.click(screen.getByRole('button', { name: /Missions/ }));
+    await screen.findByRole('heading', { name: 'Missions' });
+    scrollIntoView.mockClear();
+    act(() => stream.emit('delta', { text: ' response' }, '4'));
+    expect(scrollIntoView).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: 'Conversations' }));
+    expect(await screen.findByText('Partial response')).toBeInTheDocument();
+    expect(scrollIntoView).toHaveBeenCalled();
+  });
+
+  it('restores the conversation transcript scroll position after switching workspaces', async () => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith('/missions')) return jsonResponse({ missions: [] });
+      if (path.endsWith('/conversations')) return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages')) return jsonResponse({ messages: [] });
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({ usage: { turn_count: 0, models: [], usage_status: 'complete', totals } });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    const transcript = await screen.findByLabelText('Conversation messages');
+    Object.defineProperties(transcript, {
+      scrollHeight: { configurable: true, value: 800 },
+      clientHeight: { configurable: true, value: 300 },
+      scrollTop: { configurable: true, writable: true, value: 137 },
+    });
+    fireEvent.scroll(transcript);
+    await user.click(screen.getByRole('button', { name: /Missions/ }));
+    await screen.findByRole('heading', { name: 'Missions' });
+    await user.click(screen.getByRole('button', { name: 'Conversations' }));
+    const restored = await screen.findByLabelText('Conversation messages');
+    expect(restored.scrollTop).toBe(137);
   });
 
   it('shows API failures and retries the conversation list', async () => {

@@ -55,6 +55,12 @@ export function createApp(service: ConversationService) {
 
   app.get('/conversations', async () => ({ conversations: service.listConversations() }));
 
+  app.get('/missions', async () => ({ missions: service.listMissions() }));
+
+  app.get<{ Params: { missionId: string } }>('/missions/:missionId', async (request) => ({
+    mission: service.getMission(request.params.missionId),
+  }));
+
   app.get<{ Params: { conversationId: string } }>('/conversations/:conversationId', async (request) => ({
     conversation: service.getConversation(request.params.conversationId),
   }));
