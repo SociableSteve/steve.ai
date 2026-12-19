@@ -4,12 +4,22 @@ export type EngineeringUsage = {
   requests: number; input_tokens: number; cached_input_tokens: number; output_tokens: number;
   reasoning_tokens: number; total_tokens: number; elapsed_ms: number; usage_status: 'complete' | 'partial';
 };
+export type EngineeringAttempt = {
+  attempt: number;
+  status: EngineeringStatus;
+  usage: EngineeringUsage;
+  verification: { command: string; exit_code: number; summary: string }[];
+  outcome: string;
+  completed_at: string | null;
+};
 export type EngineeringExecution = {
+  execution_id: string;
   mission_id: string;
   status: EngineeringStatus;
   progress: { at: string; message: string }[];
   usage: EngineeringUsage;
   verification: { command: string; exit_code: number; summary: string }[];
+  attempt_history: EngineeringAttempt[];
   repository_url: string | null;
   branch: string | null;
   worktree_path: string | null;
@@ -37,6 +47,8 @@ export type Mission = {
   created_at: string;
   updated_at: string;
   engineering_execution: EngineeringExecution | null;
+  engineering_executions: EngineeringExecution[];
+  engineering_usage: EngineeringUsage;
 };
 
 export type MissionInput = {
@@ -57,4 +69,5 @@ export interface MissionOperations {
   listMissions(): Mission[];
   refineMission(id: string, changes: MissionRefinement): Mission;
   commissionMission(id: string): EngineeringExecution;
+  remediateMission(id: string): EngineeringExecution;
 }

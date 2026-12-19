@@ -123,45 +123,93 @@ export class ConversationService implements MissionOperations {
       created_at: row.created_at,
       updated_at: row.updated_at,
       engineering_execution: this.getEngineeringExecution(id),
+      engineering_executions: this.getEngineeringExecutions(id),
+      engineering_usage: this.engineeringUsage(id),
     };
   }
 
   getEngineeringExecution(missionId: string): EngineeringExecution | null {
-    const row = this.database.connection.prepare('SELECT * FROM engineering_executions WHERE mission_id=?').get(missionId) as
-      { mission_id: string; status: EngineeringExecution['status']; progress_json: string; usage_json: string; verification_json: string;
+    const row = this.database.connection.prepare('SELECT * FROM engineering_executions WHERE mission_id=? ORDER BY rowid DESC LIMIT 1').get(missionId) as
+      { execution_id: string; mission_id: string; status: EngineeringExecution['status']; progress_json: string; usage_json: string; verification_json: string; attempts_json: string;
         repository_url: string | null; branch: string | null; worktree_path: string | null; commit_sha: string | null;
         pull_request_number: number | null; pull_request_url: string | null; pull_request_title: string | null; error: string | null;
         attempt: number; created_at: string; updated_at: string; started_at: string | null; completed_at: string | null } | undefined;
     if (!row) return null;
-    return { mission_id: row.mission_id, status: row.status,
+    return this.mapEngineeringExecution(row);
+  }
+
+  getEngineeringExecutions(missionId: string): EngineeringExecution[] {
+    return (this.database.connection.prepare('SELECT * FROM engineering_executions WHERE mission_id=? ORDER BY rowid').all(missionId) as
+      { execution_id: string; mission_id: string; status: EngineeringExecution['status']; progress_json: string; usage_json: string; verification_json: string; attempts_json: string;
+        repository_url: string | null; branch: string | null; worktree_path: string | null; commit_sha: string | null;
+        pull_request_number: number | null; pull_request_url: string | null; pull_request_title: string | null; error: string | null;
+        attempt: number; created_at: string; updated_at: string; started_at: string | null; completed_at: string | null }[])
+      .map((row) => this.mapEngineeringExecution(row));
+  }
+
+  private mapEngineeringExecution(row: { execution_id: string; mission_id: string; status: EngineeringExecution['status']; progress_json: string; usage_json: string; verification_json: string; attempts_json: string;
+    repository_url: string | null; branch: string | null; worktree_path: string | null; commit_sha: string | null;
+    pull_request_number: number | null; pull_request_url: string | null; pull_request_title: string | null; error: string | null;
+    attempt: number; created_at: string; updated_at: string; started_at: string | null; completed_at: string | null }): EngineeringExecution {
+    return { execution_id: row.execution_id, mission_id: row.mission_id, status: row.status,
       progress: JSON.parse(row.progress_json) as EngineeringExecution['progress'],
       usage: { ...emptyEngineeringUsage, ...JSON.parse(row.usage_json) as Partial<EngineeringUsage> },
       verification: JSON.parse(row.verification_json) as VerificationEvidence[], repository_url: row.repository_url,
+      attempt_history: JSON.parse(row.attempts_json) as EngineeringExecution['attempt_history'],
       branch: row.branch, worktree_path: row.worktree_path, commit_sha: row.commit_sha,
       pull_request_number: row.pull_request_number, pull_request_url: row.pull_request_url,
       pull_request_title: row.pull_request_title, error: row.error, attempt: row.attempt,
       created_at: row.created_at, updated_at: row.updated_at, started_at: row.started_at, completed_at: row.completed_at };
   }
 
+  private engineeringUsage(missionId: string): EngineeringUsage {
+    const totals = { ...emptyEngineeringUsage };
+    for (const execution of this.getEngineeringExecutions(missionId)) {
+      for (const key of ['requests', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens', 'elapsed_ms'] as const)
+        totals[key] += execution.usage[key];
+      if (execution.usage.usage_status === 'partial') totals.usage_status = 'partial';
+    }
+    return totals;
+  }
+
   commissionMission(id: string): EngineeringExecution {
+    return this.commissionEngineering(id, false);
+  }
+
+  remediateMission(id: string): EngineeringExecution {
+    return this.commissionEngineering(id, true);
+  }
+
+  private commissionEngineering(id: string, remediation: boolean): EngineeringExecution {
     if (this.stopping) throw new HttpError(503, 'Application is shutting down');
     if (!this.engineeringRepository || !this.engineeringExecutor)
       throw new HttpError(503, 'Engineering is not configured; set FACTORY_REPOSITORY_PATH and GitHub CLI authentication');
     const mission = this.getMission(id);
     if (mission.status !== 'ready') throw new HttpError(409, 'Only ready missions can be commissioned');
     const previous = this.getEngineeringExecution(id);
-    if (previous && !['failed', 'budget_exhausted'].includes(previous.status))
-      throw new HttpError(409, `Mission already has an engineering execution (${previous.status})`);
+    if (remediation && (!previous || previous.status !== 'completed' || !previous.pull_request_number))
+      throw new HttpError(409, 'Review remediation requires a completed execution with an existing pull request');
+    if (!remediation && previous && !['failed', 'budget_exhausted'].includes(previous.status))
+      throw new HttpError(409, `Mission already has an engineering execution (${previous.status}); use remediation for an existing pull request`);
     const timestamp = now();
-    const progress = [...(previous?.progress ?? []), { at: timestamp, message: previous ? 'Engineering execution resumed; preserving the existing worktree and usage.' : 'Mission commissioned for engineering.' }].slice(-100);
+    const executionId = remediation ? randomUUID() : previous?.execution_id ?? randomUUID();
+    const progress = remediation ? [{ at: timestamp, message: `Fresh review-remediation execution commissioned for pull request #${previous!.pull_request_number}.` }]
+      : [...(previous?.progress ?? []), { at: timestamp, message: previous ? 'Engineering execution resumed; preserving the existing worktree and usage.' : 'Mission commissioned for engineering.' }].slice(-100);
     this.database.connection.exec('BEGIN IMMEDIATE');
     try {
-      if (previous) {
-        this.database.connection.prepare("UPDATE engineering_executions SET status='queued', progress_json=?, error=NULL, attempt=attempt+1, updated_at=?, started_at=NULL, completed_at=NULL WHERE mission_id=? AND status IN ('failed','budget_exhausted')")
-          .run(JSON.stringify(progress), timestamp, id);
+      if (remediation) {
+        this.database.connection.prepare("INSERT INTO engineering_executions(execution_id,mission_id,status,progress_json,usage_json,verification_json,repository_url,branch,worktree_path,commit_sha,pull_request_number,pull_request_url,pull_request_title,attempt,created_at,updated_at) VALUES (?,?,'queued',?,?,?,?,?,?,?,?,?,?,1,?,?)")
+          .run(executionId, id, JSON.stringify(progress), JSON.stringify(emptyEngineeringUsage), '[]', previous!.repository_url, previous!.branch,
+            previous!.worktree_path, previous!.commit_sha, previous!.pull_request_number, previous!.pull_request_url, previous!.pull_request_title, timestamp, timestamp);
+      } else if (previous) {
+        const attemptHistory = [...previous.attempt_history, { attempt: previous.attempt, status: previous.status,
+          usage: previous.usage, verification: previous.verification, outcome: previous.error ?? previous.status,
+          completed_at: previous.completed_at }];
+        this.database.connection.prepare("UPDATE engineering_executions SET status='queued', progress_json=?, attempts_json=?, error=NULL, attempt=attempt+1, updated_at=?, started_at=NULL, completed_at=NULL WHERE execution_id=? AND status IN ('failed','budget_exhausted')")
+          .run(JSON.stringify(progress), JSON.stringify(attemptHistory), timestamp, executionId);
       } else {
-        this.database.connection.prepare("INSERT INTO engineering_executions(mission_id,status,progress_json,usage_json,verification_json,created_at,updated_at) VALUES (?,'queued',?,?,?, ?, ?)")
-          .run(id, JSON.stringify(progress), JSON.stringify(emptyEngineeringUsage), '[]', timestamp, timestamp);
+        this.database.connection.prepare("INSERT INTO engineering_executions(execution_id,mission_id,status,progress_json,usage_json,verification_json,attempt,created_at,updated_at) VALUES (?,?,'queued',?,?,?,1,?,?)")
+          .run(executionId, id, JSON.stringify(progress), JSON.stringify(emptyEngineeringUsage), '[]', timestamp, timestamp);
       }
       this.database.connection.exec('COMMIT');
     } catch (error) {
@@ -183,14 +231,14 @@ export class ConversationService implements MissionOperations {
   private pumpEngineering() {
     if (this.stopping || this.databaseClosed || !this.engineeringRepository || !this.engineeringExecutor) return;
     while (this.activeEngineering.size < this.maxConcurrentEngineering) {
-      const row = this.database.connection.prepare("SELECT mission_id FROM engineering_executions WHERE status='queued' ORDER BY created_at, mission_id LIMIT 1").get() as { mission_id: string } | undefined;
+      const row = this.database.connection.prepare("SELECT mission_id, execution_id FROM engineering_executions WHERE status='queued' ORDER BY created_at, rowid LIMIT 1").get() as { mission_id: string; execution_id: string } | undefined;
       if (!row) return;
       const controller = new AbortController();
       const task = Promise.resolve().then(() => this.executeEngineering(row.mission_id, controller.signal))
         .catch((error) => console.error('Unexpected engineering execution failure', error))
         .finally(() => { this.activeEngineering.delete(row.mission_id); this.scheduleEngineeringPump(); });
       this.activeEngineering.set(row.mission_id, { controller, task });
-      const started = this.database.connection.prepare("UPDATE engineering_executions SET status='preparing', started_at=?, updated_at=? WHERE mission_id=? AND status='queued'").run(now(), now(), row.mission_id);
+      const started = this.database.connection.prepare("UPDATE engineering_executions SET status='preparing', started_at=?, updated_at=? WHERE execution_id=? AND status='queued'").run(now(), now(), row.execution_id);
       if (started.changes !== 1) { controller.abort(); this.activeEngineering.delete(row.mission_id); continue; }
     }
   }
@@ -200,10 +248,10 @@ export class ConversationService implements MissionOperations {
     const row = this.getEngineeringExecution(missionId);
     if (!row) return;
     const next = { ...row, ...changes, updated_at: now() };
-    this.database.connection.prepare('UPDATE engineering_executions SET status=?,progress_json=?,usage_json=?,verification_json=?,repository_url=?,branch=?,worktree_path=?,commit_sha=?,pull_request_number=?,pull_request_url=?,pull_request_title=?,error=?,attempt=?,updated_at=?,started_at=?,completed_at=? WHERE mission_id=?')
+    this.database.connection.prepare('UPDATE engineering_executions SET status=?,progress_json=?,usage_json=?,verification_json=?,repository_url=?,branch=?,worktree_path=?,commit_sha=?,pull_request_number=?,pull_request_url=?,pull_request_title=?,error=?,attempt=?,updated_at=?,started_at=?,completed_at=? WHERE execution_id=?')
       .run(next.status, JSON.stringify(next.progress), JSON.stringify(next.usage), JSON.stringify(next.verification), next.repository_url,
         next.branch, next.worktree_path, next.commit_sha, next.pull_request_number, next.pull_request_url, next.pull_request_title,
-        next.error, next.attempt, next.updated_at, next.started_at, next.completed_at, missionId);
+        next.error, next.attempt, next.updated_at, next.started_at, next.completed_at, next.execution_id);
   }
 
   private addEngineeringProgress(missionId: string, message: string) {
@@ -223,7 +271,12 @@ export class ConversationService implements MissionOperations {
     signal.addEventListener('abort', abort, { once: true });
     try {
       const workspace = await repository.prepare(mission, { repositoryUrl: execution.repository_url ?? undefined,
-        branch: execution.branch ?? undefined, worktreePath: execution.worktree_path ?? undefined });
+        branch: execution.branch ?? undefined, worktreePath: execution.worktree_path ?? undefined,
+        pullRequestNumber: execution.pull_request_number ?? undefined, pullRequestUrl: execution.pull_request_url ?? undefined });
+      if (execution.pull_request_number) {
+        workspace.reviewFeedback = await repository.reviewFeedback(mission, workspace);
+        this.addEngineeringProgress(missionId, `Loaded outstanding review feedback for pull request #${execution.pull_request_number}.`);
+      }
       this.updateEngineering(missionId, { status: 'implementing', repository_url: workspace.repositoryUrl,
         branch: workspace.branch, worktree_path: workspace.worktreePath });
       this.addEngineeringProgress(missionId, `Prepared isolated worktree on ${workspace.branch}.`);

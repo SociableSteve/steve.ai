@@ -78,6 +78,12 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
       if (await realpath(actual) !== await realpath(worktreePath)) throw new Error('Existing worktree path does not match its Git root');
       const currentBranch = await git(worktreePath, ['branch', '--show-current']);
       if (currentBranch !== branch) throw new Error('Existing mission worktree is not on its assigned feature branch');
+      if (existing.pullRequestNumber) {
+        if (await git(worktreePath, ['status', '--porcelain']))
+          throw new Error('Cannot refresh the existing pull request worktree because it contains uncommitted changes');
+        await git(worktreePath, ['fetch', 'origin', `refs/heads/${branch}:refs/remotes/origin/${branch}`]);
+        await git(worktreePath, ['merge', '--ff-only', `origin/${branch}`]);
+      }
     } else {
       const branchExists = await git(repository, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]).then(() => true, () => false);
       await git(repository, ['worktree', 'add', ...(branchExists ? [] : ['-b', branch]), worktreePath,
@@ -87,7 +93,36 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     const currentBranch = await git(worktreePath, ['branch', '--show-current']);
     if (currentBranch === this.baseBranch || currentBranch !== branch)
       throw new Error('Engineering worktrees may only use their assigned feature branch');
-    return { repositoryUrl, repositoryPath: repository, worktreePath, branch, baseBranch: this.baseBranch };
+    return { repositoryUrl, repositoryPath: repository, worktreePath, branch, baseBranch: this.baseBranch,
+      pullRequestNumber: existing.pullRequestNumber, pullRequestUrl: existing.pullRequestUrl };
+  }
+
+  async reviewFeedback(_mission: Mission, workspace: EngineeringWorkspace) {
+    if (!workspace.pullRequestNumber) return '';
+    const repo = githubRepository(workspace.repositoryUrl);
+    const [owner, name] = repo.split('/');
+    const query = 'query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){' +
+      'pullRequest(number:$number){reviews(last:100){nodes{author{login}state body url submittedAt}}' +
+      'reviewThreads(first:100){nodes{isResolved path line comments(first:100){nodes{author{login}body url}}}}}}}';
+    const response = JSON.parse(await run('gh', ['api', 'graphql', '-F', `owner=${owner}`, '-F', `name=${name}`,
+      '-F', `number=${workspace.pullRequestNumber}`, '-f', `query=${query}`], workspace.worktreePath)) as {
+      data?: { repository?: { pullRequest?: {
+        reviews?: { nodes?: { author?: { login?: string }; state?: string; body?: string; url?: string; submittedAt?: string }[] };
+        reviewThreads?: { nodes?: { isResolved?: boolean; path?: string; line?: number; comments?: { nodes?: { author?: { login?: string }; body?: string; url?: string }[] } }[] };
+      } } } };
+    const pr = response.data?.repository?.pullRequest;
+    if (!pr) throw new Error(`Unable to retrieve review feedback for pull request #${workspace.pullRequestNumber}`);
+    const latestReview = [...(pr.reviews?.nodes ?? [])].sort((a, b) =>
+      Date.parse(b.submittedAt ?? '') - Date.parse(a.submittedAt ?? ''))[0];
+    const findings = [
+      ...(latestReview?.body?.trim() && ['CHANGES_REQUESTED', 'COMMENTED'].includes(latestReview.state ?? '')
+        ? [`Review (${latestReview.state}) by ${latestReview.author?.login ?? 'reviewer'}${latestReview.url ? ` — ${latestReview.url}` : ''}:\n${latestReview.body}`]
+        : []),
+      ...(pr.reviewThreads?.nodes ?? []).filter(({ isResolved }) => !isResolved).flatMap((thread) =>
+        (thread.comments?.nodes ?? []).map(({ author, body, url }) =>
+          `Unresolved inline feedback${thread.path ? ` on ${thread.path}${thread.line ? `:${thread.line}` : ''}` : ''} by ${author?.login ?? 'reviewer'}${url ? ` — ${url}` : ''}:\n${body}`)),
+    ];
+    return findings.length ? findings.join('\n\n').slice(0, 40_000) : 'No outstanding review findings were returned by GitHub.';
   }
 
   async publish(mission: Mission, workspace: EngineeringWorkspace, result: EngineeringResult,
@@ -114,22 +149,30 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     const repo = githubRepository(workspace.repositoryUrl);
     const prView = ['pr', 'view', workspace.branch, '--repo', repo, '--json', 'number,url,title'];
     let details: { number: number; url: string; title: string };
-    try {
-      details = JSON.parse(await run('gh', prView, workspace.worktreePath)) as typeof details;
-    } catch {
-      const verification = result.verification.map((item) => `- ${item.exit_code === 0 ? 'PASS' : 'FAIL'} \`${item.command}\`: ${item.summary}`).join('\n') || '- No verification commands recorded';
-      const body = [
-        `## Mission objective\n${mission.objective}`,
-        `## Requirements\n${mission.requirements.map((item) => `- ${item}`).join('\n') || '- None specified'}`,
-        `## Acceptance criteria\n${mission.acceptance_criteria.map((item) => `- ${item}`).join('\n')}`,
-        `## Constraints\n${mission.constraints.map((item) => `- ${item}`).join('\n') || '- None specified'}`,
-        `## Implementation\n${result.summary}`,
-        `## Verification\n${verification}`,
-        '> This pull request was prepared by the AI-native software factory. It has not been merged.',
-      ].join('\n\n');
-      await run('gh', ['pr', 'create', '--repo', repo, '--head', workspace.branch, '--base', workspace.baseBranch,
-        '--title', mission.title.slice(0, 240), '--body', body], workspace.worktreePath);
-      details = JSON.parse(await run('gh', prView, workspace.worktreePath)) as typeof details;
+    if (workspace.pullRequestNumber) {
+      const existing = JSON.parse(await run('gh', ['pr', 'view', String(workspace.pullRequestNumber), '--repo', repo,
+        '--json', 'number,url,title,headRefName,baseRefName'], workspace.worktreePath)) as typeof details & { headRefName: string; baseRefName: string };
+      if (existing.number !== workspace.pullRequestNumber || existing.headRefName !== workspace.branch || existing.baseRefName !== workspace.baseBranch)
+        throw new Error('Existing pull request does not target the assigned feature branch and base branch');
+      details = existing;
+    } else {
+      try {
+        details = JSON.parse(await run('gh', prView, workspace.worktreePath)) as typeof details;
+      } catch {
+        const verification = result.verification.map((item) => `- ${item.exit_code === 0 ? 'PASS' : 'FAIL'} \`${item.command}\`: ${item.summary}`).join('\n') || '- No verification commands recorded';
+        const body = [
+          `## Mission objective\n${mission.objective}`,
+          `## Requirements\n${mission.requirements.map((item) => `- ${item}`).join('\n') || '- None specified'}`,
+          `## Acceptance criteria\n${mission.acceptance_criteria.map((item) => `- ${item}`).join('\n')}`,
+          `## Constraints\n${mission.constraints.map((item) => `- ${item}`).join('\n') || '- None specified'}`,
+          `## Implementation\n${result.summary}`,
+          `## Verification\n${verification}`,
+          '> This pull request was prepared by the AI-native software factory. It has not been merged.',
+        ].join('\n\n');
+        await run('gh', ['pr', 'create', '--repo', repo, '--head', workspace.branch, '--base', workspace.baseBranch,
+          '--title', mission.title.slice(0, 240), '--body', body], workspace.worktreePath);
+        details = JSON.parse(await run('gh', prView, workspace.worktreePath)) as typeof details;
+      }
     }
     onUpdate({ pull_request_number: details.number, pull_request_url: details.url, pull_request_title: details.title });
     return { commitSha, pullRequestNumber: details.number, pullRequestUrl: details.url, pullRequestTitle: details.title };

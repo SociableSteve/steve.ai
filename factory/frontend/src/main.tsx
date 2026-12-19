@@ -6,6 +6,8 @@ import './styles.css';
 
 type Mission = {
   engineering_execution?: EngineeringExecution | null;
+  engineering_executions?: EngineeringExecution[];
+  engineering_usage?: Usage & { usage_status: 'complete' | 'partial' };
   id: string;
   title: string;
   objective: string;
@@ -18,11 +20,13 @@ type Mission = {
   updated_at: string;
 };
 type EngineeringExecution = {
+  execution_id: string;
   mission_id: string;
   status: 'queued' | 'preparing' | 'implementing' | 'verifying' | 'publishing' | 'completed' | 'failed' | 'budget_exhausted';
   progress: { at: string; message: string }[];
   usage: Usage & { requests: number; usage_status: 'complete' | 'partial' };
   verification: { command: string; exit_code: number; summary: string }[];
+  attempt_history: { attempt: number; status: EngineeringExecution['status']; usage: Usage; verification: { command: string; exit_code: number; summary: string }[]; outcome: string }[];
   repository_url: string | null;
   branch: string | null;
   worktree_path: string | null;
@@ -999,7 +1003,14 @@ export function ConversationApp() {
 
         {workspace === 'missions' ? (
           <MissionWorkspace missions={missions} selectedId={selectedMissionId}
-            onSelect={setSelectedMissionId} onRefresh={() => refreshMissions().catch((error: Error) => showPageError(error.message, 'missions'))} />
+            onSelect={setSelectedMissionId} onRefresh={() => refreshMissions().catch((error: Error) => showPageError(error.message, 'missions'))}
+            onRemediate={async (missionId) => {
+              try {
+                await request(`/missions/${missionId}/remediate`, { method: 'POST' });
+                await refreshMissions();
+                clearPageError('missions');
+              } catch (error) { showPageError((error as Error).message, 'missions'); }
+            }} />
         ) : !selectedId ? (
           <section className="welcome-screen">
             <div className="welcome-icon">✳</div>
@@ -1261,13 +1272,15 @@ export function ConversationApp() {
 }
 
 function MissionWorkspace({
-  missions, selectedId, onSelect, onRefresh,
+  missions, selectedId, onSelect, onRefresh, onRemediate,
 }: {
   missions: Mission[];
   selectedId: string | null;
   onSelect: (id: string) => void;
   onRefresh: () => void;
+  onRemediate: (missionId: string) => Promise<void>;
 }) {
+  const [remediating, setRemediating] = useState(false);
   const selected = missions.find(({ id }) => id === selectedId);
   useEffect(() => {
     if (!selected?.engineering_execution || ['completed', 'failed', 'budget_exhausted'].includes(selected.engineering_execution.status)) return;
@@ -1310,7 +1323,13 @@ function MissionWorkspace({
             <MissionList title="Requirements" items={selected.requirements} />
             <MissionList title="Acceptance criteria" items={selected.acceptance_criteria} />
             <MissionList title="Constraints" items={selected.constraints} />
-            <EngineeringDetails execution={selected.engineering_execution ?? null} />
+            <EngineeringDetails execution={selected.engineering_execution ?? null} history={selected.engineering_executions ?? []}
+              cumulativeUsage={selected.engineering_usage} />
+            {selected.engineering_execution?.status === 'completed' && selected.engineering_execution.pull_request_number &&
+              <button className="primary-button" type="button" disabled={remediating} onClick={async () => {
+                setRemediating(true);
+                try { await onRemediate(selected.id); } finally { setRemediating(false); }
+              }}>{remediating ? 'Starting remediation…' : 'Remediate review feedback'}</button>}
             <div className="mission-origin">Originating conversation <code>{selected.conversation_id}</code></div>
           </article>
         ) : (
@@ -1326,7 +1345,9 @@ function executionLabel(status: EngineeringExecution['status']) {
     publishing: 'Publishing', completed: 'PR open', failed: 'Failed · recoverable', budget_exhausted: 'Budget exhausted · recoverable' })[status];
 }
 
-function EngineeringDetails({ execution }: { execution: EngineeringExecution | null }) {
+function EngineeringDetails({ execution, history, cumulativeUsage }: {
+  execution: EngineeringExecution | null; history: EngineeringExecution[]; cumulativeUsage?: Usage & { usage_status: 'complete' | 'partial' };
+}) {
   if (!execution) return null;
   const active = !['completed', 'failed', 'budget_exhausted'].includes(execution.status);
   const usage = execution.usage;
@@ -1339,7 +1360,8 @@ function EngineeringDetails({ execution }: { execution: EngineeringExecution | n
       {execution.error && <p className="engineering-error" role="status">{execution.error}</p>}
       <dl className="engineering-meta">
         <div><dt>Attempt</dt><dd>{execution.attempt}</dd></div>
-        <div><dt>Model usage</dt><dd>{number(usage.total_tokens)} tokens · {usage.usage_status}</dd></div>
+        <div><dt>Execution usage</dt><dd>{number(usage.total_tokens)} tokens · {usage.usage_status}</dd></div>
+        {cumulativeUsage && <div><dt>Mission total</dt><dd>{number(cumulativeUsage.total_tokens)} tokens · {cumulativeUsage.usage_status}</dd></div>}
         <div><dt>Requests</dt><dd>{number(usage.requests)}</dd></div>
         <div><dt>Duration</dt><dd>{duration(usage.elapsed_ms)}</dd></div>
         {execution.branch && <div><dt>Feature branch</dt><dd><code>{execution.branch}</code></dd></div>}
@@ -1354,6 +1376,19 @@ function EngineeringDetails({ execution }: { execution: EngineeringExecution | n
       {execution.verification.length > 0 && <div className="engineering-progress"><h4>Verification evidence</h4><ul className="verification-list">
         {execution.verification.map((item, index) => <li key={`${item.command}-${index}`}><strong className={item.exit_code === 0 ? 'verification-pass' : 'verification-fail'}>{item.exit_code === 0 ? 'PASS' : `FAIL (${item.exit_code})`}</strong><code>{item.command}</code><p>{item.summary}</p></li>)}
       </ul></div>}
+      {(execution.attempt_history ?? []).length > 0 && <details className="engineering-progress"><summary>Earlier attempt evidence ({execution.attempt_history.length})</summary>
+        <ol>{(execution.attempt_history ?? []).map((attempt) => <li key={attempt.attempt}>
+          <strong>Attempt {attempt.attempt}: {executionLabel(attempt.status)}</strong> · {number(attempt.usage.total_tokens)} tokens · {attempt.outcome}
+          {attempt.verification.map((check, index) => <p key={`${attempt.attempt}-${index}`}>{check.exit_code === 0 ? 'PASS' : `FAIL (${check.exit_code})`} <code>{check.command}</code> — {check.summary}</p>)}
+        </li>)}</ol>
+      </details>}
+      {history.length > 1 && <details className="engineering-progress"><summary>Execution history ({history.length})</summary>
+        <ol>{history.slice(0, -1).map((item) => <li key={item.execution_id}>
+          <strong>Execution {item.attempt}: {executionLabel(item.status)}</strong> · {number(item.usage.total_tokens)} tokens · {item.verification.length} checks
+          {item.error && <p>{item.error}</p>}
+          {item.verification.map((check, index) => <p key={`${item.execution_id}-${index}`}>{check.exit_code === 0 ? 'PASS' : `FAIL (${check.exit_code})`} <code>{check.command}</code> — {check.summary}</p>)}
+        </li>)}</ol>
+      </details>}
     </section>
   );
 }

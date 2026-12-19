@@ -53,7 +53,8 @@ There is intentionally no authentication or CORS policy in this local applicatio
 | `GET /conversations/:conversationId/usage` | Retrieve aggregated per-conversation resource usage, models used, and completeness status. |
 | `GET /conversations/:conversationId/turns/:turnId/events` | Subscribe to turn events using Server-Sent Events. |
 | `GET /missions` | List persistent engineering missions, newest updated first. |
-| `GET /missions/:missionId` | Retrieve a mission by its stable UUID. |
+| `GET /missions/:missionId` | Retrieve a mission by its stable UUID, latest engineering execution, full execution history and cumulative engineering usage. |
+| `POST /missions/:missionId/remediate` | Commission a fresh review-remediation execution for a completed mission PR; returns `202 { execution }`. |
 
 SSE emits `queued`, `started`, `delta`, and one terminal `completed`, `failed` or
 `interrupted` event. Each event has a monotonically increasing, turn-local `id`;
@@ -111,15 +112,18 @@ call state and mission content are not appended to future conversation context.
 ## Autonomous engineering
 
 When repository configuration is present, the Product Owner can invoke the
-deterministic `commission_mission` tool for a ready mission. Commissioning needs
-no extra approval. A fresh engineering-agent run receives the authoritative
-mission brief (objective, requirements, acceptance criteria and constraints),
-the configured repository and its isolated worktree/branch details; it receives
-none of the Product Owner's conversation history. The agent investigates the
-repository, implements the mission using scoped read/write/patch and command
-tools, records verification evidence and calls `finish_engineering`. The
-platform—not the agent—prepares worktrees, commits, pushes and opens pull requests.
-It never merges or deploys.
+deterministic `commission_mission` tool for initial implementation and
+`remediate_mission` for explicitly requested review fixes. Each commission starts
+a fresh engineering-agent context with the authoritative mission brief and
+current worktree; Product Owner conversation history is never supplied. For
+remediation, the platform also supplies the existing PR reference and current
+outstanding review feedback. Review findings are read with platform-managed,
+read-only GitHub API operations; engineering tools do not expose `gh` or Git
+mutation commands. Agents inspect the repository, address valid findings, add
+regression coverage, verify changes and call `finish_engineering`. The platform
+prepares worktrees, commits and pushes changes to the same PR. Initial execution
+creates the PR; remediation is pinned to its existing PR/branch/worktree and
+cannot create another. Nothing merges or deploys.
 
 `FACTORY_REPOSITORY_PATH` must point to the root of the one authorized local
 GitHub checkout. Its `origin` must be a GitHub HTTPS or SSH remote, and the
@@ -135,24 +139,20 @@ Treat this as a trusted local service, not a security boundary for hostile
 repository build scripts.
 
 Engineering executions are scheduled independently of chat turns and browser
-connections, with configurable concurrency. SQLite persists lifecycle status,
-bounded progress history, incremental model usage, verification results,
-worktree/branch references, commit SHA and pull-request metadata against each
-mission. On restart or recoverable error, the existing branch and worktree are
-preserved. A later Product Owner turn can commission the same failed or
-budget-exhausted mission to resume there; completed and active missions cannot
-be commissioned again. Budget exhaustion and partial usage remain visible.
+connections, with configurable concurrency and a database-enforced limit of one
+active execution per mission. SQLite preserves each execution and prior failed
+attempt evidence (usage, verification, outcome) separately, plus mission-level
+cumulative usage. On restart or recoverable error, the existing branch and
+worktree are preserved. Failed or budget-exhausted attempts can resume there;
+a completed execution means changes were published for review, not that the
+mission was accepted or delivered. The Product Owner may commission further
+independent remediation executions while retaining the same mission and PR.
 `FACTORY_ENGINEERING_MODEL` is independent from `OPENAI_MODEL`, and the token
 budget and maximum concurrent executions can be configured as shown above.
 The token budget applies per attempt; cumulative usage remains attached to the
 mission, so a budget-exhausted execution can continue with a fresh attempt
 budget and its existing worktree.
 
-This phase does not add QA agents, automated review remediation, merging,
-deployment, webhooks, dynamic teams, or automatic model selection. The frontend
-mission view shows live execution progress, usage, verification evidence, and
-pull-request links. Tests cover mission commissioning, isolation, concurrency,
-failure/restart recovery, budgets, tool boundaries, and persisted execution
-state.
+This phase does not add automatic review detection, webhooks, autonomous merging, deployment, dynamic teams, or automatic model selection. Review remediation is explicitly commissioned by the Product Owner or from the mission view. The frontend shows live execution progress, per-execution and cumulative usage, attempt/execution history, verification evidence, and pull-request links. Tests cover initial implementation followed by review remediation, existing PR/worktree reuse, independent contexts, cumulative accounting, concurrency, recovery, budgets and tool boundaries.
 
 The React conversation frontend lives in [`../frontend/README.md`](../frontend/README.md).

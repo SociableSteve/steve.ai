@@ -29,8 +29,10 @@ function fakeRepository(root: string, calls: { prepared: Partial<EngineeringWork
       calls.prepared.push({ ...existing, worktreePath });
       return { repositoryUrl: 'https://github.com/example/project.git', repositoryPath: root,
         worktreePath,
-        branch: `factory/mission/${mission.id}`, baseBranch: 'main' };
+        branch: `factory/mission/${mission.id}`, baseBranch: 'main',
+        pullRequestNumber: existing.pullRequestNumber, pullRequestUrl: existing.pullRequestUrl };
     },
+    async reviewFeedback() { return 'No outstanding review findings.'; },
     async publish(mission, workspace) {
       assert.equal(workspace.branch, `factory/mission/${mission.id}`);
       assert.notEqual(workspace.branch, workspace.baseBranch);
@@ -146,6 +148,10 @@ test('failed executions retain incremental usage and resume on the same worktree
     const done = await waitFor(service, mission.id, ['completed']);
     assert.equal(done.attempt, 2);
     assert.equal(done.usage.total_tokens, 62);
+    assert.equal(done.attempt_history.length, 1);
+    assert.equal(done.attempt_history[0].status, 'failed');
+    assert.equal(done.attempt_history[0].verification[0].summary, 'Initial test failure');
+    assert.equal(done.attempt_history[0].outcome, 'temporary model interruption');
     assert.equal(calls.prepared.length, 2);
     assert.equal(calls.prepared[1].worktreePath, calls.prepared[0].worktreePath);
     assert.equal(done.verification[0].exit_code, 0);
@@ -262,12 +268,25 @@ test('GitHub repository operations create isolated mission worktrees without cha
     await mkdir(bin, { recursive: true });
     const marker = join(directory, 'mock-gh-pr-created');
     const gh = join(bin, 'gh');
-    await writeFile(gh, '#!/bin/sh\nif [ "$1 $2" = "pr view" ]; then\n  if [ -f "$TEST_GH_PR_FILE" ]; then echo \'{"number":42,"url":"https://github.com/example/repo/pull/42","title":"Mission PR"}\'; exit 0; fi\n  exit 1\nfi\nif [ "$1 $2" = "pr create" ]; then touch "$TEST_GH_PR_FILE"; exit 0; fi\nexit 2\n', 'utf8');
+    const ghScript = `#!/bin/sh
+if [ "$1 $2" = "pr view" ]; then
+  if [ "$3" = "42" ]; then printf '{"number":42,"url":"https://github.com/example/repo/pull/42","title":"Mission PR","headRefName":"%s","baseRefName":"main"}\n' "$TEST_GH_HEAD"; exit 0; fi
+  if [ -f "$TEST_GH_PR_FILE" ]; then echo '{"number":42,"url":"https://github.com/example/repo/pull/42","title":"Mission PR"}'; exit 0; fi
+  exit 1
+fi
+if [ "$1 $2" = "pr create" ]; then echo create >> "$TEST_GH_CREATE_COUNT"; touch "$TEST_GH_PR_FILE"; exit 0; fi
+exit 2
+`;
+    await writeFile(gh, ghScript, 'utf8');
     await chmod(gh, 0o755);
     const originalPath = process.env.PATH;
     const originalMarker = process.env.TEST_GH_PR_FILE;
+    const originalHead = process.env.TEST_GH_HEAD;
+    const originalCreateCount = process.env.TEST_GH_CREATE_COUNT;
     process.env.PATH = `${bin}${process.platform === 'win32' ? ';' : ':'}${originalPath ?? ''}`;
     process.env.TEST_GH_PR_FILE = marker;
+    process.env.TEST_GH_HEAD = first.branch;
+    process.env.TEST_GH_CREATE_COUNT = join(directory, 'mock-gh-create-count');
     try {
       const updates: Record<string, unknown>[] = [];
       const result = await operations.publish(firstMission, first,
@@ -279,9 +298,21 @@ test('GitHub repository operations create isolated mission worktrees without cha
       assert.equal(execFileSync('git', ['--git-dir', remote, 'show-ref', '--verify', `refs/heads/${first.branch}`], { encoding: 'utf8' }).split(' ')[0], result.commitSha);
       assert.equal(execFileSync('git', ['rev-parse', 'refs/heads/main'], { cwd: checkout, encoding: 'utf8' }).trim(),
         execFileSync('git', ['--git-dir', remote, 'rev-parse', 'refs/heads/main'], { encoding: 'utf8' }).trim());
+      const existingWorkspace = await operations.prepare(firstMission, { ...first, pullRequestNumber: 42,
+        pullRequestUrl: 'https://github.com/example/repo/pull/42' });
+      assert.equal(existingWorkspace.worktreePath, first.worktreePath);
+      assert.equal(existingWorkspace.branch, first.branch);
+      await writeFile(join(existingWorkspace.worktreePath, 'remediation.txt'), 'review fix\n', 'utf8');
+      const remediation = await operations.publish(firstMission, existingWorkspace,
+        { summary: 'Addressed review feedback.', verification: passed, finished: true });
+      assert.equal(remediation.pullRequestNumber, 42);
+      assert.equal(remediation.pullRequestUrl, result.pullRequestUrl);
+      assert.equal((await readFile(join(directory, 'mock-gh-create-count'), 'utf8')).trim(), 'create');
     } finally {
       if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath;
       if (originalMarker === undefined) delete process.env.TEST_GH_PR_FILE; else process.env.TEST_GH_PR_FILE = originalMarker;
+      if (originalHead === undefined) delete process.env.TEST_GH_HEAD; else process.env.TEST_GH_HEAD = originalHead;
+      if (originalCreateCount === undefined) delete process.env.TEST_GH_CREATE_COUNT; else process.env.TEST_GH_CREATE_COUNT = originalCreateCount;
     }
   } finally { await service.close(); }
 });

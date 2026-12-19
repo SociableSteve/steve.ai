@@ -61,6 +61,9 @@ export function createApp(service: ConversationService) {
     mission: service.getMission(request.params.missionId),
   }));
 
+  app.post<{ Params: { missionId: string } }>('/missions/:missionId/remediate', async (request, reply) =>
+    reply.code(202).send({ execution: service.remediateMission(request.params.missionId) }));
+
   app.get<{ Params: { conversationId: string } }>('/conversations/:conversationId', async (request) => ({
     conversation: service.getConversation(request.params.conversationId),
   }));

@@ -122,32 +122,43 @@ export class FactoryDatabase {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS missions_by_updated ON missions(updated_at DESC);
-      CREATE TABLE IF NOT EXISTS engineering_executions (
-        mission_id TEXT PRIMARY KEY REFERENCES missions(id) ON DELETE CASCADE,
-        status TEXT NOT NULL CHECK(status IN ('queued','preparing','implementing','verifying','publishing','completed','failed','budget_exhausted')),
-        progress_json TEXT NOT NULL DEFAULT '[]',
-        usage_json TEXT NOT NULL DEFAULT '{}',
-        verification_json TEXT NOT NULL DEFAULT '[]',
-        repository_url TEXT,
-        branch TEXT,
-        worktree_path TEXT,
-        commit_sha TEXT,
-        pull_request_number INTEGER,
-        pull_request_url TEXT,
-        pull_request_title TEXT,
-        error TEXT,
-        attempt INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        started_at TEXT,
-        completed_at TEXT
-      );
-      CREATE UNIQUE INDEX IF NOT EXISTS one_active_engineering_execution
-        ON engineering_executions(mission_id)
-        WHERE status IN ('queued','preparing','implementing','verifying','publishing');
-      CREATE INDEX IF NOT EXISTS engineering_executions_by_status
-        ON engineering_executions(status, created_at);
     `);
+    const executionColumns = this.connection.prepare('PRAGMA table_info(engineering_executions)').all() as { name: string }[];
+    if (executionColumns.length && !executionColumns.some(({ name }) => name === 'execution_id')) {
+      this.connection.exec('ALTER TABLE engineering_executions RENAME TO engineering_executions_legacy');
+    }
+    this.connection.exec(`
+      CREATE TABLE IF NOT EXISTS engineering_executions (
+        execution_id TEXT PRIMARY KEY,
+        mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+        status TEXT NOT NULL CHECK(status IN ('queued','preparing','implementing','verifying','publishing','completed','failed','budget_exhausted')),
+        progress_json TEXT NOT NULL DEFAULT '[]', usage_json TEXT NOT NULL DEFAULT '{}', verification_json TEXT NOT NULL DEFAULT '[]',
+        attempts_json TEXT NOT NULL DEFAULT '[]',
+        repository_url TEXT, branch TEXT, worktree_path TEXT, commit_sha TEXT, pull_request_number INTEGER,
+        pull_request_url TEXT, pull_request_title TEXT, error TEXT, attempt INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, started_at TEXT, completed_at TEXT
+      );
+    `);
+    if (executionColumns.length && !executionColumns.some(({ name }) => name === 'execution_id')) {
+      this.connection.exec(`
+        INSERT INTO engineering_executions(execution_id,mission_id,status,progress_json,usage_json,verification_json,
+          repository_url,branch,worktree_path,commit_sha,pull_request_number,pull_request_url,pull_request_title,error,
+          attempt,created_at,updated_at,started_at,completed_at)
+        SELECT 'legacy-' || mission_id,mission_id,status,progress_json,usage_json,verification_json,repository_url,branch,
+          worktree_path,commit_sha,pull_request_number,pull_request_url,pull_request_title,error,attempt,created_at,updated_at,started_at,completed_at
+        FROM engineering_executions_legacy;
+        DROP TABLE engineering_executions_legacy;
+      `);
+    }
+    this.connection.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS one_active_engineering_execution ON engineering_executions(mission_id)
+        WHERE status IN ('queued','preparing','implementing','verifying','publishing');
+      CREATE INDEX IF NOT EXISTS engineering_executions_by_status ON engineering_executions(status, created_at);
+      CREATE INDEX IF NOT EXISTS engineering_executions_by_mission ON engineering_executions(mission_id, created_at);
+    `);
+    const updatedExecutionColumns = this.connection.prepare('PRAGMA table_info(engineering_executions)').all() as { name: string }[];
+    if (!updatedExecutionColumns.some(({ name }) => name === 'attempts_json'))
+      this.connection.exec("ALTER TABLE engineering_executions ADD COLUMN attempts_json TEXT NOT NULL DEFAULT '[]'");
     try {
       this.connection.exec('ALTER TABLE application_owner ADD COLUMN process_start TEXT');
     } catch (error) {
@@ -226,13 +237,13 @@ export class FactoryDatabase {
 
   recoverEngineeringExecutions() {
     const timestamp = new Date().toISOString();
-    const rows = this.connection.prepare("SELECT mission_id, progress_json FROM engineering_executions WHERE status IN ('queued','preparing','implementing','verifying','publishing')")
-      .all() as { mission_id: string; progress_json: string }[];
+    const rows = this.connection.prepare("SELECT execution_id, progress_json FROM engineering_executions WHERE status IN ('queued','preparing','implementing','verifying','publishing')")
+      .all() as { execution_id: string; progress_json: string }[];
     for (const row of rows) {
       const progress = JSON.parse(row.progress_json) as { at: string; message: string }[];
       progress.push({ at: timestamp, message: 'Execution interrupted by a factory restart; repository work has been preserved for recovery.' });
-      this.connection.prepare("UPDATE engineering_executions SET status='failed',error='Factory restarted during engineering execution; safe to retry',progress_json=?,updated_at=?,completed_at=? WHERE mission_id=?")
-        .run(JSON.stringify(progress.slice(-100)), timestamp, timestamp, row.mission_id);
+      this.connection.prepare("UPDATE engineering_executions SET status='failed',error='Factory restarted during engineering execution; safe to retry',progress_json=?,updated_at=?,completed_at=? WHERE execution_id=?")
+        .run(JSON.stringify(progress.slice(-100)), timestamp, timestamp, row.execution_id);
     }
   }
 
