@@ -1100,7 +1100,11 @@ summary:focus-visible {
 .engineering-progress time { display: block; color: #777d8a; font-size: 9px; }
 .verification-list { list-style: none; padding: 0; }
 .verification-list li { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 5px 9px; padding: 8px; border-radius: 7px; background: #22242e; }
-.verification-list p { grid-column: 1 / -1; margin: 0; color: #9298a5; overflow-wrap: anywhere; }
+.verification-summary { margin: 0 0 8px; color: #aeb1bd; font-size: 10px; }
+.verification-list small { grid-column: 1 / -1; color: #858b9a; font-size: 9px; }
+.verification-toggle { grid-column: 1 / -1; justify-self: start; padding: 0; border: 0; color: #bda4ed; background: transparent; font: inherit; font-size: 10px; cursor: pointer; }
+.verification-toggle:hover { text-decoration: underline; }
+.verification-output { grid-column: 1 / -1; max-width: 100%; max-height: 360px; overflow: auto; margin: 0; padding: 10px; border: 1px solid #343744; border-radius: 6px; color: #c6c5ce; background: #171820; font: 10px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .verification-pass { color: #86d7ac; }
 .verification-fail, .engineering-error { color: #f0a0a8 !important; }
 .engineering-error { font-size: 11px !important; }
