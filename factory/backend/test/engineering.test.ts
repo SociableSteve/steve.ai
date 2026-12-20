@@ -170,11 +170,12 @@ function fakeRepository(root: string, calls: { prepared: Partial<EngineeringWork
         pullRequestNumber: existing.pullRequestNumber, pullRequestUrl: existing.pullRequestUrl };
     },
     async reviewFeedback() { return 'No outstanding review findings.'; },
-    async publish(mission, workspace) {
+    async publish(mission, workspace, result) {
       assert.equal(workspace.branch, `factory/mission/${mission.id}`);
       assert.notEqual(workspace.branch, workspace.baseBranch);
       return { commitSha: `commit-${mission.id.slice(0, 8)}`, pullRequestNumber: 42,
-        pullRequestUrl: `https://github.com/example/project/pull/42`, pullRequestTitle: mission.title };
+        pullRequestUrl: `https://github.com/example/project/pull/42`, pullRequestTitle: mission.title,
+        noChanges: result.noChangesJustified === true };
     },
   };
 }
@@ -411,6 +412,80 @@ test('a justified no-op remediation completes with a durable disposition and ver
   } finally { await service.close(); }
 });
 
+test('Product Owner can repeatedly recover failed PR remediation without losing history, usage, or workspace ownership', async () => {
+  const prepared: Partial<EngineeringWorkspace>[] = [];
+  const base = fakeRepository(directory, { prepared });
+  let publishAttempts = 0;
+  const repository: RepositoryOperations = {
+    ...base,
+    async prepare(mission, existing = {}, signal) {
+      const workspace = await base.prepare(mission, existing, signal);
+      return { ...workspace, pullRequestNumber: existing.pullRequestNumber, pullRequestUrl: existing.pullRequestUrl };
+    },
+    async publish(_mission, workspace, result) {
+      publishAttempts++;
+      if (publishAttempts > 1) {
+        assert.equal(workspace.pullRequestNumber, 42);
+        assert.equal(result.noChangesJustified, true);
+      }
+      if (publishAttempts === 2)
+        throw new Error('No-op disposition requires an unchanged candidate tree at the current existing pull-request head');
+      return { commitSha: `recovered-${publishAttempts}`, pullRequestNumber: 42,
+        pullRequestUrl: 'https://github.com/example/project/pull/42', pullRequestTitle: 'Existing PR', noChanges: false };
+    },
+  };
+  let run = 0;
+  const executor: EngineeringExecutor = { async run(_mission, _workspace, _progress, onUsage, onVerification) {
+    run++;
+    onUsage({ ...completeUsage, total_tokens: 10 });
+    onVerification(passed);
+    if (run === 3) throw new Error('simulated interrupted retry');
+    return { summary: run === 1 ? 'Initial implementation' : 'Reviewed the existing implementation; no further edits were needed.',
+      verification: passed, finished: true, noChangesJustified: run !== 1 };
+  } };
+  const service = makeService('repeated-remediation-recovery.sqlite', executor, repository);
+  try {
+    const mission = readyMission(service, 'Repeated remediation recovery');
+    service.commissionMission(mission.id);
+    const initial = await waitFor(service, mission.id, ['completed']);
+    assert.equal(initial.pull_request_number, 42);
+
+    const tools = createProductOwnerTools(service, mission.conversation_id);
+    const remediate = tools.find(({ name }) => name === 'remediate_mission')!;
+    const invoke = () => remediate.invoke({} as never, JSON.stringify({ mission_id: mission.id }));
+    const firstRetry = await invoke() as unknown as { execution_id: string; status: string };
+    assert.equal(firstRetry.status, 'queued');
+    const noOpRejected = await waitFor(service, mission.id, ['failed']);
+    assert.match(noOpRejected.error ?? '', /unchanged candidate tree/);
+
+    const secondRetry = await invoke() as unknown as { execution_id: string; status: string };
+    assert.equal(secondRetry.status, 'queued');
+    const interrupted = await waitFor(service, mission.id, ['failed']);
+    assert.match(interrupted.error ?? '', /simulated interrupted retry/);
+
+    const thirdRetry = await invoke() as unknown as { execution_id: string; status: string };
+    assert.equal(thirdRetry.status, 'queued');
+    const recovered = await waitFor(service, mission.id, ['completed']);
+    assert.equal(recovered.pull_request_number, 42);
+    assert.equal(recovered.pull_request_url, 'https://github.com/example/project/pull/42');
+    assert.equal(recovered.branch, initial.branch);
+    assert.equal(recovered.worktree_path, initial.worktree_path);
+    assert.equal(recovered.usage.total_tokens, 10);
+
+    const refreshed = service.getMission(mission.id);
+    assert.equal(refreshed.engineering_executions.length, 4);
+    assert.deepEqual(refreshed.engineering_executions.map(({ status }) => status),
+      ['completed', 'failed', 'failed', 'completed']);
+    assert.deepEqual(refreshed.engineering_executions.map(({ usage }) => usage.total_tokens), [10, 10, 10, 10]);
+    assert.equal(refreshed.engineering_usage.total_tokens, 40);
+    assert.ok(recovered.progress.some(({ message }) => message.includes('Previously implemented changes were verified and published')));
+    assert.equal(new Set(prepared.map(({ worktreePath }) => worktreePath)).size, 1);
+    assert.equal(new Set(refreshed.engineering_executions.map(({ branch }) => branch)).size, 1);
+    assert.equal(new Set(refreshed.engineering_executions.map(({ worktree_path }) => worktree_path)).size, 1);
+    assert.equal(publishAttempts, 3);
+  } finally { await service.close(); }
+});
+
 test('shutdown holds database ownership until cancelled publication drains', async () => {
   let started!: () => void;
   const entered = new Promise<void>((resolve) => { started = resolve; });
@@ -423,7 +498,7 @@ test('shutdown holds database ownership until cancelled publication drains', asy
       started();
       await cleanup;
       onUpdate?.({ commit_sha: 'late-update' });
-      return { commitSha: 'late-update', pullRequestNumber: 42, pullRequestUrl: 'late-url', pullRequestTitle: 'Late' };
+      return { commitSha: 'late-update', pullRequestNumber: 42, pullRequestUrl: 'late-url', pullRequestTitle: 'Late', noChanges: false };
     } };
   const executor: EngineeringExecutor = { async run() { return { summary: 'Verified', verification: passed, finished: true }; } };
   const service = makeService('shutdown-publication.sqlite', executor, repository);
@@ -763,12 +838,36 @@ exit 2
           verification: passed, finished: true, noChangesJustified: true },
         (reference) => noOpUpdates.push(reference));
       assert.equal(noOp.commitSha, recoveredRebase.commitSha);
+      assert.equal(noOp.noChanges, true);
       const noOpEvidence = noOpUpdates.filter((item) => item.verification).at(-1)?.verification as VerificationEvidence[];
       assert.equal(noOpEvidence[0].commit_sha, noOp.commitSha);
       assert.equal(localGit(['ls-remote', remote, `refs/heads/${first.branch}`]).split('\t')[0], noOp.commitSha);
       await assert.rejects(operations.publish(firstMission, recoveredConflict,
         { summary: 'An unsubstantiated no-op.', verification: passed, finished: true }), /produced no changes/i);
+      await writeFile(join(recoveredConflict.worktreePath, 'saved-remediation.txt'), 'already implemented but unpublished\n');
+      const recoveredUnpublished = await operations.publish(firstMission, recoveredConflict,
+        { summary: 'Verified and published the saved remediation.', verification: passed, finished: true, noChangesJustified: true });
+      assert.equal(recoveredUnpublished.noChanges, false);
+      assert.notEqual(recoveredUnpublished.commitSha, noOp.commitSha);
+      assert.equal(execFileSync('git', ['show', `${recoveredUnpublished.commitSha}:saved-remediation.txt`],
+        { cwd: checkout, encoding: 'utf8' }), 'already implemented but unpublished\n');
+      assert.equal(localGit(['ls-remote', remote, `refs/heads/${first.branch}`]).split('\t')[0], recoveredUnpublished.commitSha);
       assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: recoveredConflict.worktreePath, encoding: 'utf8' }).trim(), '');
+
+      // A prior execution may have committed its fix locally. The candidate
+      // then matches local HEAD, but still differs from the current PR tree.
+      await writeFile(join(recoveredConflict.worktreePath, 'committed-remediation.txt'), 'saved local commit\n');
+      localGit(['add', 'committed-remediation.txt']);
+      localGit(['-c', 'user.name=Factory Test', '-c', 'user.email=factory-test@example.com',
+        'commit', '-m', 'Save interrupted remediation']);
+      const savedCandidate = localGit(['rev-parse', 'HEAD']);
+      const recoveredCommitted = await operations.publish(firstMission, recoveredConflict,
+        { summary: 'Verify and publish the saved local remediation.', verification: passed, finished: true, noChangesJustified: true });
+      assert.equal(recoveredCommitted.commitSha, savedCandidate);
+      assert.equal(recoveredCommitted.noChanges, false);
+      assert.equal(localGit(['ls-remote', remote, `refs/heads/${first.branch}`]).split('\t')[0], savedCandidate);
+      assert.equal(execFileSync('git', ['show', `${savedCandidate}:committed-remediation.txt`],
+        { cwd: checkout, encoding: 'utf8' }), 'saved local commit\n');
     } finally {
       if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath;
       if (originalMarker === undefined) delete process.env.TEST_GH_PR_FILE; else process.env.TEST_GH_PR_FILE = originalMarker;

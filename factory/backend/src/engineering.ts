@@ -34,6 +34,7 @@ export type RepositoryOperations = {
   publish(mission: Mission, workspace: EngineeringWorkspace, result: EngineeringResult,
     onUpdate?: (references: Partial<EngineeringExecution>) => void, signal?: AbortSignal): Promise<{
     commitSha: string; pullRequestNumber: number; pullRequestUrl: string; pullRequestTitle: string;
+    noChanges: boolean;
   }>;
 };
 
@@ -202,13 +203,13 @@ export function verificationEvidence(argv: string[], result: Awaited<ReturnType<
 }
 
 export function usageFromRaw(raw: unknown, previous: AgentUsage): AgentUsage {
-  if (!raw || typeof raw !== 'object') return previous;
-  const event = raw as { response?: Record<string, unknown>; rawUsage?: Record<string, unknown> };
-  const response = event.response;
-  const usage = (event.rawUsage ?? response?.rawUsage ?? response?.usage) as Record<string, unknown> | undefined;
+  const event = asRecord(raw);
+  if (!event) return previous;
+  const response = asRecord(event.response);
+  const usage = asRecord(event.rawUsage) ?? asRecord(response?.rawUsage) ?? asRecord(response?.usage);
   if (!usage) return previous;
-  const inputDetails = usage.input_tokens_details as Record<string, unknown> | undefined;
-  const outputDetails = usage.output_tokens_details as Record<string, unknown> | undefined;
+  const inputDetails = asRecord(usage.input_tokens_details);
+  const outputDetails = asRecord(usage.output_tokens_details);
   const value = (name: string) => typeof usage[name] === 'number' ? usage[name] as number : 0;
   return {
     requests: previous.requests + 1,
@@ -220,6 +221,36 @@ export function usageFromRaw(raw: unknown, previous: AgentUsage): AgentUsage {
     elapsed_ms: Math.round(performance.now()),
     usage_status: 'partial',
   };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown> : undefined;
+}
+
+function streamedMessageText(value: unknown): string {
+  try {
+    const item = asRecord(value);
+    if (!item) return '';
+
+    // The installed Agents SDK's RunMessageOutputItem exposes `content` as a
+    // string getter; its rawItem contains the provider's content-part array.
+    const content = item.content;
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) return textFromContentParts(content);
+
+    const rawItem = asRecord(item.rawItem);
+    return Array.isArray(rawItem?.content) ? textFromContentParts(rawItem.content) : '';
+  } catch {
+    return '';
+  }
+}
+
+function textFromContentParts(parts: unknown[]): string {
+  return parts.flatMap((part) => {
+    const contentPart = asRecord(part);
+    return typeof contentPart?.text === 'string' ? [contentPart.text] : [];
+  }).join('');
 }
 
 function detailTotal(values: unknown[], key: string): number {
@@ -295,20 +326,22 @@ ${workspace.pullRequestNumber ? `\nEXISTING PULL REQUEST\nNumber: #${workspace.p
     let summary = '';
     try {
       for await (const event of result) {
-        if (event.type === 'raw_model_stream_event' && (event.data as { type?: string }).type === 'response_done') {
-          const data = event.data as { response?: unknown };
-          usage = usageFromRaw(data.response ?? event.data, usage);
-          onUsage({ ...usage, elapsed_ms: Math.round(performance.now() - started) });
+        if (event.type === 'raw_model_stream_event') {
+          const data = asRecord(event.data);
+          if (data?.type === 'response_done') {
+            usage = usageFromRaw(data.response ?? event.data, usage);
+            onUsage({ ...usage, elapsed_ms: Math.round(performance.now() - started) });
+          }
         }
         if (event.type === 'run_item_stream_event' && event.name === 'message_output_created') {
-          const item = event.item as { content?: { text?: string }[] };
-          const text = item.content?.map(({ text }) => text ?? '').join('');
+          const text = streamedMessageText(event.item);
           if (text) summary = text;
         }
       }
       await result.completed;
-      const responses = result.rawResponses as { rawUsage?: Record<string, unknown> }[];
+      const responses = result.rawResponses;
       const complete = responses.length > 0 && responses.every(({ rawUsage }) => rawUsage &&
+        !Array.isArray(rawUsage) && typeof rawUsage === 'object' &&
         typeof rawUsage.input_tokens === 'number' && typeof rawUsage.output_tokens === 'number' &&
         typeof rawUsage.total_tokens === 'number' && hasNumericDetail(rawUsage.input_tokens_details, 'cached_tokens') &&
         hasNumericDetail(rawUsage.output_tokens_details, 'reasoning_tokens'));
@@ -332,3 +365,4 @@ export function isPathInside(root: string, candidate: string) {
   const rel = relative(resolve(root), resolve(candidate));
   return rel === '' || (!rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) && rel !== '..' && !isAbsolute(rel));
 }
+export { streamedMessageText };

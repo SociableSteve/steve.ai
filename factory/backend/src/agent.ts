@@ -45,7 +45,7 @@ export function createProductOwnerTools(missions: MissionOperations, conversatio
     }),
     tool({
       name: 'remediate_mission',
-      description: 'Commission a fresh review-remediation execution for a mission whose implementation already opened a pull request. The platform supplies outstanding GitHub review findings and publishes verified changes to the same PR, branch and worktree.',
+      description: 'Commission or safely recommission review remediation for a mission with an existing pull request. Completed, failed, and interrupted attempts retain their history, usage, PR, branch, and worktree; the platform supplies outstanding GitHub review findings and publishes verified changes to the same PR.',
       parameters: z.object({ mission_id: z.string().uuid() }),
       execute: async ({ mission_id }) => missions.remediateMission(mission_id),
     }),
