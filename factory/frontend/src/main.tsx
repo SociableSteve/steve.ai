@@ -1360,9 +1360,29 @@ function executionLabel(status: EngineeringExecution['status']) {
 function EngineeringDetails({ execution, history, cumulativeUsage }: {
   execution: EngineeringExecution | null; history: EngineeringExecution[]; cumulativeUsage?: Usage & { usage_status: 'complete' | 'partial' };
 }) {
+  const [expandedVerification, setExpandedVerification] = useState<Record<string, boolean>>({});
   if (!execution) return null;
   const active = !['completed', 'failed', 'budget_exhausted'].includes(execution.status);
   const usage = execution.usage;
+  const renderVerificationResults = (results: { command: string; exit_code: number; summary: string; commit_sha?: string }[], group: string) => {
+    const commandOccurrences = new Map<string, number>();
+    return <ul className="verification-list">{results.map((item) => {
+      const occurrence = commandOccurrences.get(item.command) ?? 0;
+      commandOccurrences.set(item.command, occurrence + 1);
+      const resultId = `${execution.execution_id}:${group}:${item.command}:${occurrence}`;
+      const expanded = Boolean(expandedVerification[resultId]);
+      return <li key={resultId}>
+        <strong className={item.exit_code === 0 ? 'verification-pass' : 'verification-fail'}>{item.exit_code === 0 ? 'PASS' : `FAIL (${item.exit_code})`}</strong>
+        <code>{item.command}</code>
+        {item.commit_sha && <small>Candidate {item.commit_sha.slice(0, 12)}</small>}
+        <button type="button" className="verification-toggle" aria-expanded={expanded}
+          aria-label={`${expanded ? 'Hide' : 'Show'} output for ${item.command}`} onClick={() => setExpandedVerification((current) => ({ ...current, [resultId]: !current[resultId] }))}>
+          {expanded ? 'Hide output' : 'Show output'}
+        </button>
+        {expanded && <pre className="verification-output">{removeAnsiEscapeCodes(item.summary)}</pre>}
+      </li>;
+    })}</ul>;
+  };
   return (
     <section className="engineering-details" aria-label="Engineering execution">
       <div className="engineering-heading">
@@ -1386,24 +1406,33 @@ function EngineeringDetails({ execution, history, cumulativeUsage }: {
       {execution.progress.length > 0 && <div className="engineering-progress"><h4>Progress</h4><ol>
         {execution.progress.slice(-8).map((item, index) => <li key={`${item.at}-${index}`}><span>{item.message}</span><time>{new Date(item.at).toLocaleTimeString()}</time></li>)}
       </ol></div>}
-      {execution.verification.length > 0 && <div className="engineering-progress"><h4>Verification evidence</h4><ul className="verification-list">
-        {execution.verification.map((item, index) => <li key={`${item.command}-${index}`}><strong className={item.exit_code === 0 ? 'verification-pass' : 'verification-fail'}>{item.exit_code === 0 ? 'PASS' : `FAIL (${item.exit_code})`}</strong><code>{item.command}</code>{item.commit_sha && <small>Candidate {item.commit_sha.slice(0, 12)}</small>}<p>{item.summary}</p></li>)}
-      </ul></div>}
+      {execution.verification.length > 0 && (() => {
+        const passed = execution.verification.filter(({ exit_code }) => exit_code === 0).length;
+        const failed = execution.verification.length - passed;
+        return <div className="engineering-progress"><h4>Verification evidence</h4>
+          <p className="verification-summary">{execution.verification.length} {execution.verification.length === 1 ? 'check' : 'checks'} · {passed} passed · {failed} failed</p>
+          {renderVerificationResults(execution.verification, 'current')}
+        </div>;
+      })()}
       {(execution.attempt_history ?? []).length > 0 && <details className="engineering-progress"><summary>Earlier attempt evidence ({execution.attempt_history.length})</summary>
         <ol>{(execution.attempt_history ?? []).map((attempt) => <li key={attempt.attempt}>
           <strong>Attempt {attempt.attempt}: {executionLabel(attempt.status)}</strong>{attempt.model && ` · ${attempt.model}`} · {number(attempt.usage.total_tokens)} tokens · {attempt.outcome}
-          {attempt.verification.map((check, index) => <p key={`${attempt.attempt}-${index}`}>{check.exit_code === 0 ? 'PASS' : `FAIL (${check.exit_code})`} <code>{check.command}</code> — {check.summary}</p>)}
+          {attempt.verification.length > 0 && renderVerificationResults(attempt.verification, `attempt-${attempt.attempt}`)}
         </li>)}</ol>
       </details>}
       {history.length > 1 && <details className="engineering-progress"><summary>Execution history ({history.length})</summary>
         <ol>{history.slice(0, -1).map((item) => <li key={item.execution_id}>
           <strong>Execution {item.execution_id.slice(0, 8)}: {executionLabel(item.status)}</strong>{item.model && ` · ${item.model}`} · {number(item.usage.total_tokens)} tokens · {item.verification.length} checks
           {item.error && <p>{item.error}</p>}
-          {item.verification.map((check, index) => <p key={`${item.execution_id}-${index}`}>{check.exit_code === 0 ? 'PASS' : `FAIL (${check.exit_code})`} <code>{check.command}</code> — {check.summary}</p>)}
+          {item.verification.length > 0 && renderVerificationResults(item.verification, `history-${item.execution_id}`)}
         </li>)}</ol>
       </details>}
     </section>
   );
+}
+
+function removeAnsiEscapeCodes(value: string) {
+  return value.replace(/\u001B(?:\][\s\S]*?(?:\u0007|\u001B\\|\u009C)|[\^PX_][\s\S]*?(?:\u001B\\|\u009C)|\[[0-?]*[ -/]*[@-~]|[ -/]*[\x30-\x7E])|\u009D[\s\S]*?(?:\u0007|\u009C|\u001B\\)|[\u0090\u0098\u009E\u009F][\s\S]*?(?:\u009C|\u001B\\)|\u009B[0-?]*[ -/]*[@-~]/g, '');
 }
 
 function MissionList({ title, items }: { title: string; items: string[] }) {

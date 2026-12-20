@@ -1303,9 +1303,12 @@ describe('conversation workspace', () => {
       created_at: '2025-01-01',
       updated_at: '2025-01-02',
       engineering_execution: {
-        mission_id: 'mission-1', status: 'completed', progress: [{ at: '2025-01-02', message: 'Implementation complete' }],
+        execution_id: 'execution-1', mission_id: 'mission-1', status: 'completed', progress: [{ at: '2025-01-02', message: 'Implementation complete' }],
         usage: { ...totals, requests: 2, usage_status: 'complete' }, model: 'engineering-model-1',
-        verification: [{ command: 'npm test', exit_code: 0, summary: '32 tests passed', commit_sha: '0123456789abcdef' }],
+        verification: [
+          { command: 'npm test', exit_code: 0, summary: '\u001b[32m\u001b(B32 tests passed\u001b)0\u001b[0m\u009d8;;https://example.test\u009c\u001b[0m\n  32 passed', commit_sha: '0123456789abcdef' },
+          { command: 'npm run build', exit_code: 1, summary: 'Build failed' },
+        ],
         repository_url: 'https://github.com/example/repo', branch: 'factory/mission/mission-1',
         worktree_path: '/tmp/worktree', commit_sha: '0123456789abcdef', pull_request_number: 42,
         pull_request_url: 'https://github.com/example/repo/pull/42', pull_request_title: 'Implement search',
@@ -1337,7 +1340,30 @@ describe('conversation workspace', () => {
     expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('engineering-model-1');
     expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('Candidate 0123456789ab');
     expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('Implementation complete');
-    expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('32 tests passed');
+    const execution = screen.getByRole('region', { name: 'Engineering execution' });
+    expect(execution).toHaveTextContent('2 checks · 1 passed · 1 failed');
+    expect(execution).toHaveTextContent('npm test');
+    expect(execution).toHaveTextContent('FAIL (1)');
+    expect(execution).not.toHaveTextContent('32 tests passed');
+    const outputToggles = screen.getAllByRole('button', { name: /Show output/ });
+    expect(outputToggles).toHaveLength(2);
+    await user.click(outputToggles[0]);
+    const testOutput = screen.getByText((_, element) => element?.tagName === 'PRE' && element.textContent?.includes('32 tests passed') === true);
+    expect(testOutput.textContent).toBe('32 tests passed\n  32 passed');
+    expect(testOutput.tagName).toBe('PRE');
+    expect(testOutput).toHaveClass('verification-output');
+    await user.click(screen.getByRole('button', { name: /Show output/ }));
+    expect(screen.getByText('Build failed')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: /Hide output/ })).toHaveLength(2);
+    await user.click(screen.getByRole('button', { name: 'Hide output for npm run build' }));
+    expect(screen.getByRole('button', { name: 'Show output for npm run build' })).toHaveAttribute('aria-expanded', 'false');
+    mission.engineering_execution.verification.push({ command: 'npm run lint', exit_code: 0, summary: 'Lint passed' });
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByText('3 checks · 2 passed · 1 failed')).toBeInTheDocument();
+    const refreshedOutputs = screen.getAllByText((_, element) => element?.tagName === 'PRE');
+    expect(refreshedOutputs.map(({ textContent }) => textContent)).toEqual(['32 tests passed\n  32 passed']);
+    expect(screen.getByRole('button', { name: 'Show output for npm run build' })).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByRole('button', { name: 'Show output for npm run lint' })).toHaveAttribute('aria-expanded', 'false');
     expect(screen.getByRole('link', { name: /Pull request #42/ })).toHaveAttribute('href', 'https://github.com/example/repo/pull/42');
     await user.click(screen.getByRole('button', { name: 'Conversations' }));
     expect(await screen.findByLabelText('Conversation messages')).toBeInTheDocument();
