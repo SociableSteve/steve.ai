@@ -852,6 +852,20 @@ exit 2
         { cwd: checkout, encoding: 'utf8' }), 'already implemented but unpublished\n');
       assert.equal(localGit(['ls-remote', remote, `refs/heads/${first.branch}`]).split('\t')[0], recoveredUnpublished.commitSha);
       assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: recoveredConflict.worktreePath, encoding: 'utf8' }).trim(), '');
+
+      // A prior execution may have committed its fix locally. The candidate
+      // then matches local HEAD, but still differs from the current PR tree.
+      await writeFile(join(recoveredConflict.worktreePath, 'committed-remediation.txt'), 'saved local commit\n');
+      localGit(['add', 'committed-remediation.txt']);
+      localGit(['commit', '-m', 'Save interrupted remediation']);
+      const savedCandidate = localGit(['rev-parse', 'HEAD']);
+      const recoveredCommitted = await operations.publish(firstMission, recoveredConflict,
+        { summary: 'Verify and publish the saved local remediation.', verification: passed, finished: true, noChangesJustified: true });
+      assert.equal(recoveredCommitted.commitSha, savedCandidate);
+      assert.equal(recoveredCommitted.noChanges, false);
+      assert.equal(localGit(['ls-remote', remote, `refs/heads/${first.branch}`]).split('\t')[0], savedCandidate);
+      assert.equal(execFileSync('git', ['show', `${savedCandidate}:committed-remediation.txt`],
+        { cwd: checkout, encoding: 'utf8' }), 'saved local commit\n');
     } finally {
       if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath;
       if (originalMarker === undefined) delete process.env.TEST_GH_PR_FILE; else process.env.TEST_GH_PR_FILE = originalMarker;
