@@ -347,7 +347,7 @@ export class ConversationService implements MissionOperations {
       this.updateEngineering(missionId, { status: 'completed', commit_sha: published.commitSha,
         pull_request_number: published.pullRequestNumber, pull_request_url: published.pullRequestUrl,
         pull_request_title: published.pullRequestTitle, error: null, completed_at: now() });
-      if (published.noChanges ?? result.noChangesJustified)
+      if (published.noChanges)
         this.addEngineeringProgress(missionId, `No-op remediation completed: no code changes were justified. ${result.summary}`);
       else if (result.noChangesJustified)
         this.addEngineeringProgress(missionId, `Previously implemented changes were verified and published to the existing pull request. ${result.summary}`);

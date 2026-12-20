@@ -170,11 +170,12 @@ function fakeRepository(root: string, calls: { prepared: Partial<EngineeringWork
         pullRequestNumber: existing.pullRequestNumber, pullRequestUrl: existing.pullRequestUrl };
     },
     async reviewFeedback() { return 'No outstanding review findings.'; },
-    async publish(mission, workspace) {
+    async publish(mission, workspace, result) {
       assert.equal(workspace.branch, `factory/mission/${mission.id}`);
       assert.notEqual(workspace.branch, workspace.baseBranch);
       return { commitSha: `commit-${mission.id.slice(0, 8)}`, pullRequestNumber: 42,
-        pullRequestUrl: `https://github.com/example/project/pull/42`, pullRequestTitle: mission.title };
+        pullRequestUrl: `https://github.com/example/project/pull/42`, pullRequestTitle: mission.title,
+        noChanges: result.noChangesJustified === true };
     },
   };
 }
@@ -497,7 +498,7 @@ test('shutdown holds database ownership until cancelled publication drains', asy
       started();
       await cleanup;
       onUpdate?.({ commit_sha: 'late-update' });
-      return { commitSha: 'late-update', pullRequestNumber: 42, pullRequestUrl: 'late-url', pullRequestTitle: 'Late' };
+      return { commitSha: 'late-update', pullRequestNumber: 42, pullRequestUrl: 'late-url', pullRequestTitle: 'Late', noChanges: false };
     } };
   const executor: EngineeringExecutor = { async run() { return { summary: 'Verified', verification: passed, finished: true }; } };
   const service = makeService('shutdown-publication.sqlite', executor, repository);

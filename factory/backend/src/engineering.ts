@@ -34,7 +34,7 @@ export type RepositoryOperations = {
   publish(mission: Mission, workspace: EngineeringWorkspace, result: EngineeringResult,
     onUpdate?: (references: Partial<EngineeringExecution>) => void, signal?: AbortSignal): Promise<{
     commitSha: string; pullRequestNumber: number; pullRequestUrl: string; pullRequestTitle: string;
-    noChanges?: boolean;
+    noChanges: boolean;
   }>;
 };
 
