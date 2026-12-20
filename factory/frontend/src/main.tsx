@@ -327,6 +327,7 @@ export function ConversationApp() {
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
   const loadedConversationRef = useRef<string | null>(null);
+  const previousSelectedIdRef = useRef<string | null>(null);
   const selectionGenerationRef = useRef(0);
   const snapshotSequenceRef = useRef(0);
   const locallyCreatedIdsRef = useRef(new Set<string>());
@@ -410,6 +411,17 @@ export function ConversationApp() {
       });
     return () => controller.abort();
   }, [refreshList]);
+
+  useEffect(() => {
+    const previousSelectedId = previousSelectedIdRef.current;
+    previousSelectedIdRef.current = selectedId;
+    if (!selectedId || !previousSelectedId || previousSelectedId === selectedId)
+      return;
+    // Message submission can finish after this conversation is no longer
+    // selected, so its title may have changed without the usual completion
+    // refresh. Reconcile list metadata when switching between conversations.
+    void refreshList().catch(() => undefined);
+  }, [selectedId, refreshList]);
 
   useEffect(() => {
     if (loadedConversationRef.current !== selectedId) {

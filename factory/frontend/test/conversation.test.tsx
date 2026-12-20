@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ConversationApp } from '../src/main';
 
@@ -164,6 +164,54 @@ describe('conversation workspace', () => {
     render(<ConversationApp />);
     expect(await screen.findByRole('button', { name: /New conversation/ })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'New conversation' })).toBeInTheDocument();
+  });
+
+  it('refreshes conversation metadata when returning after a title is assigned', async () => {
+    let titleAssigned = false;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith('/conversations'))
+        return jsonResponse({
+          conversations: [
+            { ...conversationA, title: titleAssigned ? 'Updated title' : 'New conversation' },
+            conversationB,
+          ],
+        });
+      if (path.endsWith('/conversations/conversation-a/messages') ||
+          path.endsWith('/conversations/conversation-b/messages'))
+        return jsonResponse({ messages: [] });
+      if (path.endsWith('/conversations/conversation-a/usage') ||
+          path.endsWith('/conversations/conversation-b/usage'))
+        return jsonResponse({
+          usage: { turn_count: 0, models: [], usage_status: 'complete', totals },
+        });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    await screen.findByRole('button', { name: /New conversation/ });
+    await user.click(screen.getByRole('button', { name: /Meal planning/ }));
+    await screen.findByText('What would you like to explore?');
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.filter(([path]) => String(path).endsWith('/conversations')),
+      ).toHaveLength(2),
+    );
+
+    // The title was assigned while this conversation was not selected.
+    titleAssigned = true;
+    const conversationList = within(
+      screen.getByRole('navigation', { name: 'Conversations' }),
+    );
+    await user.click(
+      conversationList.getByText('New conversation', { selector: 'strong' })
+        .closest('button')!,
+    );
+    expect(
+      await conversationList.findByText('Updated title', { selector: 'strong' }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Updated title' })).toBeInTheDocument();
   });
 
   it('switches away from an executing conversation and restores its completed history without duplicate text', async () => {
