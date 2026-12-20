@@ -25,4 +25,4 @@ cursor, so already-rendered text is not appended a second time. Switching the
 selected conversation closes only that browser stream; the backend execution
 continues independently.
 
-The Product Owner captures understood objectives as persistent missions. The mission overview distinguishes briefs still being defined from those ready for engineering; details show the objective, requirements, acceptance criteria, constraints, status and originating conversation. Use the workspace switcher to move between missions and conversations.
+The Product Owner captures understood objectives as persistent missions. The mission overview distinguishes briefs still being defined from those ready for engineering; details show the objective, requirements, acceptance criteria, constraints, status and originating conversation. Completed missions can be archived and viewed in the separate Archived missions filter, where they can be restored to the active list. Archiving preserves the mission brief and engineering execution history. Use the workspace switcher to move between missions and conversations.

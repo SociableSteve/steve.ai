@@ -55,10 +55,20 @@ export function createApp(service: ConversationService) {
 
   app.get('/conversations', async () => ({ conversations: service.listConversations() }));
 
-  app.get('/missions', async () => ({ missions: service.listMissions() }));
+  app.get<{ Querystring: { archived?: string } }>('/missions', async (request) => ({
+    missions: service.listMissions(request.query.archived === 'true'),
+  }));
 
   app.get<{ Params: { missionId: string } }>('/missions/:missionId', async (request) => ({
     mission: service.getMission(request.params.missionId),
+  }));
+
+  app.post<{ Params: { missionId: string } }>('/missions/:missionId/archive', async (request) => ({
+    mission: service.archiveMission(request.params.missionId),
+  }));
+
+  app.post<{ Params: { missionId: string } }>('/missions/:missionId/restore', async (request) => ({
+    mission: service.restoreMission(request.params.missionId),
   }));
 
   app.post<{ Params: { missionId: string } }>('/missions/:missionId/remediate', async (request, reply) =>

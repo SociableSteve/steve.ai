@@ -46,6 +46,7 @@ export type Mission = {
   acceptance_criteria: string[];
   constraints: string[];
   status: MissionStatus;
+  archived: boolean;
   conversation_id: string;
   created_at: string;
   updated_at: string;
@@ -70,6 +71,8 @@ export interface MissionOperations {
   createMission(conversationId: string, input: MissionInput): Mission;
   getMission(id: string): Mission;
   listMissions(): Mission[];
+  archiveMission(id: string): Mission;
+  restoreMission(id: string): Mission;
   refineMission(id: string, changes: MissionRefinement): Mission;
   commissionMission(id: string): EngineeringExecution;
   remediateMission(id: string): EngineeringExecution;

@@ -53,8 +53,10 @@ There is intentionally no authentication or CORS policy in this local applicatio
 | `GET /conversations/:conversationId/turns/:turnId` | Retrieve status, model, error and per-turn usage. Status is `queued`, `running`, `completed`, `failed` or `interrupted`. |
 | `GET /conversations/:conversationId/usage` | Retrieve aggregated per-conversation resource usage, models used, and completeness status. |
 | `GET /conversations/:conversationId/turns/:turnId/events` | Subscribe to turn events using Server-Sent Events. |
-| `GET /missions` | List persistent engineering missions, newest updated first. |
+| `GET /missions` | List active persistent engineering missions, newest updated first. Use `?archived=true` to list archived missions. |
 | `GET /missions/:missionId` | Retrieve a mission by its stable UUID, latest engineering execution, full execution history and cumulative engineering usage. |
+| `POST /missions/:missionId/archive` | Archive a mission with a completed engineering execution without changing its status or execution history. |
+| `POST /missions/:missionId/restore` | Restore an archived mission to the default active missions list. |
 | `POST /missions/:missionId/remediate` | Commission a fresh review-remediation execution for a completed mission PR; returns `202 { execution }`. |
 
 SSE emits `queued`, `started`, `delta`, and one terminal `completed`, `failed` or
@@ -105,7 +107,10 @@ Errors use `{ "error": "..." }`; common statuses are `400` for invalid input,
   so slow clients do not cause an unbounded per-connection event buffer.
 
 Missions are either `draft` (still being defined) or `ready` (actionable for
-engineering); a ready mission must include acceptance criteria. Refinement keeps
+engineering); a ready mission must include acceptance criteria. Archiving is an
+independent persisted flag, only available after a completed engineering
+execution, and does not alter mission status, details, or execution history.
+Refinement keeps
 the mission UUID and originating conversation unchanged. Each Product Owner run
 receives only the selected conversation's persisted user/assistant messages; tool
 call state and mission content are not appended to future conversation context.

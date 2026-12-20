@@ -1405,6 +1405,54 @@ describe('conversation workspace', () => {
     expect(screen.getAllByLabelText('Assistant is responding')).toHaveLength(1);
   });
 
+  it('archives completed missions, lists them separately, and restores them', async () => {
+    const mission = {
+      id: 'completed-mission', title: 'Completed mission', objective: 'Preserve this objective',
+      requirements: ['Keep its details'], acceptance_criteria: ['Execution history stays intact'],
+      constraints: [], status: 'ready', archived: false, conversation_id: conversationA.id,
+      created_at: '2025-01-01', updated_at: '2025-01-02',
+      engineering_execution: { status: 'completed', pull_request_number: 7, usage: { ...totals, usage_status: 'complete' },
+        progress: [], verification: [], attempt_history: [], attempt: 1 },
+      engineering_executions: [
+        { execution_id: 'history-1', status: 'failed', usage: { total_tokens: 1 }, verification: [] },
+        { execution_id: 'history-2', status: 'completed', usage: { total_tokens: 2 }, verification: [] },
+      ],
+      engineering_usage: { ...totals, usage_status: 'complete' },
+    };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path.startsWith('/api/missions/')) {
+        if (path.endsWith('/archive')) mission.archived = true;
+        if (path.endsWith('/restore')) mission.archived = false;
+        return jsonResponse({ mission });
+      }
+      if (path === '/api/missions?archived=true')
+        return jsonResponse({ missions: mission.archived ? [mission] : [] });
+      if (path === '/api/missions')
+        return jsonResponse({ missions: mission.archived ? [] : [mission] });
+      if (path.endsWith('/conversations')) return jsonResponse({ conversations: [conversationA] });
+      if (path.endsWith('/conversations/conversation-a/messages')) return jsonResponse({ messages: [] });
+      if (path.endsWith('/conversations/conversation-a/usage'))
+        return jsonResponse({ usage: { turn_count: 0, models: [], usage_status: 'complete', totals } });
+      return jsonResponse({ error: `Unexpected request: ${path} ${init?.method ?? 'GET'}` }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    await user.click(await screen.findByRole('button', { name: /Missions/ }));
+    expect(await screen.findByRole('heading', { name: 'Completed mission' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Archive mission' }));
+    expect(await screen.findByText('No active missions yet. Describe an objective in a conversation and the Product Owner can capture it here.')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Archived missions' }));
+    expect(await screen.findByRole('heading', { name: 'Completed mission' })).toBeInTheDocument();
+    expect(screen.getByRole('article', { name: 'Mission detail' })).toHaveTextContent('Preserve this objective');
+    expect(screen.getByRole('article', { name: 'Mission detail' })).toHaveTextContent('Execution history (2)');
+    await user.click(screen.getByRole('button', { name: 'Restore mission' }));
+    expect(await screen.findByText('No archived missions.')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Active missions' }));
+    expect(await screen.findByRole('heading', { name: 'Completed mission' })).toBeInTheDocument();
+  });
+
   it('shows a mission overview and details while preserving the conversation workspace', async () => {
     const mission = {
       id: 'mission-1',
@@ -1414,6 +1462,7 @@ describe('conversation workspace', () => {
       acceptance_criteria: ['Matching records appear for a title query'],
       constraints: ['No new dependencies'],
       status: 'ready',
+      archived: false,
       conversation_id: 'conversation-a',
       created_at: '2025-01-01',
       updated_at: '2025-01-02',
