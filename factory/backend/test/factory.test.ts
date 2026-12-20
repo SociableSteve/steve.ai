@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { request as httpRequest, ServerResponse } from 'node:http';
 import { Writable } from 'node:stream';
+import { DatabaseSync } from 'node:sqlite';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -166,11 +167,45 @@ test('conversation title migration replaces creation-date labels but preserves c
     const customFallback = migrated.connection.prepare('SELECT title FROM conversations WHERE id=?')
       .get('custom-fallback-conversation') as { title: string };
     assert.equal(customFallback.title, FALLBACK_CONVERSATION_TITLE);
+    assert.equal((migrated.connection.prepare('SELECT title_source FROM conversations WHERE id=?')
+      .get('custom-fallback-conversation') as { title_source: string }).title_source, 'custom');
     const sparseTitle = migrated.connection.prepare('SELECT title FROM conversations WHERE id=?')
       .get('sparse-date-titled-conversation') as { title: string };
     assert.equal(sparseTitle.title, FALLBACK_CONVERSATION_TITLE);
     assert.equal(migrated.connection.prepare('SELECT id FROM messages WHERE id=?').get('date-titled-message') !== undefined, true);
   } finally { migrated.close(); }
+});
+
+test('conversation title migration rolls back schema and data changes after failure, then retries cleanly', () => {
+  const path = join(tempDirectory, 'conversation-title-migration-retry.sqlite');
+  const original = new FactoryDatabase(path);
+  const timestamp = '2025-01-02T12:00:00.000Z';
+  original.connection.prepare('INSERT INTO conversations(id,title,created_at,updated_at) VALUES (?,?,?,?)')
+    .run('legacy-conversation', '2025-01-02', timestamp, timestamp);
+  original.connection.prepare('INSERT INTO messages(id,conversation_id,role,content,created_at) VALUES (?,?,?,?,?)')
+    .run('legacy-message', 'legacy-conversation', 'user', 'Help me plan a garden for spring.', timestamp);
+  original.connection.exec(`ALTER TABLE conversations DROP COLUMN title_source;
+    CREATE TRIGGER fail_conversation_title_migration BEFORE UPDATE OF title ON conversations
+    WHEN NEW.title <> OLD.title BEGIN SELECT RAISE(ABORT, 'simulated migration failure'); END;`);
+  original.close();
+
+  assert.throws(() => new FactoryDatabase(path), /simulated migration failure/);
+  const interrupted = new DatabaseSync(path);
+  try {
+    const columns = interrupted.prepare('PRAGMA table_info(conversations)').all() as { name: string }[];
+    assert.equal(columns.some(({ name }) => name === 'title_source'), false, 'schema changes should roll back too');
+    assert.equal((interrupted.prepare('SELECT title FROM conversations WHERE id=?').get('legacy-conversation') as { title: string }).title,
+      '2025-01-02', 'the original title should remain intact');
+    assert.ok(interrupted.prepare('SELECT id FROM messages WHERE id=?').get('legacy-message'), 'message links should remain intact');
+    interrupted.exec('DROP TRIGGER fail_conversation_title_migration');
+  } finally { interrupted.close(); }
+
+  const retried = new FactoryDatabase(path);
+  try {
+    assert.equal((retried.connection.prepare('SELECT title FROM conversations WHERE id=?').get('legacy-conversation') as { title: string }).title,
+      'Help me plan a garden for spring');
+    assert.ok(retried.connection.prepare('SELECT id FROM messages WHERE id=?').get('legacy-message'));
+  } finally { retried.close(); }
 });
 
 test('conversation title migration backfills existing messages without changing conversation identity', () => {
