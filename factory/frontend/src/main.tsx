@@ -340,6 +340,7 @@ export function ConversationApp() {
   const reconnectAttemptRef = useRef(0);
   const shouldAutoScrollRef = useRef(true);
   const missionRequestGenerationRef = useRef(0);
+  const conversationListRequestGenerationRef = useRef(0);
   const draft = selectedId ? drafts[selectedId] ?? '' : '';
   const isSubmitting = Boolean(selectedId && submittingIds.includes(selectedId));
   const isRecovering = Boolean(selectedId && recoveryIds.includes(selectedId));
@@ -380,10 +381,12 @@ export function ConversationApp() {
   }, [refreshMissions]);
 
   const refreshList = useCallback(async (signal?: AbortSignal) => {
+    const generation = ++conversationListRequestGenerationRef.current;
     const result = await request<{ conversations: Conversation[] }>(
       '/conversations',
       { signal },
     );
+    if (generation !== conversationListRequestGenerationRef.current) return result.conversations;
     const listedIds = new Set(result.conversations.map((item) => item.id));
     setConversations((current) => [
       ...current.filter(
@@ -795,6 +798,9 @@ export function ConversationApp() {
       if (!result?.turn?.id)
         throw new NetworkError('The server response could not be read');
       accepted = true;
+      // The server commits generated title metadata before accepting the POST.
+      // Reconcile sidebar metadata even if this conversation is no longer selected.
+      void refreshList().catch(() => undefined);
       uncertainSubmissionsRef.current.delete(conversationId);
       idempotencyKeysRef.current.delete(conversationId);
       setRecoveryIds((current) =>
@@ -829,7 +835,6 @@ export function ConversationApp() {
           current.filter((id) => id !== conversationId),
         );
         setLoadingConversation(false);
-        void refreshList().catch(() => undefined);
       }
     } catch (error) {
       if (

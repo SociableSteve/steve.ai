@@ -71,7 +71,7 @@ export class ConversationService implements MissionOperations {
     const id = randomUUID();
     const createdAt = now();
     this.database.connection.prepare(
-      'INSERT INTO conversations(id, title, created_at, updated_at) VALUES (?, ?, ?, ?)',
+      "INSERT INTO conversations(id, title, title_source, created_at, updated_at) VALUES (?, ?, 'generated', ?, ?)",
     ).run(id, FALLBACK_CONVERSATION_TITLE, createdAt, createdAt);
     return { id, title: FALLBACK_CONVERSATION_TITLE, created_at: createdAt, updated_at: createdAt };
   }
@@ -466,15 +466,15 @@ export class ConversationService implements MissionOperations {
         'INSERT INTO messages(id, conversation_id, turn_id, role, content, created_at) VALUES (?, ?, ?, ?, ?, ?)',
       ).run(assistantMessageId, conversationId, turnId, 'assistant', '', timestamp);
       const currentTitle = this.database.connection.prepare(
-        'SELECT title, created_at FROM conversations WHERE id=?',
-      ).get(conversationId) as { title: string; created_at: string };
-      if (currentTitle.title === FALLBACK_CONVERSATION_TITLE || isCreationDateTitle(currentTitle.title, currentTitle.created_at)) {
+        'SELECT title, title_source, created_at FROM conversations WHERE id=?',
+      ).get(conversationId) as { title: string; title_source: 'generated' | 'custom'; created_at: string };
+      if (currentTitle.title_source === 'generated' || isCreationDateTitle(currentTitle.title, currentTitle.created_at)) {
         const messages = this.database.connection.prepare(
           "SELECT content FROM messages WHERE conversation_id=? AND role='user' ORDER BY rowid",
         ).all(conversationId) as { content: string }[];
         const title = messages.map(({ content }) => conversationTitleFromContent(content)).find(Boolean);
         this.database.connection.prepare(
-          'UPDATE conversations SET title=? WHERE id=? AND title=?',
+          "UPDATE conversations SET title=?, title_source='generated' WHERE id=? AND title=?",
         ).run(title ?? FALLBACK_CONVERSATION_TITLE, conversationId, currentTitle.title);
       }
       this.database.connection.prepare('UPDATE conversations SET updated_at=? WHERE id=?').run(timestamp, conversationId);

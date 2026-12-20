@@ -111,9 +111,28 @@ test('conversation titles are concise, extractive, and fall back for sparse cont
   assert.equal(conversationTitleFromContent('Plan a weekend trip to Kyoto. Include quiet gardens.'), 'Plan a weekend trip to Kyoto');
   assert.equal(conversationTitleFromContent('  ## Compare project management tools\nInclude pricing.'), 'Compare project management tools');
   assert.equal(conversationTitleFromContent('Explain how SQLite stores conversation history and supports reliable recovery.'), 'Explain how SQLite stores conversation history and supports…');
+  assert.equal(conversationTitleFromContent('Hi. Can you help me plan a garden?'), 'Can you help me plan a garden');
   assert.equal(conversationTitleFromContent('Hi'), null);
   assert.equal(conversationTitleFromContent(''), null);
   assert.equal(FALLBACK_CONVERSATION_TITLE, 'New conversation');
+});
+
+test('submitting a message does not replace a custom fallback title', async () => {
+  const path = join(tempDirectory, 'custom-fallback-submission.sqlite');
+  const seed = new FactoryDatabase(path);
+  seed.connection.prepare('INSERT INTO conversations(id,title,created_at,updated_at) VALUES (?,?,?,?)')
+    .run('custom-fallback', FALLBACK_CONVERSATION_TITLE, new Date().toISOString(), new Date().toISOString());
+  seed.close();
+  const service = new ConversationService({ databasePath: path, model: 'test-model', executor: { async run() { return completeUsage; } } });
+  try {
+    service.submitMessage('custom-fallback', 'Please help me plan a garden for spring.');
+    assert.equal(service.getConversation('custom-fallback').title, FALLBACK_CONVERSATION_TITLE);
+  } finally { await service.close(); }
+  const verification = new FactoryDatabase(path);
+  try {
+    assert.equal((verification.connection.prepare('SELECT title_source FROM conversations WHERE id=?')
+      .get('custom-fallback') as { title_source: string }).title_source, 'custom');
+  } finally { verification.close(); }
 });
 
 test('conversation title migration replaces creation-date labels but preserves custom titles', () => {
@@ -127,9 +146,13 @@ test('conversation title migration replaces creation-date labels but preserves c
   original.connection.prepare('INSERT INTO conversations(id,title,created_at,updated_at) VALUES (?,?,?,?)')
     .run('custom-titled-conversation', 'Garden inspiration', timestamp, timestamp);
   original.connection.prepare('INSERT INTO conversations(id,title,created_at,updated_at) VALUES (?,?,?,?)')
+    .run('custom-fallback-conversation', FALLBACK_CONVERSATION_TITLE, timestamp, timestamp);
+  original.connection.prepare('INSERT INTO conversations(id,title,created_at,updated_at) VALUES (?,?,?,?)')
     .run('sparse-date-titled-conversation', new Date(timestamp).toLocaleDateString(), timestamp, timestamp);
   original.connection.prepare('INSERT INTO messages(id,conversation_id,role,content,created_at) VALUES (?,?,?,?,?)')
     .run('custom-titled-message', 'custom-titled-conversation', 'user', 'Plan a garden for spring.', timestamp);
+  original.connection.prepare('INSERT INTO messages(id,conversation_id,role,content,created_at) VALUES (?,?,?,?,?)')
+    .run('custom-fallback-message', 'custom-fallback-conversation', 'user', 'Plan a garden for spring.', timestamp);
   original.close();
 
   const migrated = new FactoryDatabase(path);
@@ -140,6 +163,9 @@ test('conversation title migration replaces creation-date labels but preserves c
     const customTitle = migrated.connection.prepare('SELECT title FROM conversations WHERE id=?')
       .get('custom-titled-conversation') as { title: string };
     assert.equal(customTitle.title, 'Garden inspiration');
+    const customFallback = migrated.connection.prepare('SELECT title FROM conversations WHERE id=?')
+      .get('custom-fallback-conversation') as { title: string };
+    assert.equal(customFallback.title, FALLBACK_CONVERSATION_TITLE);
     const sparseTitle = migrated.connection.prepare('SELECT title FROM conversations WHERE id=?')
       .get('sparse-date-titled-conversation') as { title: string };
     assert.equal(sparseTitle.title, FALLBACK_CONVERSATION_TITLE);

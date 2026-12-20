@@ -214,6 +214,48 @@ describe('conversation workspace', () => {
     expect(screen.getByRole('heading', { name: 'Updated title' })).toBeInTheDocument();
   });
 
+  it('refreshes title metadata after an accepted submission even when the user switched away', async () => {
+    let committed = false;
+    let postStarted!: () => void;
+    const started = new Promise<void>((resolve) => { postStarted = resolve; });
+    let finishPost!: (response: Response) => void;
+    const pendingPost = new Promise<Response>((resolve) => { finishPost = resolve; });
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path.endsWith('/conversations'))
+        return jsonResponse({ conversations: [
+          { ...conversationA, title: committed ? 'Garden planning' : 'New conversation' },
+          conversationB,
+        ] });
+      if (path.endsWith('/conversations/conversation-a/messages') && init?.method === 'POST') {
+        postStarted();
+        const response = await pendingPost;
+        committed = true;
+        return response;
+      }
+      if (path.endsWith('/conversations/conversation-a/messages') ||
+          path.endsWith('/conversations/conversation-b/messages')) return jsonResponse({ messages: [] });
+      if (path.endsWith('/conversations/conversation-a/usage') ||
+          path.endsWith('/conversations/conversation-b/usage'))
+        return jsonResponse({ usage: { turn_count: 0, models: [], usage_status: 'complete', totals } });
+      return jsonResponse({ error: `Unexpected request: ${path}` }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<ConversationApp />);
+    await screen.findByRole('button', { name: /New conversation/ });
+    const input = await screen.findByRole('textbox', { name: 'Message the assistant' });
+    await user.type(input, 'Help me plan a garden for spring');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    await started;
+    await user.click(screen.getByRole('button', { name: /Meal planning/ }));
+    finishPost(await jsonResponse({ turn: { ...activeTurn, status: 'queued' } }, 202));
+    await waitFor(() => expect(
+      within(screen.getByRole('navigation', { name: 'Conversations' }))
+        .getByText('Garden planning', { selector: 'strong' }),
+    ).toBeInTheDocument());
+  });
+
   it('switches away from an executing conversation and restores its completed history without duplicate text', async () => {
     let executionDone = false;
     const user = userEvent.setup();

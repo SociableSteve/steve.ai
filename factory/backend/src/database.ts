@@ -135,6 +135,7 @@ export class FactoryDatabase {
       CREATE TABLE IF NOT EXISTS conversations (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL DEFAULT 'New conversation',
+        title_source TEXT NOT NULL DEFAULT 'custom' CHECK(title_source IN ('generated','custom')),
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -193,18 +194,26 @@ export class FactoryDatabase {
       CREATE INDEX IF NOT EXISTS missions_by_updated ON missions(updated_at DESC);
     `);
     const conversationColumns = this.connection.prepare('PRAGMA table_info(conversations)').all() as { name: string }[];
-    if (!conversationColumns.some(({ name }) => name === 'title')) {
+    const hadTitleColumn = conversationColumns.some(({ name }) => name === 'title');
+    if (!hadTitleColumn) {
       this.connection.exec("ALTER TABLE conversations ADD COLUMN title TEXT NOT NULL DEFAULT 'New conversation'");
     }
+    if (!conversationColumns.some(({ name }) => name === 'title_source')) {
+      this.connection.exec("ALTER TABLE conversations ADD COLUMN title_source TEXT NOT NULL DEFAULT 'custom' CHECK(title_source IN ('generated','custom'))");
+    }
+    // A missing title column identifies records whose fallback was assigned by this migration.
+    if (!hadTitleColumn) this.connection.exec("UPDATE conversations SET title_source='generated'");
     const untitled = this.connection.prepare(
-      'SELECT id, title, created_at FROM conversations ORDER BY created_at, rowid',
-    ).all() as { id: string; title: string; created_at: string }[];
+      'SELECT id, title, title_source, created_at FROM conversations ORDER BY created_at, rowid',
+    ).all() as { id: string; title: string; title_source: 'generated' | 'custom'; created_at: string }[];
     const firstUserMessage = this.connection.prepare(
       "SELECT content FROM messages WHERE conversation_id=? AND role='user' AND content<>'' ORDER BY rowid",
     );
-    const saveTitle = this.connection.prepare('UPDATE conversations SET title=? WHERE id=? AND title=?');
-    for (const { id, title: existingTitle, created_at: createdAt } of untitled) {
-      if (existingTitle !== FALLBACK_CONVERSATION_TITLE && !isCreationDateTitle(existingTitle, createdAt)) continue;
+    const saveTitle = this.connection.prepare("UPDATE conversations SET title=?, title_source='generated' WHERE id=? AND title=?");
+    const markGenerated = this.connection.prepare("UPDATE conversations SET title_source='generated' WHERE id=? AND title=? AND title_source='custom'");
+    for (const { id, title: existingTitle, title_source: titleSource, created_at: createdAt } of untitled) {
+      if (!isCreationDateTitle(existingTitle, createdAt) && titleSource !== 'generated') continue;
+      if (isCreationDateTitle(existingTitle, createdAt)) markGenerated.run(id, existingTitle);
       const messages = firstUserMessage.all(id) as { content: string }[];
       const title = messages.map(({ content }) => conversationTitleFromContent(content)).find(Boolean);
       saveTitle.run(title ?? FALLBACK_CONVERSATION_TITLE, id, existingTitle);
