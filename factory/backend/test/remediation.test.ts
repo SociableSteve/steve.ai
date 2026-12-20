@@ -51,7 +51,7 @@ test('initial implementation followed by fresh review remediation reuses one PR 
     async publish(_mission, workspace, result) {
       published.push({ workspace, summary: result.summary });
       return { commitSha: `commit-${published.length}`, pullRequestNumber: 42,
-        pullRequestUrl: 'https://github.com/example/project/pull/42', pullRequestTitle: 'Existing PR' };
+        pullRequestUrl: 'https://github.com/example/project/pull/42', pullRequestTitle: 'Existing PR', noChanges: false };
     },
   };
   const calls: { workspace: EngineeringWorkspace; mission: Mission }[] = [];

@@ -419,13 +419,15 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     if (pr) await runGit(workspace.repositoryPath, ['fetch', '--no-tags', '--no-write-fetch-head', '--no-auto-maintenance',
       this.gitRemoteUrl ?? workspace.repositoryUrl, `+refs/heads/${workspace.branch}:${upstream}`]);
     const currentPullRequestHead = pr ? await runGit(workspace.repositoryPath, ['rev-parse', upstream]) : undefined;
-    const currentHeadHasNoChanges = noTreeChanges && Boolean(pr) && parent === currentPullRequestHead;
-    const noOp = currentHeadHasNoChanges && result.noChangesJustified === true;
-    if (result.noChangesJustified && !noOp)
-      throw new Error('No-op disposition requires an unchanged candidate tree at the current existing pull-request head');
-    if (noTreeChanges && !noOp && (!pr || currentHeadHasNoChanges))
+    const currentPullRequestTree = currentPullRequestHead
+      ? await runGit(workspace.repositoryPath, ['rev-parse', `${currentPullRequestHead}^{tree}`]) : undefined;
+    const candidateMatchesPullRequestHead = Boolean(pr) && tree === currentPullRequestTree;
+    const noOp = candidateMatchesPullRequestHead && result.noChangesJustified === true;
+    // Compare content with the PR, not only local HEAD: failed executions may
+    // already have committed their changes in the assigned branch/worktree.
+    if (!noOp && (candidateMatchesPullRequestHead || (noTreeChanges && !pr)))
       throw new Error('Engineering execution produced no changes to publish');
-    const commitSha = noTreeChanges ? parent
+    const commitSha = noOp ? currentPullRequestHead! : noTreeChanges ? parent
       : await runGit(workspace.repositoryPath, ['commit-tree', tree, '-p', parent, '-m', `Implement mission: ${mission.title}`]);
 
     // Check the candidate in a clean checkout with its own temporary index, not
@@ -501,6 +503,6 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     const details = await this.pullRequest(repo, workspace.branch, workspace.baseBranch, pr?.number, signal);
     if (!details) throw new Error('Push succeeded but no matching open pull request was found; retry to reconcile it');
     onUpdate({ pull_request_number: details.number, pull_request_url: details.url, pull_request_title: details.title });
-    return { commitSha, pullRequestNumber: details.number, pullRequestUrl: details.url, pullRequestTitle: details.title };
+    return { commitSha, pullRequestNumber: details.number, pullRequestUrl: details.url, pullRequestTitle: details.title, noChanges: noOp };
   }
 }
