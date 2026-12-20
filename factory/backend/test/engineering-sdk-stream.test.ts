@@ -9,7 +9,7 @@ import type { Mission } from '../src/missions.ts';
 
 const mission: Mission = {
   id: 'streamed-sdk-regression', title: 'Streamed SDK regression', objective: 'Exercise streamed message handling',
-  requirements: [], acceptance_criteria: ['Execution completes'], constraints: [], status: 'ready',
+  requirements: [], acceptance_criteria: ['Execution completes'], constraints: [], status: 'ready', archived: false,
   conversation_id: 'conversation', created_at: '', updated_at: '', engineering_execution: null,
   engineering_executions: [], engineering_usage: { requests: 0, input_tokens: 0, cached_input_tokens: 0,
     output_tokens: 0, reasoning_tokens: 0, total_tokens: 0, elapsed_ms: 0, usage_status: 'partial' },

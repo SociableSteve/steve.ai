@@ -1174,6 +1174,27 @@ summary:focus-visible {
   font-size: 11px;
   cursor: pointer;
 }
+.mission-filter {
+  display: flex;
+  gap: 6px;
+  width: 100%;
+  max-width: 1180px;
+  margin: 0 auto 14px;
+}
+.mission-filter button {
+  padding: 7px 11px;
+  border: 1px solid #343744;
+  border-radius: 7px;
+  color: #a3a5b1;
+  background: #191b24;
+  font-size: 10px;
+  cursor: pointer;
+}
+.mission-filter button.active {
+  border-color: #554a70;
+  color: #e1d7ff;
+  background: #282333;
+}
 .mission-layout {
   display: grid;
   grid-template-columns: minmax(220px, 0.8fr) minmax(0, 1.6fr);

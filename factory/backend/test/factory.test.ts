@@ -1056,13 +1056,37 @@ test('mission list and detail endpoints expose stored mission briefs', async () 
       acceptance_criteria: ['Key findings are visible at a glance'],
       status: 'ready',
     });
+    const prematureArchive = await app.inject({ method: 'POST', url: `/missions/${mission.id}/archive` });
+    assert.equal(prematureArchive.statusCode, 409);
+    const database = new DatabaseSync(join(tempDirectory, 'mission-api.sqlite'));
+    database.prepare(`INSERT INTO engineering_executions(execution_id, mission_id, status, usage_json, created_at, updated_at)
+      VALUES (?, ?, 'completed', ?, ?, ?)`).run('execution-history', mission.id,
+      JSON.stringify({ requests: 3, total_tokens: 27, usage_status: 'complete' }), '2025-01-01', '2025-01-02');
+    database.close();
+
     const listed = await app.inject({ method: 'GET', url: '/missions' });
     assert.equal(listed.statusCode, 200);
     assert.deepEqual(listed.json().missions.map(({ id }: { id: string }) => id), [mission.id]);
     const retrieved = await app.inject({ method: 'GET', url: `/missions/${mission.id}` });
     assert.equal(retrieved.statusCode, 200);
     assert.equal(retrieved.json().mission.objective, mission.objective);
-    const missing = await app.inject({ method: 'GET', url: '/missions/unknown' });
+    const executionBefore = retrieved.json().mission.engineering_executions;
+    const archived = await app.inject({ method: 'POST', url: `/missions/${mission.id}/archive` });
+    assert.equal(archived.statusCode, 200);
+    assert.equal(archived.json().mission.archived, true);
+    assert.equal(archived.json().mission.status, 'ready');
+    assert.deepEqual(archived.json().mission.engineering_executions, executionBefore);
+    assert.equal((await app.inject({ method: 'GET', url: '/missions' })).json().missions.length, 0);
+    const archivedList = await app.inject({ method: 'GET', url: '/missions?archived=true' });
+    assert.deepEqual(archivedList.json().missions.map(({ id }: { id: string }) => id), [mission.id]);
+    assert.equal(archivedList.json().missions[0].title, mission.title);
+    const restored = await app.inject({ method: 'POST', url: `/missions/${mission.id}/restore` });
+    assert.equal(restored.statusCode, 200);
+    assert.equal(restored.json().mission.archived, false);
+    assert.deepEqual(restored.json().mission.engineering_executions, executionBefore);
+    assert.deepEqual((await app.inject({ method: 'GET', url: '/missions' })).json().missions.map(({ id }: { id: string }) => id), [mission.id]);
+    const missing = await app.inject({ method: 'GET', url: '/missions/unknown/archive' });
+    assert.equal(missing.statusCode, 404);
     assert.equal(missing.statusCode, 404);
   } finally {
     await app.close();

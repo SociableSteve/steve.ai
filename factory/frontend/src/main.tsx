@@ -15,6 +15,7 @@ type Mission = {
   acceptance_criteria: string[];
   constraints: string[];
   status: 'draft' | 'ready';
+  archived: boolean;
   conversation_id: string;
   created_at: string;
   updated_at: string;
@@ -301,6 +302,9 @@ export function ConversationApp() {
   const [workspace, setWorkspace] = useState<'conversation' | 'missions'>('conversation');
   const [missions, setMissions] = useState<Mission[]>([]);
   const [selectedMissionId, setSelectedMissionId] = useState<string | null>(null);
+  const [showArchivedMissions, setShowArchivedMissions] = useState(false);
+  const showArchivedMissionsRef = useRef(showArchivedMissions);
+  showArchivedMissionsRef.current = showArchivedMissions;
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -362,10 +366,10 @@ export function ConversationApp() {
     else setConversationError('');
   };
 
-  const refreshMissions = useCallback(async () => {
+  const refreshMissions = useCallback(async (archived = showArchivedMissionsRef.current) => {
     const generation = ++missionRequestGenerationRef.current;
     try {
-      const result = await request<{ missions: Mission[] }>('/missions');
+      const result = await request<{ missions: Mission[] }>(`/missions${archived ? '?archived=true' : ''}`);
       if (generation !== missionRequestGenerationRef.current) return;
       setMissions(result.missions);
       setSelectedMissionId((current) => current && result.missions.some(({ id }) => id === current)
@@ -1025,9 +1029,18 @@ export function ConversationApp() {
         )}
 
         {workspace === 'missions' ? (
-          <MissionWorkspace missions={missions} selectedId={selectedMissionId}
-            onSelect={setSelectedMissionId} onRefresh={() => refreshMissions().catch((error: Error) => showPageError(error.message, 'missions'))}
-            onRemediate={async (missionId) => {
+          <MissionWorkspace missions={missions} selectedId={selectedMissionId} showArchived={showArchivedMissions}
+            onSelect={setSelectedMissionId} onToggleArchived={(archived) => {
+              setShowArchivedMissions(archived);
+              void refreshMissions(archived).catch((error: Error) => showPageError(error.message, 'missions'));
+            }} onRefresh={() => refreshMissions().catch((error: Error) => showPageError(error.message, 'missions'))}
+            onArchiveChange={async (missionId, archived) => {
+              try {
+                await request(`/missions/${missionId}/${archived ? 'archive' : 'restore'}`, { method: 'POST' });
+                await refreshMissions();
+                clearPageError('missions');
+              } catch (error) { showPageError((error as Error).message, 'missions'); }
+            }} onRemediate={async (missionId) => {
               try {
                 await request(`/missions/${missionId}/remediate`, { method: 'POST' });
                 await refreshMissions();
@@ -1295,12 +1308,15 @@ export function ConversationApp() {
 }
 
 function MissionWorkspace({
-  missions, selectedId, onSelect, onRefresh, onRemediate,
+  missions, selectedId, showArchived, onSelect, onToggleArchived, onRefresh, onArchiveChange, onRemediate,
 }: {
   missions: Mission[];
   selectedId: string | null;
+  showArchived: boolean;
   onSelect: (id: string) => void;
+  onToggleArchived: (archived: boolean) => void;
   onRefresh: () => void;
+  onArchiveChange: (missionId: string, archived: boolean) => Promise<void>;
   onRemediate: (missionId: string) => Promise<void>;
 }) {
   const [remediating, setRemediating] = useState(false);
@@ -1331,9 +1347,15 @@ function MissionWorkspace({
         </div>
         <button type="button" className="mission-refresh" onClick={onRefresh}>Refresh</button>
       </header>
+      <div className="mission-filter" aria-label="Mission view">
+        <button type="button" aria-pressed={!showArchived} className={!showArchived ? 'active' : ''}
+          onClick={() => onToggleArchived(false)}>Active missions</button>
+        <button type="button" aria-pressed={showArchived} className={showArchived ? 'active' : ''}
+          onClick={() => onToggleArchived(true)}>Archived missions</button>
+      </div>
       <div className="mission-layout">
         <nav className="mission-list" aria-label="Mission overview">
-          <div className="mission-list-heading">ALL MISSIONS <span>{missions.length}</span></div>
+          <div className="mission-list-heading">{showArchived ? 'ARCHIVED MISSIONS' : 'ACTIVE MISSIONS'} <span>{missions.length}</span></div>
           {missions.map((mission) => (
             <button key={mission.id} type="button"
               className={`mission-card ${selectedId === mission.id ? 'selected' : ''}`}
@@ -1345,7 +1367,7 @@ function MissionWorkspace({
               <small>{mission.objective}</small>
             </button>
           ))}
-          {!missions.length && <p className="mission-empty">No missions yet. Describe an objective in a conversation and the Product Owner can capture it here.</p>}
+          {!missions.length && <p className="mission-empty">{showArchived ? 'No archived missions.' : 'No active missions yet. Describe an objective in a conversation and the Product Owner can capture it here.'}</p>}
         </nav>
         {selected ? (
           <article className="mission-detail" aria-label="Mission detail">
@@ -1359,6 +1381,11 @@ function MissionWorkspace({
             <MissionList title="Constraints" items={selected.constraints} />
             <EngineeringDetails execution={selected.engineering_execution ?? null} history={selected.engineering_executions ?? []}
               cumulativeUsage={selected.engineering_usage} />
+            {selected.archived ? (
+              <button className="mission-refresh" type="button" onClick={() => void onArchiveChange(selected.id, false)}>Restore mission</button>
+            ) : selected.engineering_execution?.status === 'completed' ? (
+              <button className="mission-refresh" type="button" onClick={() => void onArchiveChange(selected.id, true)}>Archive mission</button>
+            ) : null}
             {selected.engineering_execution?.status === 'completed' && selected.engineering_execution.pull_request_number &&
               <button className="primary-button" type="button" disabled={remediating} onClick={async () => {
                 setRemediating(true);

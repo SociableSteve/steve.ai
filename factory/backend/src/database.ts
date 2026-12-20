@@ -187,12 +187,16 @@ export class FactoryDatabase {
         acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
         constraints_json TEXT NOT NULL DEFAULT '[]',
         status TEXT NOT NULL CHECK(status IN ('draft','ready')),
+        archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),
         conversation_id TEXT NOT NULL REFERENCES conversations(id),
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS missions_by_updated ON missions(updated_at DESC);
     `);
+    const missionColumns = this.connection.prepare('PRAGMA table_info(missions)').all() as { name: string }[];
+    if (!missionColumns.some(({ name }) => name === 'archived'))
+      this.connection.exec('ALTER TABLE missions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1))');
     this.connection.exec('BEGIN IMMEDIATE');
     try {
       const conversationColumns = this.connection.prepare('PRAGMA table_info(conversations)').all() as { name: string }[];

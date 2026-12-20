@@ -109,7 +109,7 @@ export class ConversationService implements MissionOperations {
 
   getMission(id: string): Mission {
     const row = this.database.connection.prepare(
-      'SELECT id, title, objective, requirements_json, acceptance_criteria_json, constraints_json, status, conversation_id, created_at, updated_at FROM missions WHERE id=?',
+      'SELECT id, title, objective, requirements_json, acceptance_criteria_json, constraints_json, status, archived, conversation_id, created_at, updated_at FROM missions WHERE id=?',
     ).get(id) as (Omit<Mission, 'requirements' | 'acceptance_criteria' | 'constraints'> & {
       requirements_json: string; acceptance_criteria_json: string; constraints_json: string;
     }) | undefined;
@@ -122,6 +122,7 @@ export class ConversationService implements MissionOperations {
       acceptance_criteria: JSON.parse(row.acceptance_criteria_json) as string[],
       constraints: JSON.parse(row.constraints_json) as string[],
       status: row.status as MissionStatus,
+      archived: Boolean(row.archived),
       conversation_id: row.conversation_id,
       created_at: row.created_at,
       updated_at: row.updated_at,
@@ -369,11 +370,29 @@ export class ConversationService implements MissionOperations {
     }
   }
 
-  listMissions(): Mission[] {
+  listMissions(archived = false): Mission[] {
     const ids = this.database.connection.prepare(
-      'SELECT id FROM missions ORDER BY updated_at DESC, rowid DESC',
-    ).all() as { id: string }[];
+      'SELECT id FROM missions WHERE archived=? ORDER BY updated_at DESC, rowid DESC',
+    ).all(archived ? 1 : 0) as { id: string }[];
     return ids.map(({ id }) => this.getMission(id));
+  }
+
+  archiveMission(id: string): Mission {
+    const mission = this.getMission(id);
+    if (mission.engineering_execution?.status !== 'completed')
+      throw new HttpError(409, 'Only missions with a completed engineering execution can be archived');
+    this.database.connection.prepare(
+      'UPDATE missions SET archived=1, updated_at=? WHERE id=?',
+    ).run(now(), id);
+    return this.getMission(id);
+  }
+
+  restoreMission(id: string): Mission {
+    this.getMission(id);
+    this.database.connection.prepare(
+      'UPDATE missions SET archived=0, updated_at=? WHERE id=?',
+    ).run(now(), id);
+    return this.getMission(id);
   }
 
   refineMission(id: string, changes: MissionRefinement): Mission {
