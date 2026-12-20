@@ -1306,7 +1306,7 @@ describe('conversation workspace', () => {
         execution_id: 'execution-1', mission_id: 'mission-1', status: 'completed', progress: [{ at: '2025-01-02', message: 'Implementation complete' }],
         usage: { ...totals, requests: 2, usage_status: 'complete' }, model: 'engineering-model-1',
         verification: [
-          { command: 'npm test', exit_code: 0, summary: '\u001b[32m32 tests passed\u001b[0m\n  32 passed', commit_sha: '0123456789abcdef' },
+          { command: 'npm test', exit_code: 0, summary: '\u001b[32m\u001b(B32 tests passed\u001b)0\u001b[0m\u009d8;;https://example.test\u009c\u001b[0m\n  32 passed', commit_sha: '0123456789abcdef' },
           { command: 'npm run build', exit_code: 1, summary: 'Build failed' },
         ],
         repository_url: 'https://github.com/example/repo', branch: 'factory/mission/mission-1',

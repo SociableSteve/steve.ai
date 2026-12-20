@@ -1432,7 +1432,7 @@ function EngineeringDetails({ execution, history, cumulativeUsage }: {
 }
 
 function removeAnsiEscapeCodes(value: string) {
-  return value.replace(/\u001B(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007]*(?:\u0007|\u001B\\)|[@-_])|\u009B[0-?]*[ -/]*[@-~]/g, '');
+  return value.replace(/\u001B(?:\][\s\S]*?(?:\u0007|\u001B\\|\u009C)|[\^PX_][\s\S]*?(?:\u001B\\|\u009C)|\[[0-?]*[ -/]*[@-~]|[ -/]*[\x30-\x7E])|\u009D[\s\S]*?(?:\u0007|\u009C|\u001B\\)|[\u0090\u0098\u009E\u009F][\s\S]*?(?:\u009C|\u001B\\)|\u009B[0-?]*[ -/]*[@-~]/g, '');
 }
 
 function MissionList({ title, items }: { title: string; items: string[] }) {
