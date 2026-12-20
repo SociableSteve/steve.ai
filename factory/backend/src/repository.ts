@@ -421,7 +421,10 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     const currentPullRequestHead = pr ? await runGit(workspace.repositoryPath, ['rev-parse', upstream]) : undefined;
     const currentHeadHasNoChanges = noTreeChanges && Boolean(pr) && parent === currentPullRequestHead;
     const noOp = currentHeadHasNoChanges && result.noChangesJustified === true;
-    if (result.noChangesJustified && !noOp)
+    // A no-change declaration is a no-op only when the candidate is exactly the
+    // current PR head. If the saved worktree contains unpublished changes, the
+    // tree itself is authoritative: verify and publish it like any other fix.
+    if (result.noChangesJustified && noTreeChanges && !noOp)
       throw new Error('No-op disposition requires an unchanged candidate tree at the current existing pull-request head');
     if (noTreeChanges && !noOp && (!pr || currentHeadHasNoChanges))
       throw new Error('Engineering execution produced no changes to publish');
@@ -501,6 +504,6 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     const details = await this.pullRequest(repo, workspace.branch, workspace.baseBranch, pr?.number, signal);
     if (!details) throw new Error('Push succeeded but no matching open pull request was found; retry to reconcile it');
     onUpdate({ pull_request_number: details.number, pull_request_url: details.url, pull_request_title: details.title });
-    return { commitSha, pullRequestNumber: details.number, pullRequestUrl: details.url, pullRequestTitle: details.title };
+    return { commitSha, pullRequestNumber: details.number, pullRequestUrl: details.url, pullRequestTitle: details.title, noChanges: noOp };
   }
 }

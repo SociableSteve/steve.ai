@@ -197,8 +197,8 @@ export class ConversationService implements MissionOperations {
     if (mission.status !== 'ready') throw new HttpError(409, 'Only ready missions can be commissioned');
     if (this.activeEngineering.has(id)) throw new HttpError(409, 'Mission already has an active engineering execution');
     const previous = this.getEngineeringExecution(id);
-    if (remediation && (!previous || previous.status !== 'completed' || !previous.pull_request_number))
-      throw new HttpError(409, 'Review remediation requires a completed execution with an existing pull request');
+    if (remediation && (!previous || !['completed', 'failed', 'budget_exhausted'].includes(previous.status) || !previous.pull_request_number))
+      throw new HttpError(409, 'Review remediation requires a completed or recoverable execution with an existing pull request');
     if (!remediation && previous && !['failed', 'budget_exhausted'].includes(previous.status))
       throw new HttpError(409, `Mission already has an engineering execution (${previous.status}); use remediation for an existing pull request`);
     const timestamp = now();
@@ -347,8 +347,10 @@ export class ConversationService implements MissionOperations {
       this.updateEngineering(missionId, { status: 'completed', commit_sha: published.commitSha,
         pull_request_number: published.pullRequestNumber, pull_request_url: published.pullRequestUrl,
         pull_request_title: published.pullRequestTitle, error: null, completed_at: now() });
-      if (result.noChangesJustified)
+      if (published.noChanges ?? result.noChangesJustified)
         this.addEngineeringProgress(missionId, `No-op remediation completed: no code changes were justified. ${result.summary}`);
+      else if (result.noChangesJustified)
+        this.addEngineeringProgress(missionId, `Previously implemented changes were verified and published to the existing pull request. ${result.summary}`);
       else
         this.addEngineeringProgress(missionId, `Engineering disposition: changes published and verified. ${result.summary}`);
       this.addEngineeringProgress(missionId, `Pull request opened: ${published.pullRequestUrl}`);
