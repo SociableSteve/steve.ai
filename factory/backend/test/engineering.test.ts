@@ -858,7 +858,8 @@ exit 2
       // then matches local HEAD, but still differs from the current PR tree.
       await writeFile(join(recoveredConflict.worktreePath, 'committed-remediation.txt'), 'saved local commit\n');
       localGit(['add', 'committed-remediation.txt']);
-      localGit(['commit', '-m', 'Save interrupted remediation']);
+      localGit(['-c', 'user.name=Factory Test', '-c', 'user.email=factory-test@example.com',
+        'commit', '-m', 'Save interrupted remediation']);
       const savedCandidate = localGit(['rev-parse', 'HEAD']);
       const recoveredCommitted = await operations.publish(firstMission, recoveredConflict,
         { summary: 'Verify and publish the saved local remediation.', verification: passed, finished: true, noChangesJustified: true });
