@@ -8,7 +8,7 @@ import { ConversationService } from '../src/service.ts';
 import { createApp } from '../src/app.ts';
 import type { AgentUsage } from '../src/agent.ts';
 import type { Mission, QAAssessment } from '../src/missions.ts';
-import { provisionVerificationDependencies, readCandidateFile, withVerificationWorkspace } from '../src/qa.ts';
+import { provisionVerificationDependencies, readCandidateFile, runQACommand, withVerificationWorkspace } from '../src/qa.ts';
 import { GitHubRepositoryOperations, isOutsideRootRelativePath } from '../src/repository.ts';
 import type { QAExecutor } from '../src/qa.ts';
 import type { RepositoryOperations } from '../src/engineering.ts';
@@ -279,6 +279,16 @@ test('verification snapshots reject nested symlinks without invoking checks', as
   }
 });
 
+test('candidate verification commands explicitly disable network egress', async () => {
+  let options: { cwd: string; timeoutMs: number; network?: boolean } | undefined;
+  const runner = async (_argv: string[], received: { cwd: string; timeoutMs: number; network?: boolean }) => {
+    options = received;
+    return { exitCode: 0, stdout: '', stderr: '' };
+  };
+  await runQACommand(['npm', 'test'], '/candidate', undefined, runner as never);
+  assert.deepEqual(options, { cwd: '/candidate', timeoutMs: 120_000, signal: undefined, network: false });
+});
+
 test('isolated QA dependencies are installed from committed lockfiles and failures are recorded', async () => {
   const root = join(directory, 'qa-dependency-workspace');
   const backend = join(root, 'factory', 'backend');
@@ -287,16 +297,17 @@ test('isolated QA dependencies are installed from committed lockfiles and failur
     await writeFile(join(packageRoot, 'package.json'), JSON.stringify({ name: 'qa-fixture', version: '1.0.0' }));
     await writeFile(join(packageRoot, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: {} }));
   }
-  const calls: { argv: string[]; cwd: string }[] = [];
+  const calls: { argv: string[]; cwd: string; network?: boolean }[] = [];
   const evidence: { command: string; exit_code: number }[][] = [];
   const progress: string[] = [];
-  const runner = async (argv: string[], options: { cwd: string }) => {
-    calls.push({ argv, cwd: options.cwd });
+  const runner = async (argv: string[], options: { cwd: string; network?: boolean }) => {
+    calls.push({ argv, cwd: options.cwd, network: options.network });
     return { exitCode: 0, stdout: 'dependencies installed', stderr: '' };
   };
   await provisionVerificationDependencies(root, (items) => evidence.push(items), (message) => progress.push(message), runner as never);
   assert.deepEqual(calls.map(({ argv }) => argv), [['npm', 'ci', '--ignore-scripts'], ['npm', 'ci', '--ignore-scripts']]);
   assert.deepEqual(calls.map(({ cwd }) => cwd), [root, backend]);
+  assert.deepEqual(calls.map(({ network }) => network), [false, false]);
   assert.deepEqual(evidence.at(-1)?.map(({ exit_code }) => exit_code), [0, 0]);
   assert.equal(progress.length, 2);
   await assert.rejects(provisionVerificationDependencies(root, () => {}, () => {}, async () => ({

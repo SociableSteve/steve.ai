@@ -77,13 +77,18 @@ export async function provisionVerificationDependencies(root: string, onVerifica
     // Candidate lifecycle hooks are untrusted code and must not run while
     // preparing the source tree used to collect verification evidence.
     const setupArgv = ['npm', 'ci', '--ignore-scripts'];
-    const setup = await commandRunner(setupArgv, { cwd: packageRoot, timeoutMs: 600_000, signal });
+    const setup = await commandRunner(setupArgv, { cwd: packageRoot, timeoutMs: 600_000, signal, network: false });
     const evidence = verificationEvidence(setupArgv, setup);
     evidenceItems.push(evidence); onVerification([...evidenceItems]);
     onProgress(`Isolated dependencies ${evidence.exit_code === 0 ? 'installed' : 'failed'} at ${relativeRoot}: ${evidence.summary}`);
     if (setup.exitCode !== 0) throw new Error(`QA dependency setup failed at ${relativeRoot}: ${evidence.summary}`);
   }
   return evidenceItems;
+}
+
+/** Candidate-controlled checks must not be able to contact external services. */
+export function runQACommand(argv: string[], cwd: string, signal?: AbortSignal, commandRunner: typeof runCommand = runCommand) {
+  return commandRunner(argv, { cwd, timeoutMs: defaultTimeoutMs, signal, network: false });
 }
 
 export type QAExecutor = { readonly model?: string; run(mission: Mission, candidate: QACandidate,
@@ -131,10 +136,10 @@ export class OpenAIQAExecutor implements QAExecutor {
       parameters: z.object({ path: z.string() }), execute: async ({ path }) => {
         return readCandidateFile(root, path);
       } });
-    const verify = tool({ name: 'verify_candidate', description: 'Run and record an actual test/build/lint/typecheck against this candidate commit. Commands run in the factory sandbox.',
+    const verify = tool({ name: 'verify_candidate', description: 'Run and record an actual test/build/lint/typecheck against this candidate commit in a sandbox with network egress disabled. Network-dependent checks are unverified.',
       parameters: z.object({ argv: z.array(z.string().max(4096)).min(1).max(64) }), execute: async ({ argv }) => {
         assertVerificationArgv(argv);
-        const output = await runCommand(argv, { cwd: verificationRoot, timeoutMs: defaultTimeoutMs, signal });
+        const output = await runQACommand(argv, verificationRoot, signal);
         const evidence = verificationEvidence(argv, output); verifications.push(evidence); onVerification([...verifications]);
         onProgress(`Independent verification ${evidence.exit_code === 0 ? 'passed' : 'failed'}: ${evidence.command}`);
         return JSON.stringify(evidence);
@@ -155,7 +160,7 @@ export class OpenAIQAExecutor implements QAExecutor {
     const prior = previous.flatMap((assessment) => assessment.findings.map((finding) => ({ assessment_id: assessment.assessment_id,
       target_commit: assessment.target_commit, ...finding })));
     const agent = new Agent({ name: 'Independent Quality Assurance Agent', model: this.model, tools: [readFile, verify, progress, record],
-      instructions: `You are an independent Quality Assurance assessor, not an engineering agent. You receive a fresh context and inspect only the supplied immutable candidate commit. You have read-only file access and verification commands; do not edit files, perform engineering remediation, mark findings resolved without evaluating the new candidate, merge, deploy, or accept the mission. Assess every original requirement and acceptance criterion, and appropriate engineering quality. Distinguish direct verified evidence (including command exit codes) from claims or unverified aspects. Run relevant project checks where feasible, recording each check. Findings must be specific and supported by evidence; severity must be calibrated. Readiness means assurance only, never authorization to merge/deploy/accept. Record the assessment exactly once using record_qa_assessment. For every earlier finding below, explicitly report resolved, outstanding, or superseded based on inspected evidence; resolved requires evidence the defect is fixed, superseded requires evidence the concern is no longer applicable. Do not omit prior findings.
+      instructions: `You are an independent Quality Assurance assessor, not an engineering agent. You receive a fresh context and inspect only the supplied immutable candidate commit. You have read-only file access and verification commands; do not edit files, perform engineering remediation, mark findings resolved without evaluating the new candidate, merge, deploy, or accept the mission. Assess every original requirement and acceptance criterion, and appropriate engineering quality. Distinguish direct verified evidence (including command exit codes) from claims or unverified aspects. Run relevant project checks where feasible, recording each check. Checks and dependency setup run with network egress disabled; if a check depends on network or cannot run without fetching dependencies, treat it as unverified and explain why rather than attempting network access. Findings must be specific and supported by evidence; severity must be calibrated. Readiness means assurance only, never authorization to merge/deploy/accept. Record the assessment exactly once using record_qa_assessment. For every earlier finding below, explicitly report resolved, outstanding, or superseded based on inspected evidence; resolved requires evidence the defect is fixed, superseded requires evidence the concern is no longer applicable. Do not omit prior findings.
 
 Original mission title: ${mission.title}
 Objective: ${mission.objective}
