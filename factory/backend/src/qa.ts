@@ -7,7 +7,7 @@ import { constants } from 'node:fs';
 import { Agent, Runner, tool } from '@openai/agents';
 import { z } from 'zod';
 import { defaultTimeoutMs, runCommand } from './command.ts';
-import { assertVerificationArgv, verificationEvidence } from './engineering.ts';
+import { assertVerificationArgv, usageFromRaw, verificationEvidence } from './engineering.ts';
 import type { VerificationEvidence } from './engineering.ts';
 import type { AgentUsage } from './agent.ts';
 import type { Mission, QAAssessment, QACriterionEvidence, QAFinding, QAFindingDisposition } from './missions.ts';
@@ -24,6 +24,12 @@ export const MAX_QA_VERIFICATION_BUDGET_MS = 15 * 60 * 1000;
 export const MAX_QA_VERIFICATION_CHECKS = 10;
 const QA_COPY_CHUNK_BYTES = 64 * 1024;
 const MAX_REPORTED_OVERSIZED_FILES = 100;
+export const MAX_QA_DISCOVERY_ENTRIES = 10_000;
+export const MAX_QA_DISCOVERY_FILES = 400;
+export const MAX_QA_DISCOVERY_DEPTH = 12;
+export const MAX_QA_DISCOVERY_OUTPUT_BYTES = 24_000;
+export const MAX_QA_DISCOVERY_TOTAL_ENTRIES = 20_000;
+export const MAX_QA_DISCOVERY_TOTAL_OUTPUT_BYTES = 100_000;
 type SnapshotState = { copiedBytes: number; oversizedFiles: string[]; oversizedFileCount: number; entries: number; traversalLimit?: string };
 type SnapshotLimits = { maxEntries?: number; maxDepth?: number };
 
@@ -272,6 +278,90 @@ export async function readCandidateFile(root: string, input: string) {
   return data.toString('utf8');
 }
 
+export type QADiscoveryBudget = { entries: number; outputBytes: number };
+export function createQADiscoveryBudget(): QADiscoveryBudget { return { entries: 0, outputBytes: 0 }; }
+
+export function qaUsageFromResponses(final: { requests: number; inputTokens: number; outputTokens: number; totalTokens: number },
+  responses: { rawUsage?: Record<string, unknown> }[], elapsedMs: number): AgentUsage {
+  const detailTotal = (field: 'input_tokens_details' | 'output_tokens_details', key: string) => responses.reduce((total, item) => {
+    const details = item.rawUsage?.[field];
+    const value = details && typeof details === 'object' ? (details as Record<string, unknown>)[key] : undefined;
+    return total + (typeof value === 'number' ? value : 0);
+  }, 0);
+  const complete = responses.length > 0 && responses.every(({ rawUsage }) => {
+    const input = rawUsage?.input_tokens_details, output = rawUsage?.output_tokens_details;
+    return typeof rawUsage?.input_tokens === 'number' && typeof rawUsage.output_tokens === 'number' &&
+      typeof rawUsage.total_tokens === 'number' && Boolean(input && typeof input === 'object' && typeof (input as Record<string, unknown>).cached_tokens === 'number') &&
+      Boolean(output && typeof output === 'object' && typeof (output as Record<string, unknown>).reasoning_tokens === 'number');
+  });
+  return { requests: final.requests, input_tokens: final.inputTokens, cached_input_tokens: detailTotal('input_tokens_details', 'cached_tokens'),
+    output_tokens: final.outputTokens, reasoning_tokens: detailTotal('output_tokens_details', 'reasoning_tokens'), total_tokens: final.totalTokens,
+    elapsed_ms: elapsedMs, usage_status: complete ? 'complete' : 'partial' };
+}
+
+/** Bounded filename-only discovery. Symlinks and repository metadata are never traversed or returned. */
+export async function discoverCandidateFiles(root: string, input: string, signal: AbortSignal,
+  budget: QADiscoveryBudget = createQADiscoveryBudget()) {
+  const candidateRoot = await realpath(root);
+  if (input.includes('\0') || Buffer.byteLength(input) > 1024) throw new Error('Invalid or overlong discovery path');
+  const directory = resolve(candidateRoot, input || '.');
+  const rel = relative(candidateRoot, directory);
+  if (rel === '..' || rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(rel) ||
+    rel.split(/[\\/]/).some((part) => part.toLowerCase() === '.git'))
+    throw new Error('Discovery path must stay inside the read-only QA candidate');
+  let current = candidateRoot;
+  for (const component of rel.split(/[\\/]/).filter(Boolean)) {
+    current = join(current, component);
+    const info = await lstat(current);
+    if (info.isSymbolicLink() || !info.isDirectory()) throw new Error('Discovery can only traverse regular candidate directories');
+  }
+  const canonicalDirectory = await realpath(directory);
+  const canonicalRelative = relative(candidateRoot, canonicalDirectory);
+  if (canonicalRelative === '..' || canonicalRelative.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(canonicalRelative))
+    throw new Error('Discovery path must stay inside the read-only QA candidate');
+
+  const files: string[] = [];
+  const responseOverhead = Buffer.byteLength(JSON.stringify({ directory: rel ? rel.split(/[\\/]/).join('/') : '.', files: [], entries_scanned: 0, truncated: false, reason: '' }));
+  let entriesScanned = 0, outputBytes = 0, truncated = false, reason: string | undefined;
+  const stop = (message: string) => { truncated = true; reason = message; };
+  const visit = async (folder: string, depth: number): Promise<void> => {
+    if (signal.aborted) throw new Error('QA candidate discovery cancelled');
+    if (depth > MAX_QA_DISCOVERY_DEPTH) { stop(`Traversal depth limit (${MAX_QA_DISCOVERY_DEPTH}) reached`); return; }
+    const folderReal = await realpath(folder);
+    const folderRel = relative(candidateRoot, folderReal);
+    if (folderRel === '..' || folderRel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(folderRel))
+      throw new Error('Discovery cannot leave the read-only QA candidate');
+    const entries = await opendir(folderReal);
+    for await (const entry of entries) {
+      if (signal.aborted) throw new Error('QA candidate discovery cancelled');
+      if (entry.name.toLowerCase() === '.git') continue;
+      if (entriesScanned >= MAX_QA_DISCOVERY_ENTRIES || budget.entries >= MAX_QA_DISCOVERY_TOTAL_ENTRIES) {
+        stop('Aggregate discovery entry limit reached'); break;
+      }
+      entriesScanned++; budget.entries++;
+      if (entry.isSymbolicLink()) continue;
+      const child = join(folderReal, entry.name);
+      if (entry.isDirectory()) {
+        if (depth >= MAX_QA_DISCOVERY_DEPTH) { stop(`Traversal depth limit (${MAX_QA_DISCOVERY_DEPTH}) reached`); break; }
+        const info = await lstat(child);
+        if (!info.isSymbolicLink() && info.isDirectory()) await visit(child, depth + 1);
+      } else if (entry.isFile()) {
+        const path = relative(candidateRoot, child).split(/[\\/]/).join('/');
+        const size = Buffer.byteLength(JSON.stringify(path)) + (files.length ? 1 : 0);
+        if (files.length >= MAX_QA_DISCOVERY_FILES || responseOverhead + outputBytes + size > MAX_QA_DISCOVERY_OUTPUT_BYTES ||
+          budget.outputBytes + responseOverhead + size > MAX_QA_DISCOVERY_TOTAL_OUTPUT_BYTES) {
+          stop('Discovery output limit reached'); break;
+        }
+        files.push(path); outputBytes += size; budget.outputBytes += size;
+      }
+      if (truncated) break;
+    }
+  };
+  await visit(canonicalDirectory, 1);
+  budget.outputBytes += responseOverhead;
+  return { directory: rel ? rel.split(/[\\/]/).join('/') : '.', files, entries_scanned: entriesScanned, truncated, ...(reason ? { reason } : {}) };
+}
+
 export class OpenAIQAExecutor implements QAExecutor {
   readonly model: string;
   constructor(model: string, private readonly maxTurns = 60) { this.model = model; }
@@ -281,14 +371,24 @@ export class OpenAIQAExecutor implements QAExecutor {
     const npmCachePath = await mkdtemp(join(tmpdir(), 'factory-qa-npm-cache-'));
     const commandRunner = createBudgetedQACommandRunner();
     const consumeVerificationAttempt = createQAVerificationAttemptBudget();
+    const discoveryBudget = createQADiscoveryBudget();
+    const activeTools = new Set<Promise<unknown>>();
+    const trackTool = <T>(operation: () => Promise<T>): Promise<T> => {
+      const pending = operation(); activeTools.add(pending);
+      void pending.then(() => activeTools.delete(pending), () => activeTools.delete(pending));
+      return pending;
+    };
     let resultValue: { readiness: 'ready' | 'ready_with_findings' | 'not_ready'; summary: string; findings: QAFinding[];
       dispositions: QAFindingDisposition[]; criterion_evidence: QACriterionEvidence[] } | undefined;
     const readFile = tool({ name: 'read_candidate_file', description: 'Read UTF-8 source or project guidance from the specified candidate commit. No write access is available.',
-      parameters: z.object({ path: z.string() }), execute: async ({ path }) => {
-        return readCandidateFile(root, path);
-      } });
+      parameters: z.object({ path: z.string() }), execute: ({ path }) => trackTool(() => readCandidateFile(root, path)) });
+    const discover = tool({ name: 'discover_candidate_files', description: 'List bounded relative file paths in a candidate directory. Read-only; does not follow symlinks or expose .git. The result explicitly reports truncation; narrow the directory argument to explore a subtree.',
+      parameters: z.object({ directory: z.string().max(1024).default('.') }), execute: ({ directory }) => trackTool(async () => {
+        if (signal.aborted) throw new Error('QA candidate discovery cancelled');
+        return JSON.stringify(await discoverCandidateFiles(root, directory, signal, discoveryBudget));
+      }) });
     const verify = tool({ name: 'verify_candidate', description: 'Run and record an actual test/build/lint/typecheck against this candidate commit in a sandbox with network egress disabled and a shared per-assessment command-time budget. Network-dependent checks are unverified.',
-      parameters: z.object({ argv: z.array(z.string().max(4096)).min(1).max(64) }), execute: async ({ argv }) => {
+      parameters: z.object({ argv: z.array(z.string().max(4096)).min(1).max(64) }), execute: ({ argv }) => trackTool(async () => {
         assertVerificationArgv(argv);
         if (!consumeVerificationAttempt()) {
           const evidence = verificationEvidence(argv, { exitCode: 124, stdout: '', stderr: '',
@@ -315,7 +415,7 @@ export class OpenAIQAExecutor implements QAExecutor {
         const evidence = verificationEvidence(argv, output); verifications.push(evidence); onVerification([...verifications]);
         onProgress(`Independent verification ${evidence.exit_code === 0 ? 'passed' : 'failed'}: ${evidence.command}`);
         return JSON.stringify(evidence);
-      } });
+      }) });
     const progress = tool({ name: 'report_qa_progress', description: 'Report concise progress in this independent QA assessment.',
       parameters: z.object({ message: z.string().min(1).max(1000) }), execute: async ({ message }) => { onProgress(message); return 'Progress recorded'; } });
     const record = tool({ name: 'record_qa_assessment', description: 'Persist your completed independent readiness assessment and evidence-based findings. This only records QA; it cannot modify engineering, accept, merge, or deploy.',
@@ -326,14 +426,21 @@ export class OpenAIQAExecutor implements QAExecutor {
       execute: async (value) => {
         if (value.dispositions.some(({ finding_id }) => !previous.some(({ findings }) => findings.some((finding) => finding.id === finding_id))))
           throw new Error('Disposition must refer to a finding from an earlier independent assessment');
+        const dispositions = value.dispositions.map((disposition) => {
+          const source = previous.find((assessment) => assessment.findings.some(({ id }) => id === disposition.finding_id));
+          const finding = source?.findings.find(({ id }) => id === disposition.finding_id);
+          if (!source || !finding) throw new Error('Disposition source finding is not present in earlier QA history');
+          return { ...disposition, source_assessment_id: source.assessment_id, source_commit: source.target_commit,
+            source_finding_title: finding.title, source_finding_severity: finding.severity };
+        });
         resultValue = { readiness: value.readiness, summary: value.summary,
-          findings: value.findings.map((finding) => ({ ...finding, id: randomUUID() })), dispositions: value.dispositions,
+          findings: value.findings.map((finding) => ({ ...finding, id: randomUUID() })), dispositions,
           criterion_evidence: value.criterion_evidence };
         return 'QA assessment recorded';
       } });
     const prior = previous.flatMap((assessment) => assessment.findings.map((finding) => ({ assessment_id: assessment.assessment_id,
       target_commit: assessment.target_commit, ...finding })));
-    const agent = new Agent({ name: 'Independent Quality Assurance Agent', model: this.model, tools: [readFile, verify, progress, record],
+    const agent = new Agent({ name: 'Independent Quality Assurance Agent', model: this.model, tools: [discover, readFile, verify, progress, record],
       instructions: `You are an independent Quality Assurance assessor, not an engineering agent. You receive a fresh context and inspect only the supplied immutable candidate commit. You have read-only file access and verification commands; do not edit files, perform engineering remediation, mark findings resolved without evaluating the new candidate, merge, deploy, or accept the mission. Assess every original requirement and acceptance criterion, and appropriate engineering quality. Distinguish direct verified evidence (including command exit codes) from claims or unverified aspects. Run relevant project checks where feasible, recording each check. Dependency installation is a separate, sandboxed lockfile-verified setup phase with scripts disabled and a private per-assessment npm cache; candidate checks run with network egress disabled. Findings must be specific and supported by evidence; severity must be calibrated. Readiness means assurance only, never authorization to merge/deploy/accept. In criterion_evidence, provide exactly one evidence-based explanation for the objective and every requirement and acceptance criterion, citing relevant inspected files or verification results; an unrelated passing command is not evidence for a criterion. Record the assessment exactly once using record_qa_assessment. For every earlier finding below, explicitly report resolved, outstanding, or superseded based on inspected evidence; resolved requires evidence the defect is fixed, superseded requires evidence the concern is no longer applicable. Do not omit prior findings.
 
 Original mission title: ${mission.title}
@@ -345,18 +452,33 @@ Candidate commit: ${candidate.commitSha}
 Earlier QA findings requiring reassessment:\n${JSON.stringify(prior)}
 Do not treat engineering claims as QA evidence. A passing test does not by itself establish complete mission coverage. If a check cannot be run, explain why and treat it as unverified.` });
     const started = performance.now(), runner = new Runner({ tracingDisabled: true, modelSettings: { preserveRawUsage: true, parallelToolCalls: false } });
-    let response;
+    let partial: AgentUsage = { requests: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0,
+      reasoning_tokens: 0, total_tokens: 0, elapsed_ms: 0, usage_status: 'partial' };
+    let response: any;
     try {
-      response = await runner.run(agent, `Independently assess commit ${candidate.commitSha}. Begin by inspecting repository instructions and build/test configuration, then inspect implementation against the mission and run suitable checks. Each verification check is provisioned and run in a fresh copy of the candidate, so mutations from one check cannot affect another. Dependency setup uses a private cache populated in an isolated setup phase with candidate lifecycle scripts disabled; candidate checks run in a fresh offline sandbox. All verification subprocesses share one bounded per-assessment time budget, and the number of independent checks is capped. Snapshot omissions are recorded as an independent readiness blocker and must be reported as unverified. A failed isolated setup is evidence that dependent checks are unverified, not a reason to stop this assessment; continue inspecting the source and report any checks that cannot run.`, { signal, maxTurns: this.maxTurns });
+      response = await runner.run(agent, `Independently assess commit ${candidate.commitSha}. Begin by discovering repository instructions and build/test files, then inspect implementation against the mission and run suitable checks. Discovery is filename-only, read-only, bounded, and reports truncation. Each verification check is provisioned and run in a fresh copy of the candidate, so mutations from one check cannot affect another. Dependency setup uses a private cache populated in an isolated setup phase with candidate lifecycle scripts disabled; candidate checks run in a fresh offline sandbox. All verification subprocesses share one bounded per-assessment time budget, and the number of independent checks is capped. Snapshot omissions are recorded as an independent readiness blocker and must be reported as unverified. A failed isolated setup is evidence that dependent checks are unverified, not a reason to stop this assessment; continue inspecting the source and report any checks that cannot run.`, { signal, maxTurns: this.maxTurns, stream: true });
+      for await (const event of response) {
+        if (event.type !== 'raw_model_stream_event') continue;
+        const data = event.data as Record<string, unknown> | undefined;
+        if (data?.type !== 'response_done') continue;
+        partial = usageFromRaw(data.response ?? event.data, partial);
+        partial.elapsed_ms = Math.round(performance.now() - started);
+        onUsage(partial);
+      }
+      await response.completed;
+      const final = response.runContext.usage;
+      partial = qaUsageFromResponses(final, response.rawResponses as { rawUsage?: Record<string, unknown> }[],
+        Math.round(performance.now() - started));
+      onUsage(partial);
+    } catch (error) {
+      onUsage({ ...partial, elapsed_ms: Math.round(performance.now() - started), usage_status: 'partial' });
+      throw error;
     } finally {
+      // Cancellation/error must not remove shared setup state while the SDK or its tools are still settling.
+      if (response?.completed) await Promise.resolve(response.completed).catch(() => {});
+      while (activeTools.size) await Promise.allSettled([...activeTools]);
       await rm(npmCachePath, { recursive: true, force: true });
     }
-    const final = response.runContext.usage;
-    const usage: AgentUsage = { requests: final.requests, input_tokens: final.inputTokens,
-      cached_input_tokens: final.inputTokensDetails.reduce((n, d) => n + (typeof d.cachedTokens === 'number' ? d.cachedTokens : 0), 0), output_tokens: final.outputTokens,
-      reasoning_tokens: final.outputTokensDetails.reduce((n, d) => n + (typeof d.reasoningTokens === 'number' ? d.reasoningTokens : 0), 0), total_tokens: final.totalTokens,
-      elapsed_ms: Math.round(performance.now() - started), usage_status: response.rawResponses.length ? 'complete' : 'partial' };
-    onUsage(usage);
     if (!resultValue) throw new Error('QA agent did not record a structured assessment');
     return resultValue;
   }

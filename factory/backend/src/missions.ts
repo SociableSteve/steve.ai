@@ -1,7 +1,8 @@
 export type MissionStatus = 'draft' | 'ready';
 export type QAStatus = 'queued' | 'preparing' | 'assessing' | 'completed' | 'failed';
 export type QAFinding = { id: string; severity: 'critical' | 'high' | 'medium' | 'low' | 'info'; title: string; evidence: string; requirement?: string };
-export type QAFindingDisposition = { finding_id: string; disposition: 'resolved' | 'outstanding' | 'superseded'; evidence: string };
+export type QAFindingDisposition = { finding_id: string; disposition: 'resolved' | 'outstanding' | 'superseded'; evidence: string;
+  source_assessment_id?: string; source_commit?: string; source_finding_title?: string; source_finding_severity?: QAFinding['severity'] };
 export type QACriterionEvidence = { criterion: string; evidence: string };
 export type QAAssessment = { assessment_id: string; mission_id: string; target_commit: string; status: QAStatus;
   readiness: 'ready' | 'ready_with_findings' | 'not_ready' | null; summary: string; findings: QAFinding[];

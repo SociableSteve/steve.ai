@@ -290,7 +290,7 @@ export class ConversationService implements MissionOperations {
       const row = queued.find(({ mission_id }) => !activeMissions.has(mission_id));
       if (!row) return;
       const controller = new AbortController();
-      const task = Promise.resolve().then(() => this.executeQA(row.assessment_id, controller.signal))
+      const task = Promise.resolve().then(() => this.drainableRepositoryOperation(this.executeQA(row.assessment_id, controller.signal)))
         .catch((error) => console.error('Unexpected QA assessment failure', error))
         .finally(() => { this.activeQA.delete(row.assessment_id); this.scheduleQAPump(); });
       this.activeQA.set(row.assessment_id, Object.assign({ controller, task }, { missionId: row.mission_id }));
@@ -302,6 +302,7 @@ export class ConversationService implements MissionOperations {
     const repository = this.engineeringRepository!, executor = this.qaExecutor!;
     const initial = this.database.connection.prepare('SELECT * FROM qa_assessments WHERE assessment_id=?').get(assessmentId) as Record<string, unknown>;
     const missionId = initial.mission_id as string;
+    if (signal.aborted) return;
     const mission = initial.mission_json && initial.mission_json !== '{}'
       ? JSON.parse(initial.mission_json as string) as Mission : this.getMission(missionId);
     let candidate: { worktreePath: string; commitSha: string } | undefined;
@@ -314,11 +315,28 @@ export class ConversationService implements MissionOperations {
       const history = this.getQAAssessments(missionId).filter(({ assessment_id, status }) => assessment_id !== assessmentId && status === 'completed');
       this.updateQA(assessmentId, { status: 'assessing', target_commit: candidate.commitSha });
       const assessment = await executor.run(mission, candidate, history,
-        (message) => this.addQAProgress(assessmentId, message),
-        (usage) => this.updateQA(assessmentId, { usage }),
-        (verification) => this.updateQA(assessmentId, { verification }), signal);
+        (message) => {
+          const state = this.getQAAssessments(missionId).find(({ assessment_id }) => assessment_id === assessmentId)?.status;
+          if (!signal.aborted && state && ['preparing', 'assessing'].includes(state)) this.addQAProgress(assessmentId, message);
+        },
+        (usage) => {
+          const current = this.getQAAssessments(missionId).find(({ assessment_id }) => assessment_id === assessmentId);
+          if (!current || current.status === 'completed' || this.databaseClosed) return;
+          this.updateQA(assessmentId, { usage: { ...usage, usage_status: signal.aborted || current.status === 'failed' ? 'partial' : usage.usage_status } });
+        },
+        (verification) => {
+          const state = this.getQAAssessments(missionId).find(({ assessment_id }) => assessment_id === assessmentId)?.status;
+          if (!signal.aborted && state && ['preparing', 'assessing'].includes(state)) this.updateQA(assessmentId, { verification });
+        }, signal);
       const priorFindings = history.flatMap(({ findings }) => findings);
-      const dispositionIds = assessment.dispositions.map(({ finding_id }) => finding_id);
+      const dispositions = assessment.dispositions.map((disposition) => {
+        const source = history.find(({ findings }) => findings.some(({ id }) => id === disposition.finding_id));
+        const finding = source?.findings.find(({ id }) => id === disposition.finding_id);
+        if (!source || !finding) throw new Error('Disposition must reference an original finding in completed QA history');
+        return { ...disposition, source_assessment_id: source.assessment_id, source_commit: source.target_commit,
+          source_finding_title: finding.title, source_finding_severity: finding.severity };
+      });
+      const dispositionIds = dispositions.map(({ finding_id }) => finding_id);
       if (new Set(dispositionIds).size !== dispositionIds.length ||
         priorFindings.some(({ id }) => !dispositionIds.includes(id)) ||
         dispositionIds.some((finding_id) => !priorFindings.some(({ id }) => id === finding_id)))
@@ -376,7 +394,7 @@ export class ConversationService implements MissionOperations {
         summary = `${summary} Mission criteria were not fully mapped to independent evidence; delivery is not ready.`;
       }
       this.updateQA(assessmentId, { status: 'completed', readiness, summary,
-        findings, criterion_evidence: assessment.criterion_evidence, prior_finding_dispositions: assessment.dispositions, completed_at: now(), error: null });
+        findings, criterion_evidence: assessment.criterion_evidence, prior_finding_dispositions: dispositions, completed_at: now(), error: null });
       this.addQAProgress(assessmentId, `Independent QA completed: ${readiness}${verificationGap ? ' (verification gap; not ready)' : ''}. This assurance result does not accept, merge, or deploy.`);
     } catch (error) {
       if (signal.aborted) return;
@@ -884,9 +902,10 @@ export class ConversationService implements MissionOperations {
     }
     for (const [assessmentId, execution] of this.activeQA) {
       execution.controller.abort();
-      const row = this.database.connection.prepare('SELECT status FROM qa_assessments WHERE assessment_id=?').get(assessmentId) as { status: string } | undefined;
+      const row = this.database.connection.prepare('SELECT status,mission_id,usage_json FROM qa_assessments WHERE assessment_id=?').get(assessmentId) as { status: string; mission_id: string; usage_json: string } | undefined;
       if (row && !['completed', 'failed'].includes(row.status)) {
-        this.updateQA(assessmentId, { status: 'failed', error: 'Factory stopped during QA assessment', completed_at: now() });
+        this.updateQA(assessmentId, { status: 'failed', error: 'Factory stopped during QA assessment',
+          usage: { ...emptyEngineeringUsage, ...JSON.parse(row.usage_json), usage_status: 'partial' }, completed_at: now() });
         this.addQAProgress(assessmentId, 'Factory shutdown interrupted QA; no readiness conclusion was produced.');
       }
     }

@@ -1466,6 +1466,18 @@ describe('conversation workspace', () => {
       conversation_id: 'conversation-a',
       created_at: '2025-01-01',
       updated_at: '2025-01-02',
+      qa_assessments: [
+        { assessment_id: 'qa-source-assessment', target_commit: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', status: 'completed',
+          readiness: 'not_ready', summary: 'Initial independent findings', findings: [{ id: 'finding-stable-123', severity: 'high',
+            title: 'Missing integration evidence', evidence: 'The integration path was not verified.' }], criterion_evidence: [],
+          prior_finding_dispositions: [], progress: [], verification: [], usage: { ...totals, usage_status: 'complete' }, model: 'qa-model', error: null },
+        { assessment_id: 'qa-followup-assessment', target_commit: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', status: 'completed',
+          readiness: 'ready_with_findings', summary: 'Reassessed independently', findings: [], criterion_evidence: [],
+          prior_finding_dispositions: [{ finding_id: 'finding-stable-123', disposition: 'resolved', evidence: 'The missing test was added and verified.',
+            source_assessment_id: 'qa-source-assessment', source_commit: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            source_finding_title: 'Missing integration evidence', source_finding_severity: 'high' }],
+          progress: [], verification: [], usage: { ...totals, usage_status: 'complete' }, model: 'qa-model', error: null },
+      ],
       engineering_execution: {
         execution_id: 'execution-1', mission_id: 'mission-1', status: 'completed', progress: [{ at: '2025-01-02', message: 'Implementation complete' }],
         usage: { ...totals, requests: 2, usage_status: 'complete' }, model: 'engineering-model-1',
@@ -1503,6 +1515,11 @@ describe('conversation workspace', () => {
     expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('18 tokens');
     expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('engineering-model-1');
     expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('Candidate 0123456789ab');
+    const assurance = screen.getByRole('region', { name: 'Independent QA history' });
+    expect(assurance).toHaveTextContent('finding-stable-123');
+    expect(assurance).toHaveTextContent('Missing integration evidence');
+    expect(assurance).toHaveTextContent('qa-source-assessment');
+    expect(assurance).toHaveTextContent('resolved');
     expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('Implementation complete');
     const execution = screen.getByRole('region', { name: 'Engineering execution' });
     expect(execution).toHaveTextContent('2 checks · 1 passed · 1 failed');

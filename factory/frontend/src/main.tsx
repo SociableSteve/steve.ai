@@ -50,7 +50,7 @@ type QAAssessment = {
   readiness: 'ready' | 'ready_with_findings' | 'not_ready' | null; summary: string;
   findings: { id: string; severity: string; title: string; evidence: string }[];
   criterion_evidence: { criterion: string; evidence: string }[];
-  prior_finding_dispositions: { finding_id: string; disposition: string; evidence: string }[];
+  prior_finding_dispositions: { finding_id: string; disposition: string; evidence: string; source_assessment_id?: string; source_commit?: string; source_finding_title?: string; source_finding_severity?: string }[];
   progress: { at: string; message: string }[]; verification: { command: string; exit_code: number; summary: string }[];
   usage: Usage & { requests: number; usage_status: 'complete' | 'partial' }; model: string | null; error: string | null;
 };
@@ -1409,9 +1409,9 @@ function MissionWorkspace({
                 <p>{assessment.summary || assessment.error || 'Assessment in progress.'}</p>
                 <dl className="engineering-meta"><div><dt>Model</dt><dd>{assessment.model ?? 'pending'}</dd></div>
                   <div><dt>Usage</dt><dd>{number(assessment.usage.total_tokens)} tokens · {assessment.usage.usage_status}</dd></div></dl>
-                {assessment.findings.map((finding) => <p key={finding.id}><strong>{finding.severity}: {finding.title}</strong><br />{finding.evidence}</p>)}
+                {assessment.findings.map((finding) => <p key={finding.id}><strong>{finding.severity}: {finding.title}</strong><br /><code>Finding {finding.id}</code><br />{finding.evidence}</p>)}
                 {assessment.criterion_evidence.map((item) => <p key={item.criterion}><strong>Mission criterion: {item.criterion}</strong><br />{item.evidence}</p>)}
-                {assessment.prior_finding_dispositions.map((item) => <p key={item.finding_id}>Prior finding {item.disposition}: {item.evidence}</p>)}
+                {assessment.prior_finding_dispositions.map((item) => <p key={item.finding_id}>Prior finding <code>{item.finding_id}</code> ({item.source_finding_severity ?? 'unknown'}: {item.source_finding_title ?? 'source finding'} from {item.source_assessment_id ?? 'earlier assessment'} · {item.source_commit?.slice(0, 12) ?? 'commit unavailable'}) — {item.disposition}: {item.evidence}</p>)}
                 {assessment.verification.map((item, index) => <p key={`${item.command}-${index}`}>{item.exit_code === 0 ? 'Verified' : 'Failed'} · <code>{item.command}</code>: {item.summary}</p>)}
                 {assessment.progress.map(({ at, message }, index) => <p key={`${at}-${index}`}>{new Date(at).toLocaleString()} · {message}</p>)}
               </details>)}

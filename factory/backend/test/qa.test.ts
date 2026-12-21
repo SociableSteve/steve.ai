@@ -7,8 +7,9 @@ import { after, before, test } from 'node:test';
 import { ConversationService } from '../src/service.ts';
 import { createApp } from '../src/app.ts';
 import type { AgentUsage } from '../src/agent.ts';
+import { usageFromRaw } from '../src/engineering.ts';
 import type { Mission, QAAssessment } from '../src/missions.ts';
-import { MAX_QA_CANDIDATE_FILE_BYTES, createBudgetedQACommandRunner, createQAVerificationAttemptBudget, provisionVerificationDependencies, readCandidateFile, runFreshVerificationCheck, runQACommand, withVerificationWorkspace } from '../src/qa.ts';
+import { MAX_QA_CANDIDATE_FILE_BYTES, MAX_QA_DISCOVERY_FILES, createBudgetedQACommandRunner, createQADiscoveryBudget, createQAVerificationAttemptBudget, discoverCandidateFiles, provisionVerificationDependencies, qaUsageFromResponses, readCandidateFile, runFreshVerificationCheck, runQACommand, withVerificationWorkspace } from '../src/qa.ts';
 import { GitHubRepositoryOperations, isOutsideRootRelativePath } from '../src/repository.ts';
 import type { QAExecutor } from '../src/qa.ts';
 import type { RepositoryOperations } from '../src/engineering.ts';
@@ -91,11 +92,20 @@ test('QA commissioning persists an independent assessment and reassessment witho
     const history2 = await waitFor(service, mission.id, 2);
     assert.deepEqual(history2[0].findings[0], frozenFinding);
     assert.deepEqual(history2[1].prior_finding_dispositions, [{ finding_id: frozenFinding.id, disposition: 'resolved',
-      evidence: 'Rechecked the cited code at this candidate commit; the defect is absent.' }]);
+      evidence: 'Rechecked the cited code at this candidate commit; the defect is absent.', source_assessment_id: history1[0].assessment_id,
+      source_commit: firstCommit, source_finding_title: frozenFinding.title, source_finding_severity: frozenFinding.severity }]);
     assert.equal(history2[1].target_commit, nextCommit);
     assert.throws(() => service.reassessQA(mission.id, firstCommit.toUpperCase()), /already completed an assessment/);
-    assert.equal(service.getQAAssessments(mission.id).length, 2);
-    assert.deepEqual(candidates, [firstCommit, nextCommit]);
+    const thirdCommit = 'c'.repeat(40); seedEngineeringCandidate(service, mission.id, thirdCommit);
+    service.reassessQA(mission.id, thirdCommit);
+    const history3 = await waitFor(service, mission.id, 3);
+    assert.deepEqual(history3[2].prior_finding_dispositions.map(({ finding_id, source_assessment_id, source_commit }) =>
+      ({ finding_id, source_assessment_id, source_commit })), [
+      { finding_id: frozenFinding.id, source_assessment_id: history1[0].assessment_id, source_commit: firstCommit },
+      { finding_id: `finding-${nextCommit[0]}`, source_assessment_id: history2[1].assessment_id, source_commit: nextCommit },
+    ]);
+    assert.equal(service.getQAAssessments(mission.id).length, 3);
+    assert.deepEqual(candidates, [firstCommit, nextCommit, thirdCommit]);
     assert.equal(seen[0].mission.objective, 'Inspect delivery');
     assert.deepEqual(seen[0].mission.requirements, ['Preserve history']);
     assert.deepEqual(seen[0].mission.acceptance_criteria, ['Evidence is recorded']);
@@ -105,7 +115,7 @@ test('QA commissioning persists an independent assessment and reassessment witho
     assert.equal(service.getQAAssessments(mission.id)[0].findings[0].title, frozenFinding.title);
     await service.close();
     const reopened = new ConversationService({ databasePath: join(directory, 'qa-history.sqlite'), model: 'owner', executor: { async run() { return usage; } } });
-    try { assert.equal(reopened.getMission(mission.id).qa_assessments.length, 2); }
+    try { assert.equal(reopened.getMission(mission.id).qa_assessments.length, 3); }
     finally { await reopened.close(); }
   } finally { await service.close(); }
 });
@@ -343,6 +353,8 @@ test('shutdown during candidate preparation cannot revive a failed assessment or
     await preparing;
     const closing = service.close();
     assert.equal(service.getQAAssessments(mission.id)[0].status, 'failed');
+    await new Promise((resolve) => setTimeout(resolve, 1_050));
+    assert.equal(removals, 0, 'shutdown must drain candidate preparation before its later cleanup');
     release();
     await closing;
     assert.equal(executorCalls, 0);
@@ -351,6 +363,47 @@ test('shutdown during candidate preparation cannot revive a failed assessment or
       executor: { async run() { return usage; } } });
     try { assert.equal(reopened.getQAAssessments(mission.id)[0].status, 'failed'); }
     finally { await reopened.close(); }
+  } finally { release(); await service.close(); }
+});
+
+test('shutdown drains an in-flight QA assessment, preserves late partial usage, then removes its candidate', async () => {
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  let removals = 0;
+  const repository = { async prepareCandidate(id: string, commitSha: string) {
+    return { worktreePath: join(directory, id), commitSha };
+  }, async removeCandidate() { removals++; } } as unknown as RepositoryOperations;
+  const executor: QAExecutor = { async run(_mission, _candidate, _history, _progress, onUsage, _onVerification, signal) {
+    onUsage({ ...usage, requests: 4, total_tokens: 88 }); entered();
+    await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+    await blocked;
+    onUsage({ ...usage, requests: 7, total_tokens: 144, usage_status: 'complete' });
+    return { readiness: 'ready', summary: 'late result must not revive shutdown', findings: [], criterion_evidence: [], dispositions: [] };
+  } };
+  const { service, mission } = setup('qa-shutdown-drain', executor, repository);
+  service.commissionQA(mission.id, firstCommit);
+  try {
+    await started;
+    const closing = service.close();
+    for (let attempt = 0; attempt < 100 && !service.getQAAssessments(mission.id)[0].status.includes('failed'); attempt++)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(service.getQAAssessments(mission.id)[0].status, 'failed');
+    assert.equal(removals, 0, 'candidate cleanup cannot race active assessor/tool work');
+    await new Promise((resolve) => setTimeout(resolve, 1_050));
+    assert.equal(removals, 0, 'shutdown must continue draining after its grace period');
+    release(); await closing;
+    assert.equal(removals, 1);
+    const reopened = new ConversationService({ databasePath: join(directory, 'qa-shutdown-drain.sqlite'), model: 'owner',
+      executor: { async run() { return usage; } } });
+    try {
+      const terminal = reopened.getQAAssessments(mission.id)[0];
+      assert.equal(terminal.status, 'failed');
+      assert.equal(terminal.readiness, null);
+      assert.equal(terminal.usage.requests, 7);
+      assert.equal(terminal.usage.total_tokens, 144);
+      assert.equal(terminal.usage.usage_status, 'partial', 'late SDK usage must not change terminal attempt accounting to complete');
+    } finally { await reopened.close(); }
   } finally { release(); await service.close(); }
 });
 
@@ -747,6 +800,77 @@ test('QA candidate file access rejects symlinks and traversal outside the immuta
   }
 });
 
+
+test('QA discovery lists useful candidate files, skips metadata and symlinks, and reports bounded truncation', async () => {
+  const candidate = join(directory, 'qa-discovery-candidate'), outside = join(directory, 'qa-discovery-outside');
+  await mkdir(join(candidate, 'factory', 'backend'), { recursive: true });
+  await mkdir(join(candidate, '.git'), { recursive: true });
+  await writeFile(join(candidate, 'factory', 'backend', 'src.ts'), 'source');
+  await writeFile(join(candidate, '.git', 'config'), 'metadata');
+  await writeFile(outside, 'outside');
+  await symlink(outside, join(candidate, 'linked-file'));
+  try {
+    const discovered = await discoverCandidateFiles(candidate, '.', new AbortController().signal);
+    assert.ok(discovered.files.includes('factory/backend/src.ts'));
+    assert.equal(discovered.files.some((path) => path.includes('.git')), false);
+    assert.equal(discovered.files.includes('linked-file'), false);
+    assert.equal(discovered.truncated, false);
+    const crowded = join(directory, 'qa-discovery-crowded');
+    await mkdir(crowded, { recursive: true });
+    await Promise.all(Array.from({ length: MAX_QA_DISCOVERY_FILES + 1 }, (_, index) =>
+      writeFile(join(crowded, `fixture-${index}.txt`), 'benign')));
+    const limited = await discoverCandidateFiles(crowded, '.', new AbortController().signal);
+    assert.equal(limited.files.length, MAX_QA_DISCOVERY_FILES);
+    assert.equal(limited.truncated, true);
+    assert.match(limited.reason ?? '', /output limit/);
+    const aggregate = createQADiscoveryBudget(); aggregate.entries = 20_000;
+    const aggregateLimited = await discoverCandidateFiles(crowded, '.', new AbortController().signal, aggregate);
+    assert.equal(aggregateLimited.truncated, true);
+    assert.match(aggregateLimited.reason ?? '', /entry limit/);
+    const cancelled = new AbortController(); cancelled.abort();
+    await assert.rejects(discoverCandidateFiles(candidate, '.', cancelled.signal), /cancelled/);
+  } finally { await rm(candidate, { recursive: true, force: true }); await rm(outside, { force: true }); }
+});
+
+test('QA usage preserves snake_case provider details and marks incomplete response metadata partial', () => {
+  const raw = { input_tokens: 12, output_tokens: 7, total_tokens: 19,
+    input_tokens_details: { cached_tokens: 5 }, output_tokens_details: { reasoning_tokens: 3 } };
+  assert.deepEqual(qaUsageFromResponses({ requests: 1, inputTokens: 12, outputTokens: 7, totalTokens: 19 }, [{ rawUsage: raw }], 25), {
+    requests: 1, input_tokens: 12, cached_input_tokens: 5, output_tokens: 7, reasoning_tokens: 3, total_tokens: 19,
+    elapsed_ms: 25, usage_status: 'complete' });
+  const incomplete = qaUsageFromResponses({ requests: 2, inputTokens: 20, outputTokens: 10, totalTokens: 30 },
+    [{ rawUsage: raw }, { rawUsage: { input_tokens: 8, output_tokens: 3, total_tokens: 11 } }], 40);
+  assert.equal(incomplete.cached_input_tokens, 5);
+  assert.equal(incomplete.reasoning_tokens, 3);
+  assert.equal(incomplete.usage_status, 'partial');
+  const eventUsage = usageFromRaw({ rawUsage: raw }, { requests: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0,
+    reasoning_tokens: 0, total_tokens: 0, elapsed_ms: 0, usage_status: 'partial' });
+  assert.equal(eventUsage.cached_input_tokens, 5);
+  assert.equal(eventUsage.reasoning_tokens, 3);
+});
+
+test('a cancelled in-flight QA tool keeps its fresh workspace until it settles, then removes it safely', async () => {
+  const candidate = join(directory, 'qa-inflight-tool-candidate'); await mkdir(candidate, { recursive: true });
+  await writeFile(join(candidate, 'source.txt'), 'immutable source');
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  const controller = new AbortController(); let workspace = '';
+  const commandRunner = async (_argv: string[], options: { cwd: string; signal?: AbortSignal }) => {
+    workspace = options.cwd; entered();
+    await new Promise<void>((resolve) => options.signal?.addEventListener('abort', () => resolve(), { once: true }));
+    await blocked;
+    return { exitCode: 130, stdout: '', stderr: '', error: 'cancelled' };
+  };
+  try {
+    const check = runFreshVerificationCheck(candidate, ['npm', 'test'], controller.signal, () => {}, () => {}, () => {}, commandRunner as never);
+    await started; controller.abort();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(await import('node:fs/promises').then(({ readFile }) => readFile(join(workspace, 'source.txt'), 'utf8')), 'immutable source');
+    release(); await check;
+    await assert.rejects(import('node:fs/promises').then(({ stat }) => stat(workspace)), { code: 'ENOENT' });
+  } finally { release(); await rm(candidate, { recursive: true, force: true }); }
+});
 
 test('oversized QA candidate files are skipped and reported without whole-file reads', async () => {
   const candidate = join(directory, 'qa-oversized-candidate');
