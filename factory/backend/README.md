@@ -18,8 +18,9 @@ npm ci
 export OPENAI_API_KEY=...
 # Optional; default is gpt-4.1-mini
 export OPENAI_MODEL=gpt-4.1-mini
-# Optional engineering model; independent of OPENAI_MODEL
+# Optional engineering and independent QA models; each is independent of OPENAI_MODEL
 export FACTORY_ENGINEERING_MODEL=gpt-4.1-mini
+export FACTORY_QA_MODEL=gpt-4.1-mini
 # Optional; defaults to ./data/factory.sqlite relative to this directory
 export FACTORY_DATABASE_PATH=./data/factory.sqlite
 # Required to enable mission engineering; point at a clean local checkout
@@ -54,10 +55,12 @@ There is intentionally no authentication or CORS policy in this local applicatio
 | `GET /conversations/:conversationId/usage` | Retrieve aggregated per-conversation resource usage, models used, and completeness status. |
 | `GET /conversations/:conversationId/turns/:turnId/events` | Subscribe to turn events using Server-Sent Events. |
 | `GET /missions` | List active persistent engineering missions, newest updated first. Use `?archived=true` to list archived missions. |
-| `GET /missions/:missionId` | Retrieve a mission by its stable UUID, latest engineering execution, full execution history and cumulative engineering usage. |
+| `GET /missions/:missionId` | Retrieve a mission by its stable UUID, engineering history/usage, and complete QA assessment history. |
 | `POST /missions/:missionId/archive` | Archive a mission with a completed engineering execution without changing its status or execution history. |
 | `POST /missions/:missionId/restore` | Restore an archived mission to the default active missions list. |
 | `POST /missions/:missionId/remediate` | Commission a fresh review-remediation execution for a completed mission PR; returns `202 { execution }`. |
+| `POST /missions/:missionId/qa` | Commission initial independent QA for `{ "commit_sha": "<full SHA>" }`; returns `202 { assessment }`. |
+| `POST /missions/:missionId/qa/reassess` | Commission a new assessment of a later commit; prior findings require independent disposition. |
 
 SSE emits `queued`, `started`, `delta`, and one terminal `completed`, `failed` or
 `interrupted` event. Each event has a monotonically increasing, turn-local `id`;
@@ -114,6 +117,21 @@ Refinement keeps
 the mission UUID and originating conversation unchanged. Each Product Owner run
 receives only the selected conversation's persisted user/assistant messages; tool
 call state and mission content are not appended to future conversation context.
+
+
+
+## Independent quality assurance
+
+With repository configuration enabled, the Product Owner can commission an
+initial QA assessment for an engineering candidate commit and later commission
+reassessment for a different commit. Each run uses a separate QA model/context,
+a detached candidate checkout, and the mission brief frozen when QA was
+commissioned. QA can inspect candidate text and run independent checks in the
+factory sandbox; it has no engineering, merge, deployment, or mission-acceptance
+capability. Assessments, findings, evidence, verification outcomes, progress,
+resource usage, and reassessment dispositions are retained in mission history.
+Only a later independent QA run can disposition prior QA findings. A readiness
+result is assurance evidence, not authorization to accept or publish a mission.
 
 ## Autonomous engineering
 
@@ -197,7 +215,8 @@ push or PR creation that GitHub already accepted.
 
 Verification command recognition is a best-effort guard against accidentally
 recording an inspection command as a check, not an exhaustive interpreter of
-test-runner behavior or independent QA. Independent assurance belongs to Phase 5.
+test-runner behavior or independent QA. Independent assurance is provided by
+the separate QA execution described below.
 
 A review remediation can complete without changing code. The engineering agent
 must investigate every supplied finding, explain its disposition and why no
@@ -220,8 +239,8 @@ independent remediation executions while retaining the same mission and PR.
 Preparation resets an unreferenced worktree only when its checkout and branch
 are proven to belong to the assigned mission. An unknown nonempty directory is
 never deleted. Persisted agent edits and paused rebase state are preserved.
-`FACTORY_ENGINEERING_MODEL` is independent from `OPENAI_MODEL`, and the token
-budget and maximum concurrent executions can be configured as shown above.
+`FACTORY_ENGINEERING_MODEL` and `FACTORY_QA_MODEL` are independently configurable
+from `OPENAI_MODEL` and from one another. The token budget and maximum concurrent executions can be configured as shown above.
 The token budget applies per attempt; cumulative usage remains attached to the
 mission, so a budget-exhausted execution can continue with a fresh attempt
 budget and its existing worktree.

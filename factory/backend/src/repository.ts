@@ -136,6 +136,37 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     this.gitRemoteUrl = options.gitRemoteUrl;
   }
 
+  async prepareCandidate(assessmentId: string, commitSha: string, signal?: AbortSignal) {
+    if (!/^[a-f0-9]{40,64}$/i.test(commitSha)) throw new Error('QA candidate must be identified by a full commit SHA');
+    const repository = await realpath(this.repositoryPath);
+    await assertSafeGitConfig(repository, (cwd, args) => git(cwd, args, signal));
+    const candidate = resolve(this.worktreeRoot, 'qa', assessmentId);
+    const relativePath = relative(resolve(this.worktreeRoot, 'qa'), candidate);
+    if (relativePath === '..' || relativePath.startsWith(`..${process.platform === 'win32' ? '\\\\' : '/'}`) || isAbsolute(relativePath))
+      throw new Error('QA candidate worktree path is invalid');
+    await mkdir(dirname(candidate), { recursive: true });
+    try {
+      const available = await git(repository, ['cat-file', '-e', `${commitSha}^{commit}`], signal).then(() => true, () => false);
+      if (!available) await git(repository, ['fetch', '--no-tags', 'origin', commitSha], signal);
+      const verified = await git(repository, ['rev-parse', `${commitSha}^{commit}`], signal);
+      if (verified.toLowerCase() !== commitSha.toLowerCase()) throw new Error('QA candidate commit did not resolve exactly');
+      await git(repository, ['worktree', 'add', '--detach', candidate, verified], signal);
+      return { worktreePath: candidate, commitSha: verified };
+    } catch (error) {
+      await rm(candidate, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
+  async removeCandidate(worktreePath: string) {
+    const root = resolve(this.worktreeRoot, 'qa');
+    const candidate = resolve(worktreePath);
+    const rel = relative(root, candidate);
+    if (rel === '..' || rel.startsWith(`..${process.platform === 'win32' ? '\\\\' : '/'}`) || isAbsolute(rel))
+      throw new Error('Refusing to remove a QA worktree outside its assigned root');
+    await git(this.repositoryPath, ['worktree', 'remove', '--force', candidate]).catch(() => rm(candidate, { recursive: true, force: true }));
+  }
+
   private async pullRequest(repo: string, branch: string, baseBranch: string, number: number | undefined,
     signal?: AbortSignal): Promise<PullRequest | undefined> {
     const args = number ? ['pr', 'view', String(number)] : ['pr', 'list', '--head', branch, '--state', 'all'];

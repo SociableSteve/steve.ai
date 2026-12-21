@@ -36,6 +36,8 @@ export type RepositoryOperations = {
     commitSha: string; pullRequestNumber: number; pullRequestUrl: string; pullRequestTitle: string;
     noChanges: boolean;
   }>;
+  prepareCandidate?(assessmentId: string, commitSha: string, signal?: AbortSignal): Promise<{ worktreePath: string; commitSha: string }>;
+  removeCandidate?(worktreePath: string): Promise<void>;
 };
 
 function repositoryPath(root: string, input: string) {

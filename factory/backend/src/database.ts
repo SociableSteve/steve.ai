@@ -230,6 +230,24 @@ export class FactoryDatabase {
       throw error;
     }
     this.migrateEngineeringExecutions();
+    this.connection.exec(`
+      CREATE TABLE IF NOT EXISTS qa_assessments (
+        assessment_id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+        mission_json TEXT NOT NULL DEFAULT '{}',
+        target_commit TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('queued','preparing','assessing','completed','failed')),
+        readiness TEXT, summary TEXT NOT NULL DEFAULT '', findings_json TEXT NOT NULL DEFAULT '[]',
+        dispositions_json TEXT NOT NULL DEFAULT '[]', progress_json TEXT NOT NULL DEFAULT '[]',
+        verification_json TEXT NOT NULL DEFAULT '[]', usage_json TEXT NOT NULL DEFAULT '{}', model TEXT, error TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, started_at TEXT, completed_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS qa_assessments_by_mission ON qa_assessments(mission_id, created_at);
+      CREATE INDEX IF NOT EXISTS qa_assessments_by_status ON qa_assessments(status, created_at);
+    `);
+    try {
+      this.connection.exec("ALTER TABLE qa_assessments ADD COLUMN mission_json TEXT NOT NULL DEFAULT '{}'");
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes('duplicate column name')) throw error;
+    }
     try {
       this.connection.exec('ALTER TABLE application_owner ADD COLUMN process_start TEXT');
     } catch (error) {
@@ -315,6 +333,18 @@ export class FactoryDatabase {
       progress.push({ at: timestamp, message: 'Execution interrupted by a factory restart; repository work has been preserved for recovery.' });
       this.connection.prepare("UPDATE engineering_executions SET status='failed',error='Factory restarted during engineering execution; safe to retry',progress_json=?,updated_at=?,completed_at=? WHERE execution_id=?")
         .run(JSON.stringify(progress.slice(-100)), timestamp, timestamp, row.execution_id);
+    }
+  }
+
+  recoverQAAssessments() {
+    const timestamp = new Date().toISOString();
+    const rows = this.connection.prepare("SELECT assessment_id,progress_json FROM qa_assessments WHERE status IN ('queued','preparing','assessing')")
+      .all() as { assessment_id: string; progress_json: string }[];
+    for (const row of rows) {
+      const progress = JSON.parse(row.progress_json) as { at: string; message: string }[];
+      progress.push({ at: timestamp, message: 'QA execution interrupted by a factory restart; a new independent assessment may be commissioned.' });
+      this.connection.prepare("UPDATE qa_assessments SET status='failed',error='Factory restarted during QA execution',progress_json=?,updated_at=?,completed_at=? WHERE assessment_id=?")
+        .run(JSON.stringify(progress.slice(-100)), timestamp, timestamp, row.assessment_id);
     }
   }
 

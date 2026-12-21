@@ -13,6 +13,7 @@ const mission: Mission = {
   conversation_id: 'conversation', created_at: '', updated_at: '', engineering_execution: null,
   engineering_executions: [], engineering_usage: { requests: 0, input_tokens: 0, cached_input_tokens: 0,
     output_tokens: 0, reasoning_tokens: 0, total_tokens: 0, elapsed_ms: 0, usage_status: 'partial' },
+  qa_assessments: [],
 };
 const workspace: EngineeringWorkspace = { repositoryUrl: 'https://github.com/example/project.git',
   repositoryPath: process.cwd(), worktreePath: process.cwd(), branch: 'fix/streamed-sdk-event-content', baseBranch: 'main' };

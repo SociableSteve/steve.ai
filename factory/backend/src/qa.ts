@@ -1,0 +1,112 @@
+import { randomUUID } from 'node:crypto';
+import { isUtf8 } from 'node:buffer';
+import { cp, lstat, mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
+import { resolve, relative, isAbsolute, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { Agent, Runner, tool } from '@openai/agents';
+import { z } from 'zod';
+import { defaultTimeoutMs, runCommand } from './command.ts';
+import { assertVerificationArgv, verificationEvidence } from './engineering.ts';
+import type { VerificationEvidence } from './engineering.ts';
+import type { AgentUsage } from './agent.ts';
+import type { Mission, QAAssessment, QAFinding, QAFindingDisposition } from './missions.ts';
+
+export type QACandidate = { worktreePath: string; commitSha: string };
+export type QAExecutor = { readonly model?: string; run(mission: Mission, candidate: QACandidate,
+  previous: QAAssessment[], onProgress: (message: string) => void, onUsage: (usage: AgentUsage) => void,
+  onVerification: (evidence: VerificationEvidence[]) => void, signal: AbortSignal): Promise<{
+    readiness: 'ready' | 'ready_with_findings' | 'not_ready'; summary: string; findings: QAFinding[];
+    dispositions: QAFindingDisposition[];
+  }> };
+
+function safePath(root: string, input: string) {
+  if (input.includes('\0')) throw new Error('Invalid path');
+  const target = resolve(root, input), rel = relative(root, target);
+  if (!rel || isAbsolute(rel) ||
+    rel.split(/[\\/]/).some((part) => part === '..' || part.toLowerCase() === '.git'))
+    throw new Error('Path must stay inside the read-only QA candidate');
+  return target;
+}
+
+export async function readCandidateFile(root: string, input: string) {
+  const candidateRoot = await realpath(root);
+  const target = safePath(candidateRoot, input);
+  const components = relative(candidateRoot, target).split(/[\\/]/);
+  let current = candidateRoot;
+  for (let index = 0; index < components.length; index++) {
+    current = join(current, components[index]);
+    const entry = await lstat(current);
+    if (entry.isSymbolicLink()) throw new Error('QA candidate file paths must not traverse symbolic links');
+    if (index < components.length - 1 && !entry.isDirectory()) throw new Error('QA candidate path component is not a directory');
+    if (index === components.length - 1 && !entry.isFile()) throw new Error('Only regular candidate files can be read');
+  }
+  const data = await readFile(target);
+  if (!isUtf8(data) || data.includes(0)) throw new Error('Only UTF-8 text files can be read');
+  return data.toString('utf8');
+}
+
+export class OpenAIQAExecutor implements QAExecutor {
+  readonly model: string;
+  constructor(model: string, private readonly maxTurns = 60) { this.model = model; }
+  async run(mission: Mission, candidate: QACandidate, previous: QAAssessment[], onProgress: (message: string) => void,
+    onUsage: (usage: AgentUsage) => void, onVerification: (evidence: VerificationEvidence[]) => void, signal: AbortSignal) {
+    const root = resolve(candidate.worktreePath), verifications: VerificationEvidence[] = [];
+    const verificationRoot = await mkdtemp(join(tmpdir(), 'factory-qa-snapshot-'));
+    for (const entry of await readdir(root)) {
+      if (entry === '.git') continue;
+      await cp(join(root, entry), join(verificationRoot, entry), { recursive: true, force: false });
+    }
+    let resultValue: { readiness: 'ready' | 'ready_with_findings' | 'not_ready'; summary: string; findings: QAFinding[]; dispositions: QAFindingDisposition[] } | undefined;
+    const readFile = tool({ name: 'read_candidate_file', description: 'Read UTF-8 source or project guidance from the specified candidate commit. No write access is available.',
+      parameters: z.object({ path: z.string() }), execute: async ({ path }) => {
+        return readCandidateFile(root, path);
+      } });
+    const verify = tool({ name: 'verify_candidate', description: 'Run and record an actual test/build/lint/typecheck against this candidate commit. Commands run in the factory sandbox.',
+      parameters: z.object({ argv: z.array(z.string().max(4096)).min(1).max(64) }), execute: async ({ argv }) => {
+        assertVerificationArgv(argv);
+        const output = await runCommand(argv, { cwd: verificationRoot, timeoutMs: defaultTimeoutMs, signal });
+        const evidence = verificationEvidence(argv, output); verifications.push(evidence); onVerification([...verifications]);
+        onProgress(`Independent verification ${evidence.exit_code === 0 ? 'passed' : 'failed'}: ${evidence.command}`);
+        return JSON.stringify(evidence);
+      } });
+    const progress = tool({ name: 'report_qa_progress', description: 'Report concise progress in this independent QA assessment.',
+      parameters: z.object({ message: z.string().min(1).max(1000) }), execute: async ({ message }) => { onProgress(message); return 'Progress recorded'; } });
+    const record = tool({ name: 'record_qa_assessment', description: 'Persist your completed independent readiness assessment and evidence-based findings. This only records QA; it cannot modify engineering, accept, merge, or deploy.',
+      parameters: z.object({ readiness: z.enum(['ready', 'ready_with_findings', 'not_ready']), summary: z.string().min(1).max(4000),
+        findings: z.array(z.object({ severity: z.enum(['critical','high','medium','low','info']), title: z.string().min(1), evidence: z.string().min(1), requirement: z.string().optional() })),
+        dispositions: z.array(z.object({ finding_id: z.string(), disposition: z.enum(['resolved','outstanding','superseded']), evidence: z.string().min(1) })) }),
+      execute: async (value) => {
+        if (value.dispositions.some(({ finding_id }) => !previous.some(({ findings }) => findings.some((finding) => finding.id === finding_id))))
+          throw new Error('Disposition must refer to a finding from an earlier independent assessment');
+        resultValue = { readiness: value.readiness, summary: value.summary,
+          findings: value.findings.map((finding) => ({ ...finding, id: randomUUID() })), dispositions: value.dispositions };
+        return 'QA assessment recorded';
+      } });
+    const prior = previous.flatMap((assessment) => assessment.findings.map((finding) => ({ assessment_id: assessment.assessment_id,
+      target_commit: assessment.target_commit, ...finding })));
+    const agent = new Agent({ name: 'Independent Quality Assurance Agent', model: this.model, tools: [readFile, verify, progress, record],
+      instructions: `You are an independent Quality Assurance assessor, not an engineering agent. You receive a fresh context and inspect only the supplied immutable candidate commit. You have read-only file access and verification commands; do not edit files, perform engineering remediation, mark findings resolved without evaluating the new candidate, merge, deploy, or accept the mission. Assess every original requirement and acceptance criterion, and appropriate engineering quality. Distinguish direct verified evidence (including command exit codes) from claims or unverified aspects. Run relevant project checks where feasible, recording each check. Findings must be specific and supported by evidence; severity must be calibrated. Readiness means assurance only, never authorization to merge/deploy/accept. Record the assessment exactly once using record_qa_assessment. For every earlier finding below, explicitly report resolved, outstanding, or superseded based on inspected evidence; resolved requires evidence the defect is fixed, superseded requires evidence the concern is no longer applicable. Do not omit prior findings.
+
+Original mission title: ${mission.title}
+Objective: ${mission.objective}
+Requirements:\n${mission.requirements.map((x) => `- ${x}`).join('\n') || '- None'}
+Acceptance criteria:\n${mission.acceptance_criteria.map((x) => `- ${x}`).join('\n') || '- None'}
+Constraints:\n${mission.constraints.map((x) => `- ${x}`).join('\n') || '- None'}
+Candidate commit: ${candidate.commitSha}
+Earlier QA findings requiring reassessment:\n${JSON.stringify(prior)}
+Do not treat engineering claims as QA evidence. A passing test does not by itself establish complete mission coverage. If a check cannot be run, explain why and treat it as unverified.` });
+    const started = performance.now(), runner = new Runner({ tracingDisabled: true, modelSettings: { preserveRawUsage: true, parallelToolCalls: false } });
+    let response;
+    try {
+      response = await runner.run(agent, `Independently assess commit ${candidate.commitSha}. Begin by inspecting repository instructions and build/test configuration, then inspect implementation against the mission and run suitable checks.`, { signal, maxTurns: this.maxTurns });
+    } finally { await rm(verificationRoot, { recursive: true, force: true }); }
+    const final = response.runContext.usage;
+    const usage: AgentUsage = { requests: final.requests, input_tokens: final.inputTokens,
+      cached_input_tokens: final.inputTokensDetails.reduce((n, d) => n + (typeof d.cachedTokens === 'number' ? d.cachedTokens : 0), 0), output_tokens: final.outputTokens,
+      reasoning_tokens: final.outputTokensDetails.reduce((n, d) => n + (typeof d.reasoningTokens === 'number' ? d.reasoningTokens : 0), 0), total_tokens: final.totalTokens,
+      elapsed_ms: Math.round(performance.now() - started), usage_status: response.rawResponses.length ? 'complete' : 'partial' };
+    onUsage(usage);
+    if (!resultValue) throw new Error('QA agent did not record a structured assessment');
+    return resultValue;
+  }
+}
