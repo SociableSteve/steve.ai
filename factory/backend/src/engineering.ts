@@ -21,6 +21,20 @@ export type EngineeringWorkspace = {
   rebaseConflict?: string;
   inspectChanges?: () => Promise<string>;
 };
+export type GitHubIssue = {
+  repository: string;
+  number: number;
+  url: string;
+  title: string;
+  body: string;
+  state: string;
+  author: string | null;
+  labels: string[];
+  assignees: string[];
+  milestone: string | null;
+  created_at: string;
+  updated_at: string;
+};
 export type VerificationEvidence = { command: string; exit_code: number; summary: string; argv?: string[]; commit_sha?: string };
 export type EngineeringResult = { summary: string; verification: VerificationEvidence[]; finished: boolean; setup?: string[][];
   noChangesJustified?: boolean };
@@ -31,6 +45,7 @@ export type EngineeringExecutor = {
     signal: AbortSignal): Promise<EngineeringResult>;
 };
 export type RepositoryOperations = {
+  getIssue?(reference: string, signal?: AbortSignal): Promise<GitHubIssue>;
   prepare(mission: Mission, existing?: Partial<EngineeringWorkspace>, signal?: AbortSignal): Promise<EngineeringWorkspace>;
   reviewFeedback(mission: Mission, workspace: EngineeringWorkspace, signal?: AbortSignal): Promise<string>;
   publish(mission: Mission, workspace: EngineeringWorkspace, result: EngineeringResult,

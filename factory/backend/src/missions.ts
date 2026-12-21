@@ -51,6 +51,7 @@ export type EngineeringExecution = {
 
 export type Mission = {
   id: string;
+  source_issue: { repository: string; number: number; url: string } | null;
   title: string;
   objective: string;
   requirements: string[];
@@ -81,6 +82,8 @@ export type MissionRefinement = Partial<MissionInput>;
 /** Deterministic mission capabilities exposed to the Product Owner's tools. */
 export interface MissionOperations {
   createMission(conversationId: string, input: MissionInput): Mission;
+  getGitHubIssue(reference: string): Promise<import('./engineering.ts').GitHubIssue>;
+  createGitHubIssueMission(conversationId: string, reference: string, input: MissionInput): Promise<Mission>;
   getMission(id: string): Mission;
   listMissions(): Mission[];
   archiveMission(id: string): Mission;
