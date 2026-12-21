@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
 import { chmod, lstat, mkdtemp, open, opendir, realpath, rm, mkdir, unlink } from 'node:fs/promises';
-import { resolve, relative, isAbsolute, join } from 'node:path';
+import { resolve, relative, isAbsolute, join, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { constants } from 'node:fs';
 import { Agent, Runner, tool } from '@openai/agents';
@@ -32,6 +32,19 @@ export const MAX_QA_DISCOVERY_TOTAL_ENTRIES = 20_000;
 export const MAX_QA_DISCOVERY_TOTAL_OUTPUT_BYTES = 100_000;
 type SnapshotState = { copiedBytes: number; oversizedFiles: string[]; oversizedFileCount: number; entries: number; traversalLimit?: string };
 type SnapshotLimits = { maxEntries?: number; maxDepth?: number };
+
+// Match the host filesystem: on POSIX a backslash is a filename character.
+function candidatePathComponents(relativePath: string) {
+  return relativePath.split(sep).filter(Boolean);
+}
+
+function isOutsideCandidate(relativePath: string) {
+  return relativePath === '..' || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath);
+}
+
+function isCandidateMetadata(relativePath: string) {
+  return candidatePathComponents(relativePath).some((part) => part.toLowerCase() === '.git');
+}
 
 function reportOversizedFile(state: SnapshotState, source: string) {
   state.oversizedFileCount++;
@@ -136,15 +149,14 @@ export async function provisionVerificationDependencies(root: string, onVerifica
   const packageRoots = new Set((requestedPackageRoots?.length ? requestedPackageRoots : ['.']).map((path) => {
     const target = resolve(canonicalRoot, path);
     const rel = relative(canonicalRoot, target);
-    if (rel === '..' || rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(rel) ||
-      rel.split(/[\\/]/).some((part) => part.toLowerCase() === '.git'))
+    if (isOutsideCandidate(rel) || isCandidateMetadata(rel))
       throw new Error(`Dependency setup path must stay inside the QA candidate: ${path}`);
     return rel || '.';
   }));
   for (const relativeRoot of packageRoots) {
     const packageRoot = resolve(canonicalRoot, relativeRoot);
     let current = canonicalRoot, packageDirectoryExists = true;
-    for (const component of relative(canonicalRoot, packageRoot).split(/[\\/]/).filter(Boolean)) {
+    for (const component of candidatePathComponents(relative(canonicalRoot, packageRoot))) {
       current = join(current, component);
       const info = await lstat(current).catch((error: NodeJS.ErrnoException) => {
         if (error.code === 'ENOENT') return undefined;
@@ -334,8 +346,7 @@ export type QAExecutor = { readonly model?: string; run(mission: Mission, candid
 function safePath(root: string, input: string) {
   if (input.includes('\0')) throw new Error('Invalid path');
   const target = resolve(root, input), rel = relative(root, target);
-  if (!rel || isAbsolute(rel) ||
-    rel.split(/[\\/]/).some((part) => part === '..' || part.toLowerCase() === '.git'))
+  if (!rel || isOutsideCandidate(rel) || isCandidateMetadata(rel))
     throw new Error('Path must stay inside the read-only QA candidate');
   return target;
 }
@@ -343,7 +354,7 @@ function safePath(root: string, input: string) {
 export async function readCandidateFile(root: string, input: string) {
   const candidateRoot = await realpath(root);
   const target = safePath(candidateRoot, input);
-  const components = relative(candidateRoot, target).split(/[\\/]/);
+  const components = candidatePathComponents(relative(candidateRoot, target));
   let current = candidateRoot;
   for (let index = 0; index < components.length; index++) {
     current = join(current, components[index]);
@@ -406,22 +417,22 @@ export async function discoverCandidateFiles(root: string, input: string, signal
   if (input.includes('\0') || Buffer.byteLength(input) > 1024) throw new Error('Invalid or overlong discovery path');
   const directory = resolve(candidateRoot, input || '.');
   const rel = relative(candidateRoot, directory);
-  if (rel === '..' || rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(rel) ||
-    rel.split(/[\\/]/).some((part) => part.toLowerCase() === '.git'))
+  if (isOutsideCandidate(rel) || isCandidateMetadata(rel))
     throw new Error('Discovery path must stay inside the read-only QA candidate');
   let current = candidateRoot;
-  for (const component of rel.split(/[\\/]/).filter(Boolean)) {
+  for (const component of candidatePathComponents(rel)) {
     current = join(current, component);
     const info = await lstat(current);
     if (info.isSymbolicLink() || !info.isDirectory()) throw new Error('Discovery can only traverse regular candidate directories');
   }
   const canonicalDirectory = await realpath(directory);
   const canonicalRelative = relative(candidateRoot, canonicalDirectory);
-  if (canonicalRelative === '..' || canonicalRelative.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(canonicalRelative))
+  if (isOutsideCandidate(canonicalRelative))
     throw new Error('Discovery path must stay inside the read-only QA candidate');
 
   const files: string[] = [];
-  const responseOverhead = Buffer.byteLength(JSON.stringify({ directory: rel ? rel.split(/[\\/]/).join('/') : '.', files: [], entries_scanned: 0, truncated: false, reason: '' }));
+  const displayDirectory = candidatePathComponents(rel).join('/') || '.';
+  const responseOverhead = Buffer.byteLength(JSON.stringify({ directory: displayDirectory, files: [], entries_scanned: 0, truncated: false, reason: '' }));
   let entriesScanned = 0, outputBytes = 0, truncated = false, reason: string | undefined;
   const stop = (message: string) => { truncated = true; reason = message; };
   const visit = async (folder: string, depth: number): Promise<void> => {
@@ -429,7 +440,7 @@ export async function discoverCandidateFiles(root: string, input: string, signal
     if (depth > MAX_QA_DISCOVERY_DEPTH) { stop(`Traversal depth limit (${MAX_QA_DISCOVERY_DEPTH}) reached`); return; }
     const folderReal = await realpath(folder);
     const folderRel = relative(candidateRoot, folderReal);
-    if (folderRel === '..' || folderRel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(folderRel))
+    if (isOutsideCandidate(folderRel))
       throw new Error('Discovery cannot leave the read-only QA candidate');
     const entries = await opendir(folderReal);
     for await (const entry of entries) {
@@ -446,7 +457,7 @@ export async function discoverCandidateFiles(root: string, input: string, signal
         const info = await lstat(child);
         if (!info.isSymbolicLink() && info.isDirectory()) await visit(child, depth + 1);
       } else if (entry.isFile()) {
-        const path = relative(candidateRoot, child).split(/[\\/]/).join('/');
+        const path = candidatePathComponents(relative(candidateRoot, child)).join('/');
         const size = Buffer.byteLength(JSON.stringify(path)) + (files.length ? 1 : 0);
         if (files.length >= MAX_QA_DISCOVERY_FILES || responseOverhead + outputBytes + size > MAX_QA_DISCOVERY_OUTPUT_BYTES ||
           budget.outputBytes + responseOverhead + size > MAX_QA_DISCOVERY_TOTAL_OUTPUT_BYTES) {
@@ -459,7 +470,7 @@ export async function discoverCandidateFiles(root: string, input: string, signal
   };
   await visit(canonicalDirectory, 1);
   budget.outputBytes += responseOverhead;
-  return { directory: rel ? rel.split(/[\\/]/).join('/') : '.', files, entries_scanned: entriesScanned, truncated, ...(reason ? { reason } : {}) };
+  return { directory: displayDirectory, files, entries_scanned: entriesScanned, truncated, ...(reason ? { reason } : {}) };
 }
 
 export class OpenAIQAExecutor implements QAExecutor {

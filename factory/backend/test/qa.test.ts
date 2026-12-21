@@ -849,6 +849,33 @@ test('QA discovery lists useful candidate files, skips metadata and symlinks, an
   } finally { await rm(candidate, { recursive: true, force: true }); await rm(outside, { force: true }); }
 });
 
+test('QA path checks and discovery agree on literal backslashes in POSIX filenames', {
+  skip: process.platform === 'win32',
+}, async () => {
+  const root = await mkdtemp(join(directory, 'qa-native-paths-'));
+  const folder = 'notes\\drafts', path = `${folder}/source.txt`;
+  const link = 'notes\\shortcut';
+  const signal = new AbortController().signal;
+  try {
+    await mkdir(join(root, folder));
+    await writeFile(join(root, path), 'candidate notes');
+    await symlink(folder, join(root, link), 'dir');
+
+    const discovered = await discoverCandidateFiles(root, '.', signal);
+    assert.deepEqual(discovered.files, [path]);
+    assert.equal(await readCandidateFile(root, discovered.files[0]), 'candidate notes');
+    const subtree = await discoverCandidateFiles(root, folder, signal);
+    assert.equal(subtree.directory, folder);
+    assert.deepEqual(subtree.files, [path]);
+
+    await assert.rejects(readCandidateFile(root, `${link}/source.txt`), /symbolic links/);
+    await assert.rejects(discoverCandidateFiles(root, link, signal), /regular candidate directories/);
+    await assert.rejects(provisionVerificationDependencies(root, () => {}, () => {}, undefined, signal, undefined, [link]), /symbolic link/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('QA usage preserves snake_case provider details and marks incomplete response metadata partial', () => {
   const raw = { input_tokens: 12, output_tokens: 7, total_tokens: 19,
     input_tokens_details: { cached_tokens: 5 }, output_tokens_details: { reasoning_tokens: 3 } };

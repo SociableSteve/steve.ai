@@ -128,3 +128,30 @@ test('production QA SDK cancellation drains an in-flight tool before removing th
   assert.equal(usages.at(-1)?.cached_input_tokens, 2);
   assert.equal(usages.at(-1)?.reasoning_tokens, 1);
 });
+
+test('production QA SDK rejects an unstructured conclusion and preserves verification and partial usage', async (t) => {
+  const candidate = await candidateFixture(t);
+  const model = new ScriptedModel([
+    streamed([call('verify_candidate', { argv: ['npm', 'test'] })]),
+    streamed([assistantMessage('The candidate looks ready.')]),
+  ]);
+  setDefaultModelProvider({ getModel: () => model });
+  const usages: AgentUsage[] = [];
+  let evidence: VerificationEvidence[] = [], workspace = '', cache = '';
+  const executor = new OpenAIQAExecutor('scripted-qa-model', 10, async (_, options) => {
+    workspace = options.cwd;
+    cache = options.npmCachePath!;
+    assert.equal(await readFile(join(workspace, 'source.txt'), 'utf8'), 'immutable fixture');
+    return { exitCode: 0, stdout: 'independent fixture check passed', stderr: '' };
+  });
+  await assert.rejects(executor.run(mission, candidate, [], noop, (usage) => usages.push(usage),
+    (items) => { evidence = items; }, new AbortController().signal), /did not record a structured assessment/);
+  model.assertComplete();
+  assert.deepEqual(evidence.map(({ exit_code }) => exit_code), [0]);
+  const { elapsed_ms, ...usage } = usages.at(-1)!;
+  assert.ok(elapsed_ms >= 0);
+  assert.deepEqual(usage, { requests: 2, input_tokens: 20, cached_input_tokens: 4, output_tokens: 10,
+    reasoning_tokens: 2, total_tokens: 30, usage_status: 'partial' });
+  await assert.rejects(stat(workspace), { code: 'ENOENT' });
+  await assert.rejects(stat(cache), { code: 'ENOENT' });
+});
