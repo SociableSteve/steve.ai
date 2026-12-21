@@ -32,6 +32,18 @@ function seedEngineeringCandidate(service: ConversationService, missionId: strin
 before(async () => { directory = await mkdtemp(join(tmpdir(), 'factory-qa-')); });
 after(async () => { await rm(directory, { recursive: true, force: true }); });
 
+test('missing QA deployment setup does not claim a QA model override is required', async () => {
+  const service = new ConversationService({ databasePath: join(directory, 'qa-configuration-error.sqlite'), model: 'owner',
+    executor: { async run() { return usage; } } });
+  try {
+    assert.throws(() => service.commissionQA('unavailable-mission', firstCommit), (error: unknown) => {
+      assert.match((error as Error).message, /FACTORY_REPOSITORY_PATH/);
+      assert.doesNotMatch((error as Error).message, /FACTORY_QA_MODEL/);
+      return true;
+    });
+  } finally { await service.close(); }
+});
+
 function setup(name: string, executor: QAExecutor, repositoryOverride?: RepositoryOperations) {
   const candidates: string[] = [];
   const repository = { async prepareCandidate(id: string, commitSha: string) {

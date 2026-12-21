@@ -16,12 +16,11 @@ engineering commands. Engineering is fail-closed when bubblewrap is unavailable.
 cd factory/backend
 npm ci
 export OPENAI_API_KEY=...
-# Optional; default is gpt-4.1-mini
-export OPENAI_MODEL=gpt-4.1-mini
-# Optional engineering and independent QA models; each is independent of OPENAI_MODEL
-export FACTORY_ENGINEERING_MODEL=gpt-4.1-mini
-# Independent QA defaults to Luna; uncomment to select another model
-# export FACTORY_QA_MODEL=gpt-4.1-mini
+# All three agent roles default to gpt-6-luna.
+# Optional independent per-agent overrides; set only the roles to customize.
+# export OPENAI_MODEL=...
+# export FACTORY_ENGINEERING_MODEL=...
+# export FACTORY_QA_MODEL=...
 # Optional; defaults to ./data/factory.sqlite relative to this directory
 export FACTORY_DATABASE_PATH=./data/factory.sqlite
 # Required to enable mission engineering; point at a clean local checkout
@@ -80,8 +79,8 @@ Errors use `{ "error": "..." }`; common statuses are `400` for invalid input,
 ## Architecture and lifecycle
 
 - Fastify owns the HTTP API; `@openai/agents` runs the Product Owner, the
-  primary human-facing conversational agent. Its model is configured with
-  `OPENAI_MODEL`. The agent's create, retrieve, list and refine mission tools
+  primary human-facing conversational agent. Its model defaults to `gpt-6-luna`;
+  `OPENAI_MODEL` overrides it. The agent's create, retrieve, list and refine mission tools
   call deterministic service operations; reasoning never writes database state
   directly.
 - SQLite (`node:sqlite`) is the authoritative store for conversation metadata,
@@ -257,9 +256,14 @@ independent remediation executions while retaining the same mission and PR.
 Preparation resets an unreferenced worktree only when its checkout and branch
 are proven to belong to the assigned mission. An unknown nonempty directory is
 never deleted. Persisted agent edits and paused rebase state are preserved.
-`FACTORY_ENGINEERING_MODEL` and `FACTORY_QA_MODEL` are independently configurable
-from `OPENAI_MODEL` and from one another. Independent QA defaults to Luna unless
-`FACTORY_QA_MODEL` explicitly selects another model. The token budget and maximum concurrent executions can be configured as shown above.
+All agent roles share `gpt-6-luna` as their fallback model. `OPENAI_MODEL`,
+`FACTORY_ENGINEERING_MODEL`, and `FACTORY_QA_MODEL` are independent optional
+per-role overrides for the Product Owner, Engineering, and QA agents respectively.
+An explicit role-specific value takes precedence over the shared default; unset (or
+blank) values resolve to `gpt-6-luna`. New agent roles should use the shared
+`resolveAgentModel` configuration from `src/model.ts` so they inherit the same
+fallback. The token budget and maximum concurrent executions can be configured
+as shown above.
 The token budget applies per attempt; cumulative usage remains attached to the
 mission, so a budget-exhausted execution can continue with a fresh attempt
 budget and its existing worktree.

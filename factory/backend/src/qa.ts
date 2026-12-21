@@ -11,6 +11,7 @@ import { assertVerificationArgv, usageFromRaw, verificationEvidence } from './en
 import type { VerificationEvidence } from './engineering.ts';
 import type { AgentUsage } from './agent.ts';
 import type { Mission, QAAssessment, QACriterionEvidence, QAFinding, QAFindingDisposition } from './missions.ts';
+import { resolveAgentModel } from './model.ts';
 
 export type QACandidate = { worktreePath: string; commitSha: string };
 
@@ -475,8 +476,8 @@ export async function discoverCandidateFiles(root: string, input: string, signal
 
 export class OpenAIQAExecutor implements QAExecutor {
   readonly model: string;
-  constructor(model: string, private readonly maxTurns = 60, private readonly runVerificationCommand = runCommand) {
-    this.model = model;
+  constructor(model?: string, private readonly maxTurns = 60, private readonly runVerificationCommand = runCommand) {
+    this.model = resolveAgentModel(model);
   }
   async run(mission: Mission, candidate: QACandidate, previous: QAAssessment[], onProgress: (message: string) => void,
     onUsage: (usage: AgentUsage) => void, onVerification: (evidence: VerificationEvidence[]) => void, signal: AbortSignal) {
