@@ -249,7 +249,7 @@ export class ConversationService implements MissionOperations {
   private queueQA(id: string, commitSha: string, reassessment: boolean): QAAssessment {
     if (this.stopping) throw new HttpError(503, 'Application is shutting down');
     if (!this.qaExecutor || !this.engineeringRepository?.prepareCandidate)
-      throw new HttpError(503, 'Independent QA is not configured; set FACTORY_REPOSITORY_PATH and FACTORY_QA_MODEL');
+      throw new HttpError(503, 'Independent QA is not configured; set FACTORY_REPOSITORY_PATH and enable a QA executor');
     const mission = this.getMission(id);
     if (mission.status !== 'ready') throw new HttpError(409, 'Only ready missions can be assessed');
     if (!/^[a-f0-9]{40,64}$/i.test(commitSha)) throw new HttpError(400, 'Candidate must be a full commit SHA');

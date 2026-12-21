@@ -871,16 +871,27 @@ test('indexes message updates by turn and role for streamed deltas', () => {
   }
 });
 
-test('server handles SIGINT and SIGTERM through Fastify graceful shutdown', async () => {
-  for (const [signal, expectedCode] of [['SIGINT', 130], ['SIGTERM', 143]] as const) {
+test('server handles signals and configures shared agent defaults or explicit role models', async () => {
+  for (const [signal, expectedCode, configuredModels, expectedModels] of [
+    ['SIGINT', 130, undefined, ['gpt-6-luna', 'gpt-6-luna', 'gpt-6-luna']],
+    ['SIGTERM', 143, ['owner-override', 'engineering-override', 'qa-override'],
+      ['owner-override', 'engineering-override', 'qa-override']],
+  ] as const) {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOST: '127.0.0.1',
+      PORT: '0',
+      FACTORY_DATABASE_PATH: join(tempDirectory, `signal-${signal}.sqlite`),
+    };
+    const modelVariables = ['OPENAI_MODEL', 'FACTORY_ENGINEERING_MODEL', 'FACTORY_QA_MODEL'] as const;
+    modelVariables.forEach((variable, index) => {
+      const value = configuredModels?.[index];
+      if (value) env[variable] = value;
+      else delete env[variable];
+    });
     const child = spawn(process.execPath, ['--import', 'tsx', 'src/server.ts'], {
       cwd: new URL('..', import.meta.url),
-      env: {
-        ...process.env,
-        HOST: '127.0.0.1',
-        PORT: '0',
-        FACTORY_DATABASE_PATH: join(tempDirectory, `signal-${signal}.sqlite`),
-      },
+      env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -900,6 +911,9 @@ test('server handles SIGINT and SIGTERM through Fastify graceful shutdown', asyn
       });
     });
     await started;
+    assert.ok(stdout.includes(`model=${expectedModels[0]}`), `Unexpected Product Owner model: ${stdout}`);
+    assert.ok(stdout.includes(`engineering_model=${expectedModels[1]}`), `Unexpected Engineering model: ${stdout}`);
+    assert.ok(stdout.includes(`qa_model=${expectedModels[2]}`), `Unexpected QA model: ${stdout}`);
     const closed = once(child, 'close');
     child.kill(signal);
     const exit = await Promise.race([

@@ -2,6 +2,7 @@ import { Agent, Runner, tool } from '@openai/agents';
 import type { AgentInputItem } from '@openai/agents';
 import { z } from 'zod';
 import type { MissionOperations } from './missions.ts';
+import { resolveAgentModel } from './model.ts';
 
 export type ChatMessage = { role: 'user' | 'assistant'; content: string };
 export type AgentUsage = {
@@ -96,11 +97,11 @@ const numericDetail = (details: unknown, key: string): number | undefined => {
 };
 
 export class OpenAIAgentExecutor implements AgentExecutor {
-  private readonly model: string;
+  readonly model: string;
   private readonly runner = new Runner({ modelSettings: { preserveRawUsage: true } });
 
-  constructor(model: string) {
-    this.model = model;
+  constructor(model?: string) {
+    this.model = resolveAgentModel(model);
   }
 
   async run(history: ChatMessage[], onDelta: (delta: string) => void, signal: AbortSignal, context?: AgentExecutionContext): Promise<AgentUsage> {

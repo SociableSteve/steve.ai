@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { defaultTimeoutMs, runCommand } from './command.ts';
 import type { AgentUsage } from './agent.ts';
 import type { EngineeringExecution, Mission } from './missions.ts';
+import { resolveAgentModel } from './model.ts';
 
 export type EngineeringWorkspace = {
   repositoryUrl: string;
@@ -272,7 +273,7 @@ function hasNumericDetail(value: unknown, key: string): boolean {
 export class OpenAIEngineeringExecutor implements EngineeringExecutor {
   readonly model: string;
   private readonly maxTurns: number;
-  constructor(model: string, maxTurns = 80) { this.model = model; this.maxTurns = maxTurns; }
+  constructor(model?: string, maxTurns = 80) { this.model = resolveAgentModel(model); this.maxTurns = maxTurns; }
 
   async run(mission: Mission, workspace: EngineeringWorkspace, onProgress: (message: string) => void,
     onUsage: (usage: AgentUsage) => void, onVerification: (evidence: VerificationEvidence[]) => void,
