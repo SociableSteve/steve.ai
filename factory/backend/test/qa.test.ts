@@ -97,7 +97,7 @@ test('QA commissioning persists an independent assessment and reassessment witho
       evidence: 'Rechecked the cited code at this candidate commit; the defect is absent.', source_assessment_id: history1[0].assessment_id,
       source_commit: firstCommit, source_finding_title: frozenFinding.title, source_finding_severity: frozenFinding.severity }]);
     assert.equal(history2[1].target_commit, nextCommit);
-    assert.throws(() => service.reassessQA(mission.id, firstCommit.toUpperCase()), /already completed an assessment/);
+    assert.throws(() => service.reassessQA(mission.id, firstCommit.toUpperCase()), /older candidate/);
     const thirdCommit = 'c'.repeat(40); seedEngineeringCandidate(service, mission.id, thirdCommit);
     service.reassessQA(mission.id, thirdCommit);
     const history3 = await waitFor(service, mission.id, 3);
@@ -130,6 +130,29 @@ test('QA commissioning persists an independent assessment and reassessment witho
     const reopened = new ConversationService({ databasePath: join(directory, 'qa-history.sqlite'), model: 'owner', executor: { async run() { return usage; } } });
     try { assert.equal(reopened.getMission(mission.id).qa_assessments.length, 3); }
     finally { await reopened.close(); }
+  } finally { await service.close(); }
+});
+
+test('QA cannot reassess a skipped older commit after QA is commissioned on a newer candidate', async () => {
+  const { service, mission, candidates } = setup('qa-candidate-order', assessor(() => {}));
+  // Engineering history, not SHA sort order, determines which candidate is newer.
+  const middleCommit = 'f'.repeat(40);
+  seedEngineeringCandidate(service, mission.id, middleCommit);
+  seedEngineeringCandidate(service, mission.id, nextCommit);
+  try {
+    service.commissionQA(mission.id, firstCommit);
+    const [initial] = await waitFor(service, mission.id, 1);
+    const newer = service.reassessQA(mission.id, nextCommit);
+    assert.throws(() => service.reassessQA(mission.id, middleCommit), { statusCode: 409, message: /older candidate/ });
+
+    const history = await waitFor(service, mission.id, 2);
+    assert.deepEqual(history[0], initial);
+    assert.equal(history[1].assessment_id, newer.assessment_id);
+    assert.deepEqual(history[1].prior_finding_dispositions.map(({ finding_id, disposition }) => ({ finding_id, disposition })),
+      [{ finding_id: initial.findings[0].id, disposition: 'resolved' }]);
+    assert.throws(() => service.reassessQA(mission.id, middleCommit.toUpperCase()), { statusCode: 409, message: /older candidate/ });
+    assert.deepEqual(service.getQAAssessments(mission.id), history);
+    assert.deepEqual(candidates, [firstCommit, nextCommit]);
   } finally { await service.close(); }
 });
 
@@ -1020,6 +1043,8 @@ test('a completed provisioning-blocked assessment can be retried on the same com
     const [blocked] = await waitFor(service, mission.id, 1);
     assert.equal(blocked.status, 'completed');
     assert.equal(blocked.readiness, 'not_ready');
+    // A newer engineering delivery that hasn't entered QA doesn't prevent retrying the current candidate.
+    seedEngineeringCandidate(service, mission.id, nextCommit);
     service.reassessQA(mission.id, firstCommit.toUpperCase());
     assert.throws(() => service.reassessQA(mission.id, firstCommit), /already active/);
     const [unchanged, recovered] = await waitFor(service, mission.id, 2);

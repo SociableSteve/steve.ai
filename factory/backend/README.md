@@ -60,7 +60,7 @@ There is intentionally no authentication or CORS policy in this local applicatio
 | `POST /missions/:missionId/restore` | Restore an archived mission to the default active missions list. |
 | `POST /missions/:missionId/remediate` | Commission a fresh review-remediation execution for a completed mission PR; returns `202 { execution }`. |
 | `POST /missions/:missionId/qa` | Commission initial independent QA for `{ "commit_sha": "<full SHA>" }`; returns `202 { assessment }`. |
-| `POST /missions/:missionId/qa/reassess` | Commission an independent reassessment of a later commit, or retry a failed, interrupted, or infrastructure-blocked assessment of the same commit; prior completed findings require independent disposition. |
+| `POST /missions/:missionId/qa/reassess` | Commission independent QA for a later candidate, or retry a failed, interrupted, or infrastructure-blocked attempt on the current QA candidate. Returns `409` for older candidates, active duplicates, or conclusive same-commit repeats. Prior completed findings require independent disposition. |
 
 SSE emits `queued`, `started`, `delta`, and one terminal `completed`, `failed` or
 `interrupted` event. Each event has a monotonically increasing, turn-local `id`;
@@ -124,7 +124,10 @@ call state and mission content are not appended to future conversation context.
 
 With repository configuration enabled, the Product Owner can commission an
 initial QA assessment for an engineering candidate, reassess a later commit, or
-retry a failed or infrastructure-blocked assessment of the same commit. Each
+retry a failed or infrastructure-blocked assessment on the current QA candidate.
+Candidate order follows the first completed engineering execution for each SHA.
+Once QA is commissioned for a newer candidate, an older commit cannot be queued
+to supersede its dispositions, even if the older commit was never assessed. Each
 attempt uses a fresh QA model context, a detached checkout of the exact commit,
 and the original brief frozen at initial commissioning. Active duplicates and
 repeats after a conclusive assessment are rejected. QA can discover candidate

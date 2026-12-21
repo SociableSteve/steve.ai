@@ -256,14 +256,22 @@ export class ConversationService implements MissionOperations {
     const assessmentId = randomUUID(), timestamp = now();
     this.database.connection.exec('BEGIN IMMEDIATE');
     try {
-      const candidateExecution = this.database.connection.prepare(
-        "SELECT 1 FROM engineering_executions WHERE mission_id=? AND status='completed' AND lower(commit_sha)=lower(?) LIMIT 1",
-      ).get(id, commitSha);
-      if (!candidateExecution) throw new HttpError(409, 'QA candidate must be the commit from a completed engineering execution for this mission');
+      // A repeated publication of the same SHA does not make it a new candidate.
+      const { sequence } = this.database.connection.prepare(
+        "SELECT MIN(rowid) AS sequence FROM engineering_executions WHERE mission_id=? AND status='completed' AND lower(commit_sha)=lower(?)",
+      ).get(id, commitSha) as { sequence: number | null };
+      if (sequence === null) throw new HttpError(409, 'QA candidate must be the commit from a completed engineering execution for this mission');
       const history = this.database.connection.prepare('SELECT target_commit,status,readiness,findings_json FROM qa_assessments WHERE mission_id=?').all(id) as
         { target_commit: string; status: QAAssessment['status']; readiness: QAAssessment['readiness']; findings_json: string }[];
       if (reassessment && history.length === 0) throw new HttpError(409, 'An initial QA assessment is required before reassessment');
       if (!reassessment && history.length > 0) throw new HttpError(409, 'QA history exists; use reassessment to preserve it');
+      // Include pending and failed attempts: an older candidate must not be
+      // queued behind a newer one, even if the newer run has no conclusion yet.
+      if (reassessment && this.database.connection.prepare(`SELECT 1 FROM qa_assessments AS prior
+        WHERE prior.mission_id=? AND (SELECT MIN(rowid) FROM engineering_executions
+          WHERE mission_id=prior.mission_id AND status='completed' AND lower(commit_sha)=lower(prior.target_commit))>?
+        LIMIT 1`).get(id, sequence))
+        throw new HttpError(409, 'Cannot reassess an older candidate after QA was commissioned for a newer candidate');
       const sameCandidate = history.filter(({ target_commit }) => target_commit.toLowerCase() === commitSha.toLowerCase());
       if (sameCandidate.some(({ status }) => ['queued', 'preparing', 'assessing'].includes(status)))
         throw new HttpError(409, 'An assessment for this candidate commit is already active');
@@ -327,7 +335,7 @@ export class ConversationService implements MissionOperations {
   private pumpQA() {
     if (this.stopping || this.databaseClosed || !this.qaExecutor || !this.engineeringRepository?.prepareCandidate) return;
     while (this.activeQA.size < this.maxConcurrentEngineering) {
-      const queued = this.database.connection.prepare("SELECT assessment_id,mission_id FROM qa_assessments WHERE status='queued' ORDER BY created_at,rowid")
+      const queued = this.database.connection.prepare("SELECT assessment_id,mission_id FROM qa_assessments WHERE status='queued' ORDER BY rowid")
         .all() as { assessment_id: string; mission_id: string }[];
       const activeMissions = new Set([...this.activeQA.values()].map((active) =>
         (active as ActiveExecution & { missionId?: string }).missionId));
