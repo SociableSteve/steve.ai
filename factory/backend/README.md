@@ -60,7 +60,7 @@ There is intentionally no authentication or CORS policy in this local applicatio
 | `POST /missions/:missionId/restore` | Restore an archived mission to the default active missions list. |
 | `POST /missions/:missionId/remediate` | Commission a fresh review-remediation execution for a completed mission PR; returns `202 { execution }`. |
 | `POST /missions/:missionId/qa` | Commission initial independent QA for `{ "commit_sha": "<full SHA>" }`; returns `202 { assessment }`. |
-| `POST /missions/:missionId/qa/reassess` | Commission an independent reassessment of a later commit, or retry a failed/interrupted candidate; prior completed findings require independent disposition. |
+| `POST /missions/:missionId/qa/reassess` | Commission an independent reassessment of a later commit, or retry a failed, interrupted, or infrastructure-blocked assessment of the same commit; prior completed findings require independent disposition. |
 
 SSE emits `queued`, `started`, `delta`, and one terminal `completed`, `failed` or
 `interrupted` event. Each event has a monotonically increasing, turn-local `id`;
@@ -123,15 +123,29 @@ call state and mission content are not appended to future conversation context.
 ## Independent quality assurance
 
 With repository configuration enabled, the Product Owner can commission an
-initial QA assessment for an engineering candidate commit and later commission
-reassessment for a different commit. Each run uses a separate QA model/context,
-a detached candidate checkout, and the mission brief frozen when QA was
-commissioned. QA can inspect candidate text and run independent checks in the
-factory sandbox; it has no engineering, merge, deployment, or mission-acceptance
-capability. Assessments, findings, evidence, verification outcomes, progress,
-resource usage, and reassessment dispositions are retained in mission history.
-Only a later independent QA run can disposition prior QA findings. A readiness
-result is assurance evidence, not authorization to accept or publish a mission.
+initial QA assessment for an engineering candidate, reassess a later commit, or
+retry a failed or infrastructure-blocked assessment of the same commit. Each
+attempt uses a fresh QA model context, a detached checkout of the exact commit,
+and the original brief frozen at initial commissioning. Active duplicates and
+repeats after a conclusive assessment are rejected. QA can discover candidate
+filenames, read source, and record independent evidence; it has no engineering,
+merge, deployment, or mission-acceptance capability.
+
+QA reuses the engineering sandbox, verification-argument validation, streamed
+SDK usage handling, and repository-operation draining. Unlike engineering,
+QA never publishes: it provisions lockfile dependencies with lifecycle scripts
+disabled for the requested package (for example `npm --prefix packages/api test`)
+and runs each check offline in a fresh disposable snapshot. Committed files are
+checked for changes after setup and after verification; new build output is
+allowed. Cancellation drains in-flight tools before cleanup, and restart recovery
+removes registered QA worktrees without deleting unknown directories.
+
+Readiness requires independent verification and evidence tied to the brief.
+Incomplete snapshots and unavailable provisioning are recorded separately from
+candidate failures. Attempts, usage, and dispositions are retained in history;
+a disposition identifies the original finding and its source assessment and
+commit. Engineering receives outstanding QA findings as read-only remediation
+context. Only a later independent QA attempt can disposition those findings.
 
 ## Autonomous engineering
 

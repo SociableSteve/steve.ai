@@ -1471,6 +1471,9 @@ describe('conversation workspace', () => {
           readiness: 'not_ready', summary: 'Initial independent findings', findings: [{ id: 'finding-stable-123', severity: 'high',
             title: 'Missing integration evidence', evidence: 'The integration path was not verified.' }], criterion_evidence: [],
           prior_finding_dispositions: [], progress: [], verification: [], usage: { ...totals, usage_status: 'complete' }, model: 'qa-model', error: null },
+        { assessment_id: 'qa-interrupted-assessment', target_commit: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', status: 'failed',
+          readiness: null, summary: null, findings: [], criterion_evidence: [], prior_finding_dispositions: [], progress: [], verification: [],
+          usage: { ...totals, usage_status: 'partial' }, model: 'qa-model', error: 'Interrupted before readiness' },
         { assessment_id: 'qa-followup-assessment', target_commit: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', status: 'completed',
           readiness: 'ready_with_findings', summary: 'Reassessed independently', findings: [], criterion_evidence: [],
           prior_finding_dispositions: [{ finding_id: 'finding-stable-123', disposition: 'resolved', evidence: 'The missing test was added and verified.',
@@ -1519,7 +1522,9 @@ describe('conversation workspace', () => {
     expect(assurance).toHaveTextContent('finding-stable-123');
     expect(assurance).toHaveTextContent('Missing integration evidence');
     expect(assurance).toHaveTextContent('qa-source-assessment');
-    expect(assurance).toHaveTextContent('resolved');
+    const disposition = within(assurance).getByText(/Prior finding/);
+    expect(disposition).toHaveTextContent(/finding-stable-123.*high: Missing integration evidence from qa-source-assessment · aaaaaaaaaaaa.*resolved/);
+    expect(disposition).not.toHaveTextContent('qa-interrupted-assessment');
     expect(screen.getByRole('region', { name: 'Engineering execution' })).toHaveTextContent('Implementation complete');
     const execution = screen.getByRole('region', { name: 'Engineering execution' });
     expect(execution).toHaveTextContent('2 checks · 1 passed · 1 failed');

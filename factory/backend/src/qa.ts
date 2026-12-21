@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
 import { chmod, lstat, mkdtemp, open, opendir, realpath, rm, mkdir, unlink } from 'node:fs/promises';
 import { resolve, relative, isAbsolute, join } from 'node:path';
@@ -130,10 +130,18 @@ export async function withVerificationWorkspace<T>(candidateRoot: string, execut
 
 export async function provisionVerificationDependencies(root: string, onVerification: (evidence: VerificationEvidence[]) => void,
   onProgress: (message: string) => void, commandRunner: typeof runCommand = runCommand, signal?: AbortSignal,
-  npmCachePath?: string) {
+  npmCachePath?: string, requestedPackageRoots?: string[]) {
   const evidenceItems: VerificationEvidence[] = [];
   const canonicalRoot = await realpath(root);
-  for (const relativeRoot of ['.', 'factory/backend', 'factory/frontend']) {
+  const packageRoots = new Set((requestedPackageRoots?.length ? requestedPackageRoots : ['.']).map((path) => {
+    const target = resolve(canonicalRoot, path);
+    const rel = relative(canonicalRoot, target);
+    if (rel === '..' || rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(rel) ||
+      rel.split(/[\\/]/).some((part) => part.toLowerCase() === '.git'))
+      throw new Error(`Dependency setup path must stay inside the QA candidate: ${path}`);
+    return rel || '.';
+  }));
+  for (const relativeRoot of packageRoots) {
     const packageRoot = resolve(canonicalRoot, relativeRoot);
     let current = canonicalRoot, packageDirectoryExists = true;
     for (const component of relative(canonicalRoot, packageRoot).split(/[\\/]/).filter(Boolean)) {
@@ -211,6 +219,85 @@ export function runQACommand(argv: string[], cwd: string, signal?: AbortSignal, 
     npmCachePath, npmCacheReadOnly: Boolean(npmCachePath) });
 }
 
+function requestedDependencyRoots(argv: string[]) {
+  if (!['npm', 'pnpm', 'yarn', 'bun'].includes(argv[0])) return [];
+  const roots: string[] = [];
+  for (let index = 1; index < argv.length; index++) {
+    const arg = argv[index];
+    if (arg === '--') break;
+    if (['--prefix', '--cwd', '-C', '--dir'].includes(arg) && argv[index + 1]) roots.push(argv[++index]);
+    else {
+      const match = arg.match(/^--(?:prefix|cwd|dir)=(.+)$/);
+      if (match) roots.push(match[1]);
+    }
+  }
+  return roots;
+}
+
+type CandidateFileFingerprint = { size: number; mode: number; hash: string };
+
+/** Hash commissioned files while ignoring newly generated artifacts. */
+async function candidateIntegrity(root: string) {
+  const files = new Map<string, CandidateFileFingerprint>();
+  let entries = 0, bytes = 0;
+  const visit = async (folder: string, prefix = ''): Promise<void> => {
+    const directory = await opendir(folder);
+    for await (const entry of directory) {
+      if (entry.name === '.git') continue;
+      if (++entries > MAX_QA_CANDIDATE_SNAPSHOT_ENTRIES) throw new Error('Candidate integrity snapshot entry limit exceeded');
+      const path = join(folder, entry.name), relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const info = await lstat(path);
+      if (info.isSymbolicLink()) throw new Error(`Candidate integrity cannot follow symbolic link: ${relativePath}`);
+      if (info.isDirectory()) { await visit(path, relativePath); continue; }
+      if (!info.isFile()) throw new Error(`Candidate integrity found non-regular file: ${relativePath}`);
+      if (info.size > MAX_QA_CANDIDATE_FILE_BYTES || bytes + info.size > MAX_QA_CANDIDATE_SNAPSHOT_BYTES)
+        throw new Error(`Candidate integrity snapshot is incomplete at ${relativePath}`);
+      bytes += info.size;
+      const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      try {
+        const hash = createHash('sha256'), buffer = Buffer.allocUnsafe(QA_COPY_CHUNK_BYTES);
+        let position = 0;
+        while (true) {
+          const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+          if (!bytesRead) break;
+          hash.update(buffer.subarray(0, bytesRead)); position += bytesRead;
+        }
+        files.set(relativePath, { size: position, mode: info.mode & 0o777, hash: hash.digest('hex') });
+      } finally { await handle.close(); }
+    }
+  };
+  await visit(root);
+  return files;
+}
+
+async function changedCommittedFiles(root: string, baseline: Map<string, CandidateFileFingerprint>) {
+  const changed: string[] = [];
+  for (const [relativePath, expected] of baseline) {
+    const path = resolve(root, relativePath);
+    let info;
+    try { info = await lstat(path); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') { changed.push(relativePath); continue; }
+      throw error;
+    }
+    if (!info.isFile() || info.size !== expected.size || (info.mode & 0o777) !== expected.mode || await realpath(path) !== path) {
+      changed.push(relativePath); continue;
+    }
+    const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const hash = createHash('sha256'), buffer = Buffer.allocUnsafe(QA_COPY_CHUNK_BYTES);
+      let position = 0;
+      while (true) {
+        const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, expected.size - position + 1), position);
+        if (!bytesRead) break;
+        hash.update(buffer.subarray(0, bytesRead)); position += bytesRead;
+        if (position > expected.size) break;
+      }
+      if (position !== expected.size || hash.digest('hex') !== expected.hash) changed.push(relativePath);
+    } finally { await handle.close(); }
+  }
+  return changed;
+}
+
 /** Run one check in a disposable copy of the commissioned candidate. A check may
  * modify its workspace, so neither its changes nor its installed dependencies
  * are shared with another check. */
@@ -218,9 +305,22 @@ export async function runFreshVerificationCheck(candidateRoot: string, argv: str
   onSetupEvidence: (evidence: VerificationEvidence[]) => void, onProgress: (message: string) => void,
   onUnverifiedFiles: (files: string[], total: number, reason?: string) => void,
   commandRunner: typeof runCommand = runCommand, npmCachePath?: string) {
-  return withVerificationWorkspace(candidateRoot, async (workspace) => {
-    await provisionVerificationDependencies(workspace, onSetupEvidence, onProgress, commandRunner, signal, npmCachePath);
-    return runQACommand(argv, workspace, signal, commandRunner, npmCachePath);
+  signal.throwIfAborted();
+  return withVerificationWorkspace(candidateRoot, async (snapshot) => {
+    const workspace = await realpath(snapshot);
+    signal.throwIfAborted();
+    let baseline: Map<string, CandidateFileFingerprint>;
+    try { baseline = await candidateIntegrity(workspace); }
+    catch (error) { return { exitCode: 1, stdout: '', stderr: '', error: `Candidate integrity could not be established: ${error instanceof Error ? error.message : String(error)}` }; }
+    await provisionVerificationDependencies(workspace, onSetupEvidence, onProgress, commandRunner, signal, npmCachePath,
+      requestedDependencyRoots(argv));
+    const setupChanges = await changedCommittedFiles(workspace, baseline).catch((error: unknown) => [`integrity check unavailable: ${String(error)}`]);
+    if (setupChanges.length) return { exitCode: 1, stdout: '', stderr: '', error: `Candidate source mutation detected during dependency setup: ${setupChanges.slice(0, 20).join(', ')}` };
+    const output = await runQACommand(argv, workspace, signal, commandRunner, npmCachePath);
+    const verificationChanges = await changedCommittedFiles(workspace, baseline).catch((error: unknown) => [`integrity check unavailable: ${String(error)}`]);
+    if (verificationChanges.length) return { ...output, exitCode: 1,
+      error: `Candidate source mutation detected during verification: ${verificationChanges.slice(0, 20).join(', ')}` };
+    return output;
   }, onUnverifiedFiles);
 }
 
@@ -364,12 +464,14 @@ export async function discoverCandidateFiles(root: string, input: string, signal
 
 export class OpenAIQAExecutor implements QAExecutor {
   readonly model: string;
-  constructor(model: string, private readonly maxTurns = 60) { this.model = model; }
+  constructor(model: string, private readonly maxTurns = 60, private readonly runVerificationCommand = runCommand) {
+    this.model = model;
+  }
   async run(mission: Mission, candidate: QACandidate, previous: QAAssessment[], onProgress: (message: string) => void,
     onUsage: (usage: AgentUsage) => void, onVerification: (evidence: VerificationEvidence[]) => void, signal: AbortSignal) {
     const root = resolve(candidate.worktreePath), verifications: VerificationEvidence[] = [];
     const npmCachePath = await mkdtemp(join(tmpdir(), 'factory-qa-npm-cache-'));
-    const commandRunner = createBudgetedQACommandRunner();
+    const commandRunner = createBudgetedQACommandRunner(this.runVerificationCommand);
     const consumeVerificationAttempt = createQAVerificationAttemptBudget();
     const discoveryBudget = createQADiscoveryBudget();
     const activeTools = new Set<Promise<unknown>>();
@@ -454,7 +556,7 @@ Do not treat engineering claims as QA evidence. A passing test does not by itsel
     const started = performance.now(), runner = new Runner({ tracingDisabled: true, modelSettings: { preserveRawUsage: true, parallelToolCalls: false } });
     let partial: AgentUsage = { requests: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0,
       reasoning_tokens: 0, total_tokens: 0, elapsed_ms: 0, usage_status: 'partial' };
-    let response: any;
+    let response: Awaited<ReturnType<typeof runner.run<Agent<unknown, 'text'>, unknown>>> | undefined;
     try {
       response = await runner.run(agent, `Independently assess commit ${candidate.commitSha}. Begin by discovering repository instructions and build/test files, then inspect implementation against the mission and run suitable checks. Discovery is filename-only, read-only, bounded, and reports truncation. Each verification check is provisioned and run in a fresh copy of the candidate, so mutations from one check cannot affect another. Dependency setup uses a private cache populated in an isolated setup phase with candidate lifecycle scripts disabled; candidate checks run in a fresh offline sandbox. All verification subprocesses share one bounded per-assessment time budget, and the number of independent checks is capped. Snapshot omissions are recorded as an independent readiness blocker and must be reported as unverified. A failed isolated setup is evidence that dependent checks are unverified, not a reason to stop this assessment; continue inspecting the source and report any checks that cannot run.`, { signal, maxTurns: this.maxTurns, stream: true });
       for await (const event of response) {
@@ -466,6 +568,8 @@ Do not treat engineering claims as QA evidence. A passing test does not by itsel
         onUsage(partial);
       }
       await response.completed;
+      signal.throwIfAborted();
+      if (!resultValue) throw new Error('QA agent did not record a structured assessment');
       const final = response.runContext.usage;
       partial = qaUsageFromResponses(final, response.rawResponses as { rawUsage?: Record<string, unknown> }[],
         Math.round(performance.now() - started));
@@ -479,7 +583,6 @@ Do not treat engineering claims as QA evidence. A passing test does not by itsel
       while (activeTools.size) await Promise.allSettled([...activeTools]);
       await rm(npmCachePath, { recursive: true, force: true });
     }
-    if (!resultValue) throw new Error('QA agent did not record a structured assessment');
     return resultValue;
   }
 }

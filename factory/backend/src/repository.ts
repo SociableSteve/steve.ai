@@ -161,24 +161,22 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
       throw new Error('QA candidate worktree path is invalid');
     await mkdir(dirname(candidate), { recursive: true });
     const canonicalQARoot = await realpath(resolve(canonicalWorktreeRoot, 'qa'));
-    const qaRootRelative = relative(canonicalWorktreeRoot, canonicalQARoot);
-    if (!qaRootRelative || qaRootRelative === '..' ||
-      qaRootRelative.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(qaRootRelative))
-      throw new Error('QA candidate root resolves outside its configured worktree root');
+    if (canonicalQARoot !== resolve(canonicalWorktreeRoot, 'qa'))
+      throw new Error('QA candidate root resolves outside its assigned QA directory');
     try {
       await lstat(candidate);
       throw new Error('QA candidate worktree path already exists; refusing to overwrite it');
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
-    let candidateWorktreeCreated = false;
+    let attemptedWorktreeAdd = false;
     try {
       const available = await git(repository, ['cat-file', '-e', `${commitSha}^{commit}`], signal).then(() => true, () => false);
       if (!available) await git(repository, ['fetch', '--no-tags', 'origin', commitSha], signal);
       const verified = await git(repository, ['rev-parse', `${commitSha}^{commit}`], signal);
       if (verified.toLowerCase() !== commitSha.toLowerCase()) throw new Error('QA candidate commit did not resolve exactly');
+      attemptedWorktreeAdd = true;
       await git(repository, ['worktree', 'add', '--detach', candidate, verified], signal);
-      candidateWorktreeCreated = true;
       const canonicalCandidate = await realpath(candidate);
       const canonicalCandidateRelative = relative(canonicalQARoot, canonicalCandidate);
       if (!canonicalCandidateRelative || canonicalCandidateRelative === '..' ||
@@ -186,8 +184,9 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
         throw new Error('Created QA worktree resolves outside its assigned worktree root');
       return { worktreePath: candidate, commitSha: verified };
     } catch (error) {
-      if (candidateWorktreeCreated)
-        await git(repository, ['worktree', 'remove', '--force', candidate], signal).catch(() => {});
+      // An interrupted add may have registered the checkout before returning.
+      // Cleanup must not inherit the cancelled operation's signal.
+      if (attemptedWorktreeAdd) await this.removeCandidate(candidate).catch(() => {});
       throw error;
     }
   }
@@ -196,9 +195,30 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     const root = resolve(this.worktreeRoot, 'qa');
     const candidate = resolve(worktreePath);
     const rel = relative(root, candidate);
-    if (isOutsideRootRelativePath(rel))
+    if (!rel || dirname(rel) !== '.' || isOutsideRootRelativePath(rel))
       throw new Error('Refusing to remove a QA worktree outside its assigned root');
-    await git(this.repositoryPath, ['worktree', 'remove', '--force', candidate]).catch(() => rm(candidate, { recursive: true, force: true }));
+    const canonicalWorktreeRoot = await realpath(this.worktreeRoot).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!canonicalWorktreeRoot) return;
+    const canonicalQARoot = await realpath(root).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!canonicalQARoot) return;
+    if (canonicalQARoot !== resolve(canonicalWorktreeRoot, 'qa'))
+      throw new Error('Refusing to clean up through a redirected QA worktree root');
+    const canonicalCandidate = resolve(canonicalQARoot, rel);
+    const worktrees = await git(this.repositoryPath, ['worktree', 'list', '--porcelain', '-z']);
+    // Never recursively delete an unregistered directory, even if its name
+    // matches a recovered assessment ID. Skip the primary checkout record.
+    const registered = worktrees.split('\0\0').slice(1).some((record) =>
+      record.split('\0', 1)[0] === `worktree ${canonicalCandidate}`);
+    if (registered) await git(this.repositoryPath, ['worktree', 'remove', '--force', canonicalCandidate]);
+  }
+
+  async removeCandidateByAssessmentId(assessmentId: string) {
+    if (!/^[a-f0-9-]{36}$/i.test(assessmentId)) throw new Error('Invalid QA assessment id for candidate cleanup');
+    await this.removeCandidate(resolve(this.worktreeRoot, 'qa', assessmentId));
   }
 
   private async pullRequest(repo: string, branch: string, baseBranch: string, number: number | undefined,

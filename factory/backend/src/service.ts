@@ -33,6 +33,26 @@ const engineeringUsageKeys = ['requests', 'input_tokens', 'cached_input_tokens',
 const emptyEngineeringUsage: EngineeringUsage = { requests: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0,
   reasoning_tokens: 0, total_tokens: 0, elapsed_ms: 0, usage_status: 'partial' };
 
+
+function remediationQAFindingSnapshot(history: QAAssessment[]) {
+  const latestDisposition = new Map<string, { disposition: QAFindingDisposition; assessmentId: string }>();
+  for (const assessment of history) if (assessment.status === 'completed') for (const disposition of assessment.prior_finding_dispositions)
+    latestDisposition.set(disposition.finding_id, { disposition, assessmentId: assessment.assessment_id });
+  const findings = new Map<string, { finding: QAFinding; assessment: QAAssessment }>();
+  for (const assessment of history) if (assessment.status === 'completed') for (const finding of assessment.findings)
+    if (!findings.has(finding.id)) findings.set(finding.id, { finding, assessment });
+  return JSON.stringify([...findings].flatMap(([findingId, source]) => {
+    const latest = latestDisposition.get(findingId);
+    const disposition = latest?.disposition;
+    if (disposition?.disposition === 'resolved' || disposition?.disposition === 'superseded') return [];
+    return [{ finding_id: findingId, source_assessment_id: source.assessment.assessment_id,
+      source_commit: source.assessment.target_commit, severity: source.finding.severity, title: source.finding.title,
+      evidence: source.finding.evidence, requirement: source.finding.requirement,
+      latest_disposition: latest ? { assessment_id: latest.assessmentId, disposition: latest.disposition.disposition,
+        evidence: latest.disposition.evidence } : { disposition: 'outstanding', evidence: 'No later independent disposition recorded.' } }];
+  }), null, 2);
+}
+
 export class ConversationService implements MissionOperations {
   private readonly database: FactoryDatabase;
   private readonly executor: AgentExecutor;
@@ -68,7 +88,15 @@ export class ConversationService implements MissionOperations {
       this.database.acquireOwnership();
       this.database.recoverInterruptedTurns();
       this.database.recoverEngineeringExecutions();
-      this.database.recoverQAAssessments();
+      const recoveredQAAssessments = this.database.recoverQAAssessments();
+      if (this.engineeringRepository?.removeCandidateByAssessmentId) {
+        for (const assessmentId of recoveredQAAssessments) {
+          const cleanup = this.engineeringRepository.removeCandidateByAssessmentId(assessmentId);
+          this.activeRepositoryOperations.add(cleanup);
+          void cleanup.catch((error) => console.error('Unable to clean recovered QA candidate worktree', error))
+            .finally(() => this.activeRepositoryOperations.delete(cleanup));
+        }
+      }
     } catch (error) {
       this.database.close();
       throw error;
@@ -201,7 +229,7 @@ export class ConversationService implements MissionOperations {
   }
 
   getQAAssessments(missionId: string): QAAssessment[] {
-    return (this.database.connection.prepare('SELECT * FROM qa_assessments WHERE mission_id=? ORDER BY rowid').all(missionId) as Record<string, unknown>[])
+    return (this.database.connection.prepare('SELECT assessment_id,mission_id,target_commit,status,readiness,summary,findings_json,criteria_evidence_json,dispositions_json,progress_json,verification_json,usage_json,model,error,created_at,updated_at,started_at,completed_at FROM qa_assessments WHERE mission_id=? ORDER BY rowid').all(missionId) as Record<string, unknown>[])
       .map((row) => ({ assessment_id: row.assessment_id as string, mission_id: row.mission_id as string,
         target_commit: row.target_commit as string, status: row.status as QAAssessment['status'],
         readiness: row.readiness as QAAssessment['readiness'], summary: row.summary as string,
@@ -232,17 +260,25 @@ export class ConversationService implements MissionOperations {
         "SELECT 1 FROM engineering_executions WHERE mission_id=? AND status='completed' AND lower(commit_sha)=lower(?) LIMIT 1",
       ).get(id, commitSha);
       if (!candidateExecution) throw new HttpError(409, 'QA candidate must be the commit from a completed engineering execution for this mission');
-      const history = this.database.connection.prepare('SELECT target_commit,status FROM qa_assessments WHERE mission_id=?').all(id) as
-        { target_commit: string; status: QAAssessment['status'] }[];
+      const history = this.database.connection.prepare('SELECT target_commit,status,readiness,findings_json FROM qa_assessments WHERE mission_id=?').all(id) as
+        { target_commit: string; status: QAAssessment['status']; readiness: QAAssessment['readiness']; findings_json: string }[];
       if (reassessment && history.length === 0) throw new HttpError(409, 'An initial QA assessment is required before reassessment');
       if (!reassessment && history.length > 0) throw new HttpError(409, 'QA history exists; use reassessment to preserve it');
       const sameCandidate = history.filter(({ target_commit }) => target_commit.toLowerCase() === commitSha.toLowerCase());
       if (sameCandidate.some(({ status }) => ['queued', 'preparing', 'assessing'].includes(status)))
         throw new HttpError(409, 'An assessment for this candidate commit is already active');
-      if (sameCandidate.some(({ status }) => status === 'completed'))
+      if (sameCandidate.some(({ status, readiness, findings_json }) => status === 'completed' &&
+        !(readiness === 'not_ready' && (JSON.parse(findings_json) as QAFinding[]).some(({ title }) =>
+          ['Candidate snapshot incomplete', 'Independent dependency provisioning unavailable', 'Independent verification evidence unavailable'].includes(title)))))
         throw new HttpError(409, 'QA candidate commit has already completed an assessment for this mission');
+      const original = this.database.connection.prepare("SELECT mission_json FROM qa_assessments WHERE mission_id=? AND mission_json<>'{}' ORDER BY rowid LIMIT 1")
+        .get(id) as { mission_json: string } | undefined;
+      const brief = original ? JSON.parse(original.mission_json) as Mission : mission;
       this.database.connection.prepare("INSERT INTO qa_assessments(assessment_id,mission_id,mission_json,is_initial,target_commit,status,created_at,updated_at) VALUES (?,?,?,?,?,'queued',?,?)")
-        .run(assessmentId, id, JSON.stringify(mission), reassessment ? 0 : 1, commitSha, timestamp, timestamp);
+        .run(assessmentId, id, JSON.stringify({ id: brief.id, title: brief.title, objective: brief.objective,
+        requirements: brief.requirements, acceptance_criteria: brief.acceptance_criteria, constraints: brief.constraints,
+        status: brief.status, archived: brief.archived, conversation_id: brief.conversation_id,
+        created_at: brief.created_at, updated_at: brief.updated_at }), reassessment ? 0 : 1, commitSha, timestamp, timestamp);
       this.addQAProgress(assessmentId, reassessment ? `Independent reassessment or recovery retry commissioned for candidate ${commitSha}.` : 'Initial independent QA assessment commissioned.');
       this.database.connection.exec('COMMIT');
     } catch (error) {
@@ -257,21 +293,29 @@ export class ConversationService implements MissionOperations {
   }
 
   private updateQA(id: string, changes: Partial<QAAssessment>) {
-    const row = this.database.connection.prepare('SELECT * FROM qa_assessments WHERE assessment_id=?').get(id) as Record<string, unknown> | undefined;
-    if (!row || this.databaseClosed) return;
+    if (this.databaseClosed) return;
+    const row = this.database.connection.prepare(`SELECT target_commit,status,readiness,summary,findings_json,
+      criteria_evidence_json,dispositions_json,verification_json,usage_json,model,error,started_at,completed_at
+      FROM qa_assessments WHERE assessment_id=?`).get(id) as Record<string, unknown> | undefined;
+    if (!row) return;
     const next = { ...row, ...changes, updated_at: now() };
-    this.database.connection.prepare('UPDATE qa_assessments SET target_commit=?,status=?,readiness=?,summary=?,findings_json=?,criteria_evidence_json=?,dispositions_json=?,progress_json=?,verification_json=?,usage_json=?,model=?,error=?,updated_at=?,started_at=?,completed_at=? WHERE assessment_id=?')
+    this.database.connection.prepare('UPDATE qa_assessments SET target_commit=?,status=?,readiness=?,summary=?,findings_json=?,criteria_evidence_json=?,dispositions_json=?,verification_json=?,usage_json=?,model=?,error=?,updated_at=?,started_at=?,completed_at=? WHERE assessment_id=?')
       .run(next.target_commit as string, next.status as string, next.readiness as string | null, next.summary as string,
         JSON.stringify(next.findings ?? JSON.parse(row.findings_json as string)), JSON.stringify(next.criterion_evidence ?? JSON.parse(row.criteria_evidence_json as string)),
         JSON.stringify(next.prior_finding_dispositions ?? JSON.parse(row.dispositions_json as string)),
-        JSON.stringify(next.progress ?? JSON.parse(row.progress_json as string)), JSON.stringify(next.verification ?? JSON.parse(row.verification_json as string)),
+        JSON.stringify(next.verification ?? JSON.parse(row.verification_json as string)),
         JSON.stringify(next.usage ?? JSON.parse(row.usage_json as string)), next.model as string | null, next.error as string | null,
         next.updated_at as string, next.started_at as string | null, next.completed_at as string | null, id);
   }
 
   private addQAProgress(id: string, message: string) {
-    const row = this.database.connection.prepare('SELECT * FROM qa_assessments WHERE assessment_id=?').get(id) as Record<string, unknown> | undefined;
-    if (row) this.updateQA(id, { progress: [...JSON.parse(row.progress_json as string), { at: now(), message: message.slice(0, 1000) }].slice(-100) });
+    if (this.databaseClosed) return;
+    const row = this.database.connection.prepare('SELECT progress_json FROM qa_assessments WHERE assessment_id=?').get(id) as { progress_json: string } | undefined;
+    if (!row) return;
+    const timestamp = now();
+    const progress = [...JSON.parse(row.progress_json), { at: timestamp, message: message.slice(0, 1000) }].slice(-100);
+    this.database.connection.prepare('UPDATE qa_assessments SET progress_json=?,updated_at=? WHERE assessment_id=?')
+      .run(JSON.stringify(progress), timestamp, id);
   }
 
   private scheduleQAPump() {
@@ -300,7 +344,7 @@ export class ConversationService implements MissionOperations {
 
   private async executeQA(assessmentId: string, signal: AbortSignal) {
     const repository = this.engineeringRepository!, executor = this.qaExecutor!;
-    const initial = this.database.connection.prepare('SELECT * FROM qa_assessments WHERE assessment_id=?').get(assessmentId) as Record<string, unknown>;
+    const initial = this.database.connection.prepare('SELECT mission_id,mission_json,target_commit FROM qa_assessments WHERE assessment_id=?').get(assessmentId) as Record<string, unknown>;
     const missionId = initial.mission_id as string;
     if (signal.aborted) return;
     const mission = initial.mission_json && initial.mission_json !== '{}'
@@ -498,6 +542,7 @@ export class ConversationService implements MissionOperations {
     const repository = this.engineeringRepository!;
     const executor = this.engineeringExecutor!;
     const execution = this.getEngineeringExecution(missionId)!;
+    const remediation = this.getEngineeringExecutions(missionId).length > 1;
     const mission = this.getMission(missionId);
     const usageAtStart = execution.usage;
     let budgetExhausted = false;
@@ -518,6 +563,7 @@ export class ConversationService implements MissionOperations {
       if (workspace.pullRequestNumber) {
         workspace.reviewFeedback = await this.drainableRepositoryOperation(repository.reviewFeedback(mission, workspace, controller.signal));
         if (controller.signal.aborted) return;
+        workspace.qaRemediationFeedback = remediationQAFindingSnapshot(this.getQAAssessments(missionId));
         this.addEngineeringProgress(missionId, `Loaded outstanding review feedback for pull request #${workspace.pullRequestNumber}.`);
       }
       this.updateEngineering(missionId, { model: executor.model ?? null });

@@ -30,7 +30,7 @@ type EngineeringExecution = {
   usage: Usage & { requests: number; usage_status: 'complete' | 'partial' };
   verification: { command: string; exit_code: number; summary: string; commit_sha?: string }[];
   model?: string | null;
-  attempt_history: { model?: string | null; attempt: number; status: EngineeringExecution['status']; usage: Usage; verification: { command: string; exit_code: number; summary: string }[]; outcome: string }[];
+  attempt_history: { model?: string | null; attempt: number; status: EngineeringExecution['status']; usage: Usage; verification: { command: string; exit_code: number; summary: string; argv?: string[] }[]; outcome: string }[];
   repository_url: string | null;
   branch: string | null;
   worktree_path: string | null;
@@ -51,7 +51,7 @@ type QAAssessment = {
   findings: { id: string; severity: string; title: string; evidence: string }[];
   criterion_evidence: { criterion: string; evidence: string }[];
   prior_finding_dispositions: { finding_id: string; disposition: string; evidence: string; source_assessment_id?: string; source_commit?: string; source_finding_title?: string; source_finding_severity?: string }[];
-  progress: { at: string; message: string }[]; verification: { command: string; exit_code: number; summary: string }[];
+  progress: { at: string; message: string }[]; verification: { command: string; exit_code: number; summary: string; argv?: string[] }[];
   usage: Usage & { requests: number; usage_status: 'complete' | 'partial' }; model: string | null; error: string | null;
 };
 type Conversation = {

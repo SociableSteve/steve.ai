@@ -358,14 +358,15 @@ export class FactoryDatabase {
 
   recoverQAAssessments() {
     const timestamp = new Date().toISOString();
-    const rows = this.connection.prepare("SELECT assessment_id,progress_json FROM qa_assessments WHERE status IN ('queued','preparing','assessing')")
-      .all() as { assessment_id: string; progress_json: string }[];
+    const rows = this.connection.prepare("SELECT assessment_id,progress_json,usage_json FROM qa_assessments WHERE status IN ('queued','preparing','assessing')")
+      .all() as { assessment_id: string; progress_json: string; usage_json: string }[];
     for (const row of rows) {
       const progress = JSON.parse(row.progress_json) as { at: string; message: string }[];
       progress.push({ at: timestamp, message: 'QA execution interrupted by a factory restart; a new independent assessment may be commissioned.' });
-      this.connection.prepare("UPDATE qa_assessments SET status='failed',error='Factory restarted during QA execution',progress_json=?,updated_at=?,completed_at=? WHERE assessment_id=?")
-        .run(JSON.stringify(progress.slice(-100)), timestamp, timestamp, row.assessment_id);
+      this.connection.prepare("UPDATE qa_assessments SET status='failed',error='Factory restarted during QA execution',progress_json=?,usage_json=?,updated_at=?,completed_at=? WHERE assessment_id=?")
+        .run(JSON.stringify(progress.slice(-100)), JSON.stringify({ ...JSON.parse(row.usage_json), usage_status: 'partial' }), timestamp, timestamp, row.assessment_id);
     }
+    return rows.map(({ assessment_id }) => assessment_id);
   }
 
   appendEvent(turnId: string, event: string, data: unknown): StoredEvent {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, rm, symlink, writeFile, truncate } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile, truncate } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -71,9 +71,11 @@ function assessor(onCall: (mission: Mission, commit: string, history: QAAssessme
   } };
 }
 
-test('QA commissioning persists an independent assessment and reassessment without rewriting earlier findings', async () => {
+test('QA commissioning persists an independent assessment and reassessment without rewriting earlier findings', async (t) => {
   const seen: { mission: Mission; commit: string; previous: QAAssessment[] }[] = [];
   const { service, mission, candidates } = setup('qa-history', assessor((brief, commit, previous) => seen.push({ mission: brief, commit, previous })));
+  const { connection } = (service as unknown as { database: import('../src/database.ts').FactoryDatabase }).database;
+  const prepared = t.mock.method(connection, 'prepare');
   try {
     const first = service.commissionQA(mission.id, firstCommit);
     assert.equal(first.status, 'queued');
@@ -110,6 +112,17 @@ test('QA commissioning persists an independent assessment and reassessment witho
     assert.deepEqual(seen[0].mission.requirements, ['Preserve history']);
     assert.deepEqual(seen[0].mission.acceptance_criteria, ['Evidence is recorded']);
     assert.equal(seen[1].previous[0].findings[0].id, frozenFinding.id);
+    assert.deepEqual(seen.map(({ mission }) => mission.objective), Array(3).fill('Inspect delivery'));
+    const assessmentReads = prepared.mock.calls.map(({ arguments: [sql] }) => sql)
+      .filter((sql) => /^SELECT\b[\s\S]+\bFROM qa_assessments\b/i.test(sql));
+    assert.ok(assessmentReads.some((sql) => /^SELECT progress_json FROM qa_assessments\b/i.test(sql)));
+    assert.ok(assessmentReads.every((sql) => !/^SELECT\s+\*/i.test(sql)), 'QA reads must project only the fields they use');
+    assert.equal(assessmentReads.filter((sql) => /\bmission_json\b/.test(sql)).length, 6,
+      'only commissioning and starting each of the three attempts reads the frozen brief');
+    const rows = connection.prepare('SELECT mission_json FROM qa_assessments WHERE mission_id=? ORDER BY rowid').all(mission.id);
+    assert.equal(new Set(rows.map(({ mission_json }) => mission_json)).size, 1);
+    const brief = JSON.parse(rows[0].mission_json as string);
+    assert.ok(!('qa_assessments' in brief) && !('engineering_executions' in brief) && !('engineering_usage' in brief));
     const mutatedView = service.getQAAssessments(mission.id);
     mutatedView[0].findings[0].title = 'client mutation';
     assert.equal(service.getQAAssessments(mission.id)[0].findings[0].title, frozenFinding.title);
@@ -285,6 +298,7 @@ test('a persisted interrupted QA attempt is recovered and can be retried on the 
     assert.match(prior.error ?? '', /restarted during QA/);
     assert.deepEqual(prior.verification[0].exit_code, 1);
     assert.equal(prior.usage.requests, usage.requests);
+    assert.equal(prior.usage.usage_status, 'partial');
 
     recovered.reassessQA(mission.id, firstCommit);
     const history = await waitFor(recovered, mission.id, 2);
@@ -622,8 +636,11 @@ test('each QA verification check gets a fresh candidate snapshot', async () => {
   };
   const noop = () => {};
   try {
-    await runFreshVerificationCheck(candidate, ['npm', 'test'], new AbortController().signal, noop, noop, noop, runner as never);
-    await runFreshVerificationCheck(candidate, ['npm', 'run', 'typecheck'], new AbortController().signal, noop, noop, noop, runner as never);
+    const mutated = await runFreshVerificationCheck(candidate, ['npm', 'test'], new AbortController().signal, noop, noop, noop, runner as never);
+    assert.equal(mutated.exitCode, 1);
+    assert.match(mutated.error ?? '', /source mutation detected during verification: source.txt/);
+    const fresh = await runFreshVerificationCheck(candidate, ['npm', 'run', 'typecheck'], new AbortController().signal, noop, noop, noop, runner as never);
+    assert.equal(fresh.exitCode, 0);
     assert.deepEqual(seen, ['commissioned source']);
     assert.equal(await import('node:fs/promises').then(({ readFile }) => readFile(join(candidate, 'source.txt'), 'utf8')), 'commissioned source');
   } finally { await rm(candidate, { recursive: true, force: true }); }
@@ -706,7 +723,7 @@ test('isolated QA dependencies are installed from committed lockfiles and failur
     calls.push({ argv, cwd: options.cwd, network: options.network });
     return { exitCode: 0, stdout: 'dependencies installed', stderr: '' };
   };
-  await provisionVerificationDependencies(root, (items) => evidence.push(items), (message) => progress.push(message), runner as never);
+  await provisionVerificationDependencies(root, (items) => evidence.push(items), (message) => progress.push(message), runner as never, undefined, undefined, ['.', 'factory/backend']);
   assert.deepEqual(calls.map(({ argv }) => argv), [['npm', 'ci', '--ignore-scripts'], ['npm', 'ci', '--ignore-scripts']]);
   assert.deepEqual(calls.map(({ cwd }) => cwd), [root, backend]);
   assert.deepEqual(calls.map(({ network }) => network), [true, true], 'only the isolated dependency setup phase can use egress');
@@ -720,7 +737,7 @@ test('isolated QA dependencies are installed from committed lockfiles and failur
     return setupCalls === 1
       ? { exitCode: 1, stdout: '', stderr: 'network unavailable', error: 'network unavailable' }
       : { exitCode: 0, stdout: 'dependencies installed', stderr: '' };
-  }) as never);
+  }) as never, undefined, undefined, ['.', 'factory/backend']);
   assert.equal(setupCalls, 2, 'dependency setup failure must not prevent trying remaining candidate packages');
   assert.deepEqual(setupEvidence.at(-1)?.map(({ exit_code }) => exit_code), [1, 0]);
   assert.match(setupEvidence.at(-1)?.[0].summary ?? '', /network unavailable/);
@@ -734,7 +751,7 @@ test('isolated QA dependencies are installed from committed lockfiles and failur
       rejectedCalls++;
       if (rejectedCalls === 1) throw new Error('network unavailable during dependency installation');
       return { exitCode: 0, stdout: 'dependencies installed', stderr: '' };
-    }) as never));
+    }) as never, undefined, undefined, ['.', 'factory/backend']));
   assert.equal(rejectedCalls, 2, 'a rejected install must not prevent the assessment from preparing remaining packages');
   assert.deepEqual(rejectedEvidence.at(-1)?.map(({ exit_code }) => exit_code), [1, 0]);
   assert.match(rejectedEvidence.at(-1)?.[0].summary ?? '', /network unavailable during dependency installation/);
@@ -745,7 +762,7 @@ test('isolated QA dependencies are installed from committed lockfiles and failur
   await writeFile(join(external, 'package.json'), '{}');
   await writeFile(join(external, 'package-lock.json'), '{}');
   await symlink(external, join(root, 'factory', 'frontend'));
-  await assert.rejects(provisionVerificationDependencies(root, () => {}, () => {}, runner as never), /symbolic link/);
+  await assert.rejects(provisionVerificationDependencies(root, () => {}, () => {}, runner as never, undefined, undefined, ['factory/frontend']), /symbolic link/);
 });
 
 test('QA worktree setup rejects lexical and canonical roots inside the authorized checkout', async () => {
@@ -893,4 +910,95 @@ test('oversized QA candidate files are skipped and reported without whole-file r
     await rm(candidate, { recursive: true, force: true });
     if (snapshot) await rm(snapshot, { recursive: true, force: true });
   }
+});
+
+test('an explicit npm package prefix provisions only that package, before its offline check', async () => {
+  const root = join(directory, 'qa-requested-package');
+  const pkg = 'packages/api';
+  await mkdir(join(root, pkg), { recursive: true });
+  for (const location of [root, join(root, pkg)]) {
+    await writeFile(join(location, 'package.json'), '{}');
+    await writeFile(join(location, 'package-lock.json'), '{}');
+  }
+  const argv = ['npm', '--prefix', pkg, 'test', '--', '--dir', 'test-fixtures'];
+  const calls: (string | string[])[] = [];
+  const output = await runFreshVerificationCheck(root, argv, new AbortController().signal, () => {}, () => {}, () => {},
+    async (args, { cwd, network }) => {
+      calls.push(args);
+      if (network) {
+        assert.ok(cwd.endsWith(join('packages', 'api')));
+        await writeFile(join(cwd, 'generated.txt'), 'generated by provisioning');
+      } else {
+        assert.equal(await readFile(join(cwd, pkg, 'generated.txt'), 'utf8'), 'generated by provisioning');
+        await writeFile(join(cwd, 'test-output.txt'), 'generated by verification');
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    });
+  assert.equal(output.exitCode, 0);
+  assert.deepEqual(calls, [['npm', 'ci', '--ignore-scripts'], argv]);
+
+  const changed = await runFreshVerificationCheck(root, argv, new AbortController().signal, () => {}, () => {}, () => {},
+    async (_args, { cwd, network }) => {
+      assert.equal(network, true, 'a check must not run with altered candidate source');
+      await chmod(join(cwd, 'package.json'), 0o755);
+      return { exitCode: 0, stdout: '', stderr: '' };
+    });
+  assert.equal(changed.exitCode, 1);
+  assert.match(changed.error ?? '', /source mutation detected during dependency setup/);
+});
+
+test('startup cleans an interrupted registered Git worktree, not a neighbouring unregistered directory', async () => {
+  const root = join(directory, 'qa-recovery-real');
+  const repo = join(root, 'repository'), worktreeRoot = join(root, 'worktrees');
+  await mkdir(repo, { recursive: true });
+  const git = (...argv: string[]) => execFileSync('git', ['-C', repo, ...argv], { encoding: 'utf8' });
+  git('init', '-q');
+  git('-c', 'user.name=QA', '-c', 'user.email=qa@example.test', 'commit', '-q', '--allow-empty', '-m', 'Fixture');
+  const repository = new GitHubRepositoryOperations({ repositoryPath: repo, worktreeRoot });
+  const id = '00000000-0000-4000-8000-000000000001', other = '00000000-0000-4000-8000-000000000002';
+  const { worktreePath } = await repository.prepareCandidate(id, git('rev-parse', 'HEAD').trim());
+  const unrelated = join(worktreeRoot, 'qa', other);
+  await mkdir(unrelated);
+  await writeFile(join(unrelated, 'keep.txt'), 'unrelated');
+  const name = 'qa-real-worktree-restart';
+  const executor = assessor(() => {});
+  const { service, mission } = setup(name, executor, repository);
+  const db = (service as unknown as { database: import('../src/database.ts').FactoryDatabase }).database.connection;
+  for (const assessment of [id, other]) {
+    db.prepare(`INSERT INTO qa_assessments(assessment_id,mission_id,target_commit,status,created_at,updated_at)
+      VALUES (?,?,?,'assessing',?,?)`).run(assessment, mission.id, firstCommit, mission.created_at, mission.updated_at);
+  }
+  await service.close();
+  const restarted = new ConversationService({ databasePath: join(directory, `${name}.sqlite`), model: 'owner',
+    executor: { async run() { return usage; } }, engineeringRepository: repository, qaExecutor: executor });
+  try { assert.ok(restarted.getQAAssessments(mission.id).every(({ status }) => status === 'failed')); }
+  finally { await restarted.close(); }
+  await assert.rejects(stat(worktreePath), { code: 'ENOENT' });
+  assert.ok(!git('worktree', 'list', '--porcelain').includes(id));
+  assert.equal(await readFile(join(unrelated, 'keep.txt'), 'utf8'), 'unrelated');
+});
+
+test('a completed provisioning-blocked assessment can be retried on the same commit after recovery', async () => {
+  const executor: QAExecutor = { async run(mission, _candidate, history, _progress, onUsage, onVerification) {
+    onUsage(usage);
+    onVerification(history.length ? [{ argv: ['npm', 'test'], command: 'npm test', exit_code: 0, summary: 'Verified after recovery' }]
+      : [{ argv: ['npm', 'ci', '--ignore-scripts'], command: 'npm ci --ignore-scripts', exit_code: 1, summary: 'Registry temporarily unavailable' }]);
+    return { readiness: 'ready', summary: 'Independent assessment', findings: [], criterion_evidence: criterionEvidence(mission),
+      dispositions: history.flatMap(({ findings }) => findings.map(({ id }) => ({ finding_id: id,
+        disposition: 'resolved' as const, evidence: 'Provisioning and verification succeeded on the unchanged commit.' }))) };
+  } };
+  const { service, mission } = setup('qa-infrastructure-retry', executor);
+  try {
+    service.commissionQA(mission.id, firstCommit);
+    const [blocked] = await waitFor(service, mission.id, 1);
+    assert.equal(blocked.status, 'completed');
+    assert.equal(blocked.readiness, 'not_ready');
+    service.reassessQA(mission.id, firstCommit.toUpperCase());
+    assert.throws(() => service.reassessQA(mission.id, firstCommit), /already active/);
+    const [unchanged, recovered] = await waitFor(service, mission.id, 2);
+    assert.deepEqual(unchanged, blocked);
+    assert.equal(recovered.readiness, 'ready');
+    assert.equal(recovered.prior_finding_dispositions[0].source_assessment_id, blocked.assessment_id);
+    assert.throws(() => service.reassessQA(mission.id, firstCommit), /already completed an assessment/);
+  } finally { await service.close(); }
 });
