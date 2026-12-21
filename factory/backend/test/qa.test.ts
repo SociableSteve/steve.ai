@@ -241,6 +241,23 @@ test('verification snapshot cleanup covers population and execution failures', a
   assert.deepEqual(snapshotsAfter, snapshotsBefore);
 });
 
+test('verification snapshots reject nested symlinks without invoking checks', async () => {
+  const candidate = join(directory, 'qa-symlink-candidate');
+  const outside = join(directory, 'qa-symlink-target');
+  await mkdir(join(candidate, 'nested'), { recursive: true });
+  await writeFile(outside, 'host data');
+  await symlink(outside, join(candidate, 'nested', 'escape.txt'));
+  let executed = false;
+  try {
+    await assert.rejects(withVerificationWorkspace(candidate, async () => { executed = true; }), /symbolic link/);
+    assert.equal(executed, false);
+    assert.equal(await import('node:fs/promises').then(({ readFile }) => readFile(outside, 'utf8')), 'host data');
+  } finally {
+    await rm(candidate, { recursive: true, force: true });
+    await rm(outside, { force: true });
+  }
+});
+
 test('isolated QA dependencies are installed from committed lockfiles and failures are recorded', async () => {
   const root = join(directory, 'qa-dependency-workspace');
   const backend = join(root, 'factory', 'backend');
@@ -283,6 +300,23 @@ test('QA worktree setup rejects lexical and canonical roots inside the authorize
   await import('node:fs/promises').then(async ({ mkdir }) => { await mkdir(canonicalTarget); await symlink(canonicalTarget, alias); });
   const aliased = new GitHubRepositoryOperations({ repositoryPath: repository, worktreeRoot: alias });
   await assert.rejects(aliased.prepareCandidate('assessment-aliased', firstCommit), /outside the authorized repository checkout/);
+});
+
+test('QA worktree preparation preserves a pre-existing assessment directory', async () => {
+  const repository = join(directory, 'qa-collision-repository');
+  const worktreeRoot = join(directory, 'qa-collision-worktrees');
+  const existing = join(worktreeRoot, 'qa', 'assessment-collision');
+  await mkdir(repository, { recursive: true });
+  execFileSync('git', ['init', repository], { stdio: 'ignore' });
+  await writeFile(join(repository, 'candidate.txt'), 'tracked candidate');
+  execFileSync('git', ['-C', repository, 'add', 'candidate.txt']);
+  execFileSync('git', ['-C', repository, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'candidate'], { stdio: 'ignore' });
+  const commit = execFileSync('git', ['-C', repository, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  await mkdir(existing, { recursive: true });
+  await writeFile(join(existing, 'keep.txt'), 'unrelated QA data');
+  const operations = new GitHubRepositoryOperations({ repositoryPath: repository, worktreeRoot });
+  await assert.rejects(operations.prepareCandidate('assessment-collision', commit), /already exists/);
+  assert.equal(await import('node:fs/promises').then(({ readFile }) => readFile(join(existing, 'keep.txt'), 'utf8')), 'unrelated QA data');
 });
 
 test('QA candidate file access rejects symlinks and traversal outside the immutable candidate', async () => {

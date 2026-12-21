@@ -161,11 +161,19 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
       qaRootRelative.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(qaRootRelative))
       throw new Error('QA candidate root resolves outside its configured worktree root');
     try {
+      await lstat(candidate);
+      throw new Error('QA candidate worktree path already exists; refusing to overwrite it');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    let candidateWorktreeCreated = false;
+    try {
       const available = await git(repository, ['cat-file', '-e', `${commitSha}^{commit}`], signal).then(() => true, () => false);
       if (!available) await git(repository, ['fetch', '--no-tags', 'origin', commitSha], signal);
       const verified = await git(repository, ['rev-parse', `${commitSha}^{commit}`], signal);
       if (verified.toLowerCase() !== commitSha.toLowerCase()) throw new Error('QA candidate commit did not resolve exactly');
       await git(repository, ['worktree', 'add', '--detach', candidate, verified], signal);
+      candidateWorktreeCreated = true;
       const canonicalCandidate = await realpath(candidate);
       const canonicalCandidateRelative = relative(canonicalQARoot, canonicalCandidate);
       if (!canonicalCandidateRelative || canonicalCandidateRelative === '..' ||
@@ -173,7 +181,8 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
         throw new Error('Created QA worktree resolves outside its assigned worktree root');
       return { worktreePath: candidate, commitSha: verified };
     } catch (error) {
-      await rm(candidate, { recursive: true, force: true });
+      if (candidateWorktreeCreated)
+        await git(repository, ['worktree', 'remove', '--force', candidate], signal).catch(() => {});
       throw error;
     }
   }

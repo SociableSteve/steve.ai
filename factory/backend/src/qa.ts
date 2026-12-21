@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
-import { cp, lstat, mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, open, readFile, readdir, realpath, rm, writeFile, mkdir } from 'node:fs/promises';
 import { resolve, relative, isAbsolute, join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { constants } from 'node:fs';
 import { Agent, Runner, tool } from '@openai/agents';
 import { z } from 'zod';
 import { defaultTimeoutMs, runCommand } from './command.ts';
@@ -13,12 +14,34 @@ import type { Mission, QAAssessment, QAFinding, QAFindingDisposition } from './m
 
 export type QACandidate = { worktreePath: string; commitSha: string };
 
+async function copyCandidateEntry(source: string, destination: string): Promise<void> {
+  const info = await lstat(source);
+  if (info.isSymbolicLink()) throw new Error(`Refusing to snapshot symbolic link in QA candidate: ${source}`);
+  if (info.isDirectory()) {
+    await mkdir(destination, { mode: 0o700 });
+    for (const entry of await readdir(source))
+      await copyCandidateEntry(join(source, entry), join(destination, entry));
+    await chmod(destination, info.mode & 0o777);
+    return;
+  }
+  if (!info.isFile()) throw new Error(`Refusing to snapshot non-regular QA candidate entry: ${source}`);
+  const handle = await open(source, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile()) throw new Error(`Refusing to snapshot non-regular QA candidate entry: ${source}`);
+    await writeFile(destination, await handle.readFile(), { mode: opened.mode & 0o777, flag: 'wx' });
+    await chmod(destination, opened.mode & 0o777);
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function withVerificationWorkspace<T>(candidateRoot: string, execute: (workspace: string) => Promise<T>): Promise<T> {
   const verificationRoot = await mkdtemp(join(tmpdir(), 'factory-qa-snapshot-'));
   try {
     for (const entry of await readdir(candidateRoot)) {
       if (entry === '.git') continue;
-      await cp(join(candidateRoot, entry), join(verificationRoot, entry), { recursive: true, force: false });
+      await copyCandidateEntry(join(candidateRoot, entry), join(verificationRoot, entry));
     }
     return await execute(verificationRoot);
   } finally {
