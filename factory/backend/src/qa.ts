@@ -77,11 +77,20 @@ export async function provisionVerificationDependencies(root: string, onVerifica
     // Candidate lifecycle hooks are untrusted code and must not run while
     // preparing the source tree used to collect verification evidence.
     const setupArgv = ['npm', 'ci', '--ignore-scripts'];
-    const setup = await commandRunner(setupArgv, { cwd: packageRoot, timeoutMs: 600_000, signal, network: false });
+    let setup: Awaited<ReturnType<typeof runCommand>>;
+    try {
+      setup = await commandRunner(setupArgv, { cwd: packageRoot, timeoutMs: 600_000, signal, network: false });
+    } catch (error) {
+      // Installation is only a prerequisite for some checks, not for an
+      // independent source assessment. Preserve cancellation, but report
+      // ordinary setup/infrastructure failures as unverified evidence.
+      if (signal?.aborted) throw error;
+      setup = { exitCode: 1, stdout: '', stderr: '',
+        error: error instanceof Error ? error.message : String(error) };
+    }
     const evidence = verificationEvidence(setupArgv, setup);
     evidenceItems.push(evidence); onVerification([...evidenceItems]);
     onProgress(`Isolated dependencies ${evidence.exit_code === 0 ? 'installed' : 'failed'} at ${relativeRoot}: ${evidence.summary}`);
-    if (setup.exitCode !== 0) throw new Error(`QA dependency setup failed at ${relativeRoot}: ${evidence.summary}`);
   }
   return evidenceItems;
 }
@@ -175,10 +184,10 @@ Do not treat engineering claims as QA evidence. A passing test does not by itsel
     response = await withVerificationWorkspace(root, async (workspace) => {
       verificationRoot = workspace;
       // QA runs in a clean copy of the commit; provision committed lockfiles first.
-      await provisionVerificationDependencies(verificationRoot, (items) => {
+      const setupEvidence = await provisionVerificationDependencies(verificationRoot, (items) => {
         verifications.push(...items.slice(verifications.length)); onVerification([...verifications]);
       }, onProgress, runCommand, signal);
-      return runner.run(agent, `Independently assess commit ${candidate.commitSha}. Begin by inspecting repository instructions and build/test configuration, then inspect implementation against the mission and run suitable checks.`, { signal, maxTurns: this.maxTurns });
+      return runner.run(agent, `Independently assess commit ${candidate.commitSha}. Begin by inspecting repository instructions and build/test configuration, then inspect implementation against the mission and run suitable checks. Dependency setup evidence: ${JSON.stringify(setupEvidence)}. A failed isolated setup is evidence that dependent checks are unverified, not a reason to stop this assessment; continue inspecting the source and report any checks that cannot run.`, { signal, maxTurns: this.maxTurns });
     });
     const final = response.runContext.usage;
     const usage: AgentUsage = { requests: final.requests, input_tokens: final.inputTokens,

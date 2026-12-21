@@ -310,9 +310,34 @@ test('isolated QA dependencies are installed from committed lockfiles and failur
   assert.deepEqual(calls.map(({ network }) => network), [false, false]);
   assert.deepEqual(evidence.at(-1)?.map(({ exit_code }) => exit_code), [0, 0]);
   assert.equal(progress.length, 2);
-  await assert.rejects(provisionVerificationDependencies(root, () => {}, () => {}, async () => ({
-    exitCode: 1, stdout: '', stderr: 'network unavailable', error: 'network unavailable',
-  }) as never), /QA dependency setup failed/);
+  const setupEvidence: { command: string; exit_code: number; summary: string }[][] = [];
+  const setupProgress: string[] = [];
+  let setupCalls = 0;
+  await provisionVerificationDependencies(root, (items) => setupEvidence.push(items), (message) => setupProgress.push(message), (async () => {
+    setupCalls++;
+    return setupCalls === 1
+      ? { exitCode: 1, stdout: '', stderr: 'network unavailable', error: 'network unavailable' }
+      : { exitCode: 0, stdout: 'dependencies installed', stderr: '' };
+  }) as never);
+  assert.equal(setupCalls, 2, 'dependency setup failure must not prevent trying remaining candidate packages');
+  assert.deepEqual(setupEvidence.at(-1)?.map(({ exit_code }) => exit_code), [1, 0]);
+  assert.match(setupEvidence.at(-1)?.[0].summary ?? '', /network unavailable/);
+  assert.match(setupProgress[0], /failed at \.:/);
+  assert.match(setupProgress[1], /installed at factory\/backend:/);
+  const rejectedEvidence: { command: string; exit_code: number; summary: string }[][] = [];
+  const rejectedProgress: string[] = [];
+  let rejectedCalls = 0;
+  await assert.doesNotReject(provisionVerificationDependencies(root, (items) => rejectedEvidence.push(items),
+    (message) => rejectedProgress.push(message), (async () => {
+      rejectedCalls++;
+      if (rejectedCalls === 1) throw new Error('network unavailable during dependency installation');
+      return { exitCode: 0, stdout: 'dependencies installed', stderr: '' };
+    }) as never));
+  assert.equal(rejectedCalls, 2, 'a rejected install must not prevent the assessment from preparing remaining packages');
+  assert.deepEqual(rejectedEvidence.at(-1)?.map(({ exit_code }) => exit_code), [1, 0]);
+  assert.match(rejectedEvidence.at(-1)?.[0].summary ?? '', /network unavailable during dependency installation/);
+  assert.match(rejectedProgress[0], /failed at/);
+  assert.match(rejectedProgress[1], /installed at factory/);
   const external = join(directory, 'qa-external-package');
   await mkdir(external, { recursive: true });
   await writeFile(join(external, 'package.json'), '{}');
