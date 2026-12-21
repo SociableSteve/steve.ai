@@ -9,6 +9,11 @@ import { assertVerificationArgv, verificationEvidence } from './engineering.ts';
 const processGroups = process.platform !== 'win32';
 const repositoryCommandTimeoutMs = 120_000;
 
+export function isOutsideRootRelativePath(relativePath: string,
+  separator = process.platform === 'win32' ? '\\' : '/') {
+  return relativePath === '..' || relativePath.startsWith(`..${separator}`) || isAbsolute(relativePath);
+}
+
 function git(cwd: string, args: string[], signal?: AbortSignal, index?: string) {
   return run('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
     '-c', 'core.attributesFile=/dev/null', '-c', 'commit.gpgSign=false',
@@ -152,7 +157,7 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
       throw new Error('Configured worktree root must be outside the authorized repository checkout');
     const candidate = resolve(this.worktreeRoot, 'qa', assessmentId);
     const relativePath = relative(resolve(this.worktreeRoot, 'qa'), candidate);
-    if (relativePath === '..' || relativePath.startsWith(`..${process.platform === 'win32' ? '\\\\' : '/'}`) || isAbsolute(relativePath))
+    if (isOutsideRootRelativePath(relativePath))
       throw new Error('QA candidate worktree path is invalid');
     await mkdir(dirname(candidate), { recursive: true });
     const canonicalQARoot = await realpath(resolve(canonicalWorktreeRoot, 'qa'));
@@ -191,7 +196,7 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     const root = resolve(this.worktreeRoot, 'qa');
     const candidate = resolve(worktreePath);
     const rel = relative(root, candidate);
-    if (rel === '..' || rel.startsWith(`..${process.platform === 'win32' ? '\\\\' : '/'}`) || isAbsolute(rel))
+    if (isOutsideRootRelativePath(rel))
       throw new Error('Refusing to remove a QA worktree outside its assigned root');
     await git(this.repositoryPath, ['worktree', 'remove', '--force', candidate]).catch(() => rm(candidate, { recursive: true, force: true }));
   }

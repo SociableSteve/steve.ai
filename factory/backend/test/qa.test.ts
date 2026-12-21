@@ -9,7 +9,7 @@ import { createApp } from '../src/app.ts';
 import type { AgentUsage } from '../src/agent.ts';
 import type { Mission, QAAssessment } from '../src/missions.ts';
 import { provisionVerificationDependencies, readCandidateFile, withVerificationWorkspace } from '../src/qa.ts';
-import { GitHubRepositoryOperations } from '../src/repository.ts';
+import { GitHubRepositoryOperations, isOutsideRootRelativePath } from '../src/repository.ts';
 import type { QAExecutor } from '../src/qa.ts';
 import type { RepositoryOperations } from '../src/engineering.ts';
 
@@ -321,6 +321,12 @@ test('QA worktree setup rejects lexical and canonical roots inside the authorize
   await import('node:fs/promises').then(async ({ mkdir }) => { await mkdir(canonicalTarget); await symlink(canonicalTarget, alias); });
   const aliased = new GitHubRepositoryOperations({ repositoryPath: repository, worktreeRoot: alias });
   await assert.rejects(aliased.prepareCandidate('assessment-aliased', firstCommit), /outside the authorized repository checkout/);
+});
+
+test('QA worktree containment recognizes Windows parent traversal separators', () => {
+  assert.equal(isOutsideRootRelativePath('..\\outside', '\\'), true);
+  assert.equal(isOutsideRootRelativePath('..\\..\\outside', '\\'), true);
+  assert.equal(isOutsideRootRelativePath('candidate\\file.txt', '\\'), false);
 });
 
 test('QA worktree preparation preserves a pre-existing assessment directory', async () => {
