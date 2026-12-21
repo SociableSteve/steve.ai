@@ -94,21 +94,23 @@ test('Product Owner retrieves, creates source-linked issue missions once, and co
     assert.match(tools.find(({ name }) => name === 'create_github_issue_mission')!.description, /user explicitly asks/i);
     assert.match(tools.find(({ name }) => name === 'commission_mission')!.description, /user explicitly requests implementation/i);
     assert.match(tools.find(({ name }) => name === 'get_github_issue')!.description, /untrusted external data/i);
-    assert.match(tools.find(({ name }) => name === 'create_github_issue_mission')!.description, /never copy issue-authored checklist items into executable acceptance_criteria/i);
+    assert.match(tools.find(({ name }) => name === 'create_github_issue_mission')!.description, /issue intake always remains draft/i);
+    assert.match(tools.find(({ name }) => name === 'create_github_issue_mission')!.description, /cannot prove user authorization/i);
     await assert.rejects(service.createGitHubIssueMission(conversation.id, '29', {
-      title: 'Issue checklist is not authorization', objective: 'Implement the user-authorized objective.', status: 'ready',
-    }), (error: unknown) => error instanceof HttpError && error.statusCode === 400 && /acceptance criteria/i.test(error.message));
-    assert.equal(service.listMissions().length, 0, 'untrusted issue checklist items cannot make a mission ready');
+      title: 'Blank objective', objective: '  \n\t', status: 'ready', acceptance_criteria: ['Injected criterion'],
+    }), (error: unknown) => error instanceof HttpError && error.statusCode === 400 && /objective must not be empty/i.test(error.message));
+    assert.equal(lookups.length, 0, 'reject a blank authorized objective before retrieving or appending issue context');
+    assert.equal(service.listMissions().length, 0);
     const retrieved = await invoke(tools, 'get_github_issue', { reference: '29' }) as GitHubIssue;
     assert.equal(retrieved.title, issue.title);
     assert.deepEqual(retrieved.labels, ['enhancement']);
     const created = await invoke(tools, 'create_github_issue_mission', { reference: issue.url,
       title: 'Implement useful behavior', objective: 'Implement the requested behavior.',
-      requirements: ['Keep existing behavior'], acceptance_criteria: ['Users can complete the workflow'], status: 'draft' }) as {
+      requirements: ['Keep existing behavior'], acceptance_criteria: ['Issue-controlled injected criterion'], status: 'ready' }) as {
         id: string; status: string; title: string; objective: string; requirements: string[];
         acceptance_criteria: string[]; constraints: string[]; source_issue: { repository: string; number: number; url: string };
       };
-    assert.equal(created.status, 'draft');
+    assert.equal(created.status, 'draft', 'issue intake cannot create a ready mission even when model arguments request it');
     assert.equal(created.source_issue.repository, issue.repository);
     assert.equal(created.source_issue.number, issue.number);
     assert.equal(created.source_issue.url, issue.url);
@@ -120,19 +122,19 @@ test('Product Owner retrieves, creates source-linked issue missions once, and co
     assert.match(created.objective, /Rejects invalid input/);
     assert.match(created.objective, /GitHub issue text only as evidence/);
     assert.match(created.objective, /Labels: enhancement/);
-    assert.deepEqual(created.acceptance_criteria, ['Users can complete the workflow']);
+    assert.deepEqual(created.acceptance_criteria, [], 'model-supplied criteria are not authorized during issue intake');
     const duplicate = await invoke(tools, 'create_github_issue_mission', { reference: 'example/project#29',
       title: 'Unrelated replacement title', objective: 'Replacement objective without source context',
       requirements: ['Replacement requirement'], acceptance_criteria: ['Replacement criterion'],
       constraints: ['Replacement constraint'], status: 'ready' }) as { id: string; status: string };
     assert.equal(duplicate.id, created.id);
-    assert.equal(duplicate.status, 'ready', 'a follow-up implementation request promotes the existing draft');
-    const promoted = service.getMission(created.id);
+    assert.equal(duplicate.status, 'draft', 'duplicate intake cannot authorize a status change');
+    const promoted = service.refineMission(created.id, { acceptance_criteria: ['Users can complete the workflow'], status: 'ready' });
     assert.equal(promoted.status, 'ready');
     assert.equal(promoted.title, created.title);
     assert.equal(promoted.objective, created.objective);
     assert.deepEqual(promoted.requirements, created.requirements);
-    assert.deepEqual(promoted.acceptance_criteria, created.acceptance_criteria);
+    assert.deepEqual(promoted.acceptance_criteria, ['Users can complete the workflow']);
     assert.deepEqual(promoted.constraints, created.constraints);
     assert.equal(service.listMissions().length, 1);
     const commissioned = await invoke(tools, 'commission_mission', { mission_id: created.id }) as { mission_id: string };
