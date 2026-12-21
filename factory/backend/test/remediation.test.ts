@@ -55,6 +55,7 @@ test('initial implementation followed by fresh review remediation reuses one PR 
     },
   };
   const calls: { workspace: EngineeringWorkspace; mission: Mission }[] = [];
+  const firstCandidate = 'a'.repeat(40);
   const remediationEntered = deferred<void>();
   const allowRemediationFinish = deferred<void>();
   const executor: EngineeringExecutor = { async run(mission, workspace, progress, onUsage, onVerification) {
@@ -68,6 +69,13 @@ test('initial implementation followed by fresh review remediation reuses one PR 
       return { summary: 'Initial implementation', verification: initialChecks, finished: true };
     }
     assert.match(workspace.reviewFeedback ?? '', /empty value.*regression coverage/);
+    const qa = JSON.parse(workspace.qaRemediationFeedback ?? 'null');
+    assert.equal(qa.length, 1);
+    assert.equal(qa[0].finding_id, 'qa-open');
+    assert.equal(qa[0].source_assessment_id, 'qa-original');
+    assert.equal(qa[0].source_commit, firstCandidate);
+    assert.equal(qa[0].latest_disposition.assessment_id, 'qa-followup');
+    assert.equal(qa[0].latest_disposition.disposition, 'outstanding');
     remediationEntered.resolve();
     await allowRemediationFinish.promise;
     progress('Fixed the valid finding and added regression coverage.');
@@ -89,6 +97,18 @@ test('initial implementation followed by fresh review remediation reuses one PR 
   assert.equal(first.pull_request_number, 42);
   assert.deepEqual(first.verification, initialChecks);
 
+  const connection = (service as unknown as { database: import('../src/database.ts').FactoryDatabase }).database.connection;
+  const insert = connection.prepare(`INSERT INTO qa_assessments(assessment_id,mission_id,target_commit,status,findings_json,dispositions_json,created_at,updated_at)
+    VALUES (?,?,?,'completed',?,?,?,?)`);
+  const qaFindings = [
+    { id: 'qa-open', title: 'Independent uncovered case', severity: 'high', evidence: 'A null case is not covered.' },
+    { id: 'qa-resolved', title: 'Already covered', severity: 'low', evidence: 'A blank case was not covered.' },
+  ];
+  insert.run('qa-original', mission.id, firstCandidate, JSON.stringify(qaFindings), '[]', mission.created_at, mission.updated_at);
+  insert.run('qa-followup', mission.id, 'b'.repeat(40), '[]', JSON.stringify(qaFindings.map(({ id }) => ({
+    finding_id: id, source_assessment_id: 'qa-original', disposition: id === 'qa-open' ? 'outstanding' : 'resolved', evidence: 'Rechecked independently',
+  }))), mission.created_at, mission.updated_at);
+  const qaBefore = service.getQAAssessments(mission.id);
   const secondQueued = service.remediateMission(mission.id);
   assert.notEqual(secondQueued.execution_id, first.execution_id);
   await remediationEntered.promise;
@@ -112,6 +132,7 @@ test('initial implementation followed by fresh review remediation reuses one PR 
   assert.deepEqual(second.verification, remediationChecks);
   const refreshed = service.getMission(mission.id);
   assert.equal(refreshed.status, 'ready');
+  assert.deepEqual(refreshed.qa_assessments, qaBefore, 'engineering cannot modify independent QA records');
   assert.equal(refreshed.engineering_executions.length, 2);
   assert.deepEqual(refreshed.engineering_executions.map(({ status }) => status), ['completed', 'completed']);
   assert.equal(refreshed.engineering_executions[0].usage.total_tokens, 15);

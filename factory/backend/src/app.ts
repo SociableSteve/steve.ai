@@ -74,6 +74,16 @@ export function createApp(service: ConversationService) {
   app.post<{ Params: { missionId: string } }>('/missions/:missionId/remediate', async (request, reply) =>
     reply.code(202).send({ execution: service.remediateMission(request.params.missionId) }));
 
+  app.post<{ Params: { missionId: string }; Body: { commit_sha: string } }>('/missions/:missionId/qa', { schema: { body: {
+    type: 'object', required: ['commit_sha'], additionalProperties: false,
+    properties: { commit_sha: { type: 'string', pattern: '^[a-fA-F0-9]{40,64}$' } },
+  } } }, async (request, reply) => reply.code(202).send({ assessment: service.commissionQA(request.params.missionId, request.body.commit_sha) }));
+
+  app.post<{ Params: { missionId: string }; Body: { commit_sha: string } }>('/missions/:missionId/qa/reassess', { schema: { body: {
+    type: 'object', required: ['commit_sha'], additionalProperties: false,
+    properties: { commit_sha: { type: 'string', pattern: '^[a-fA-F0-9]{40,64}$' } },
+  } } }, async (request, reply) => reply.code(202).send({ assessment: service.reassessQA(request.params.missionId, request.body.commit_sha) }));
+
   app.get<{ Params: { conversationId: string } }>('/conversations/:conversationId', async (request) => ({
     conversation: service.getConversation(request.params.conversationId),
   }));

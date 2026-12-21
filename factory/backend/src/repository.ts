@@ -9,6 +9,11 @@ import { assertVerificationArgv, verificationEvidence } from './engineering.ts';
 const processGroups = process.platform !== 'win32';
 const repositoryCommandTimeoutMs = 120_000;
 
+export function isOutsideRootRelativePath(relativePath: string,
+  separator = process.platform === 'win32' ? '\\' : '/') {
+  return relativePath === '..' || relativePath.startsWith(`..${separator}`) || isAbsolute(relativePath);
+}
+
 function git(cwd: string, args: string[], signal?: AbortSignal, index?: string) {
   return run('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
     '-c', 'core.attributesFile=/dev/null', '-c', 'commit.gpgSign=false',
@@ -134,6 +139,86 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     this.worktreeRoot = resolve(options.worktreeRoot ?? resolve(dirname(this.repositoryPath), '.factory-worktrees'));
     this.commandRunner = options.commandRunner ?? runCommand;
     this.gitRemoteUrl = options.gitRemoteUrl;
+  }
+
+  async prepareCandidate(assessmentId: string, commitSha: string, signal?: AbortSignal) {
+    if (!/^[a-f0-9]{40,64}$/i.test(commitSha)) throw new Error('QA candidate must be identified by a full commit SHA');
+    const repository = await realpath(this.repositoryPath);
+    await assertSafeGitConfig(repository, (cwd, args) => git(cwd, args, signal));
+    const configuredRootRelative = relative(repository, this.worktreeRoot);
+    if (configuredRootRelative === '' || (configuredRootRelative !== '..' &&
+      !configuredRootRelative.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) && !isAbsolute(configuredRootRelative)))
+      throw new Error('Configured worktree root must be outside the authorized repository checkout');
+    await mkdir(this.worktreeRoot, { recursive: true });
+    const canonicalWorktreeRoot = await realpath(this.worktreeRoot);
+    const canonicalRootRelative = relative(repository, canonicalWorktreeRoot);
+    if (canonicalRootRelative === '' || (canonicalRootRelative !== '..' &&
+      !canonicalRootRelative.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) && !isAbsolute(canonicalRootRelative)))
+      throw new Error('Configured worktree root must be outside the authorized repository checkout');
+    const candidate = resolve(this.worktreeRoot, 'qa', assessmentId);
+    const relativePath = relative(resolve(this.worktreeRoot, 'qa'), candidate);
+    if (isOutsideRootRelativePath(relativePath))
+      throw new Error('QA candidate worktree path is invalid');
+    await mkdir(dirname(candidate), { recursive: true });
+    const canonicalQARoot = await realpath(resolve(canonicalWorktreeRoot, 'qa'));
+    if (canonicalQARoot !== resolve(canonicalWorktreeRoot, 'qa'))
+      throw new Error('QA candidate root resolves outside its assigned QA directory');
+    try {
+      await lstat(candidate);
+      throw new Error('QA candidate worktree path already exists; refusing to overwrite it');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    let attemptedWorktreeAdd = false;
+    try {
+      const available = await git(repository, ['cat-file', '-e', `${commitSha}^{commit}`], signal).then(() => true, () => false);
+      if (!available) await git(repository, ['fetch', '--no-tags', 'origin', commitSha], signal);
+      const verified = await git(repository, ['rev-parse', `${commitSha}^{commit}`], signal);
+      if (verified.toLowerCase() !== commitSha.toLowerCase()) throw new Error('QA candidate commit did not resolve exactly');
+      attemptedWorktreeAdd = true;
+      await git(repository, ['worktree', 'add', '--detach', candidate, verified], signal);
+      const canonicalCandidate = await realpath(candidate);
+      const canonicalCandidateRelative = relative(canonicalQARoot, canonicalCandidate);
+      if (!canonicalCandidateRelative || canonicalCandidateRelative === '..' ||
+        canonicalCandidateRelative.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(canonicalCandidateRelative))
+        throw new Error('Created QA worktree resolves outside its assigned worktree root');
+      return { worktreePath: candidate, commitSha: verified };
+    } catch (error) {
+      // An interrupted add may have registered the checkout before returning.
+      // Cleanup must not inherit the cancelled operation's signal.
+      if (attemptedWorktreeAdd) await this.removeCandidate(candidate).catch(() => {});
+      throw error;
+    }
+  }
+
+  async removeCandidate(worktreePath: string) {
+    const root = resolve(this.worktreeRoot, 'qa');
+    const candidate = resolve(worktreePath);
+    const rel = relative(root, candidate);
+    if (!rel || dirname(rel) !== '.' || isOutsideRootRelativePath(rel))
+      throw new Error('Refusing to remove a QA worktree outside its assigned root');
+    const canonicalWorktreeRoot = await realpath(this.worktreeRoot).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!canonicalWorktreeRoot) return;
+    const canonicalQARoot = await realpath(root).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!canonicalQARoot) return;
+    if (canonicalQARoot !== resolve(canonicalWorktreeRoot, 'qa'))
+      throw new Error('Refusing to clean up through a redirected QA worktree root');
+    const canonicalCandidate = resolve(canonicalQARoot, rel);
+    const worktrees = await git(this.repositoryPath, ['worktree', 'list', '--porcelain', '-z']);
+    // Never recursively delete an unregistered directory, even if its name
+    // matches a recovered assessment ID. Skip the primary checkout record.
+    const registered = worktrees.split('\0\0').slice(1).some((record) =>
+      record.split('\0', 1)[0] === `worktree ${canonicalCandidate}`);
+    if (registered) await git(this.repositoryPath, ['worktree', 'remove', '--force', canonicalCandidate]);
+  }
+
+  async removeCandidateByAssessmentId(assessmentId: string) {
+    if (!/^[a-f0-9-]{36}$/i.test(assessmentId)) throw new Error('Invalid QA assessment id for candidate cleanup');
+    await this.removeCandidate(resolve(this.worktreeRoot, 'qa', assessmentId));
   }
 
   private async pullRequest(repo: string, branch: string, baseBranch: string, number: number | undefined,

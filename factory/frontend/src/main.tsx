@@ -3,11 +3,13 @@ import { createRoot } from 'react-dom/client';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import './styles.css';
+import { hasActiveOrCompletedAssessmentForCommit } from './qa-status';
 
 type Mission = {
   engineering_execution?: EngineeringExecution | null;
   engineering_executions?: EngineeringExecution[];
   engineering_usage?: Usage & { usage_status: 'complete' | 'partial' };
+  qa_assessments?: QAAssessment[];
   id: string;
   title: string;
   objective: string;
@@ -28,7 +30,7 @@ type EngineeringExecution = {
   usage: Usage & { requests: number; usage_status: 'complete' | 'partial' };
   verification: { command: string; exit_code: number; summary: string; commit_sha?: string }[];
   model?: string | null;
-  attempt_history: { model?: string | null; attempt: number; status: EngineeringExecution['status']; usage: Usage; verification: { command: string; exit_code: number; summary: string }[]; outcome: string }[];
+  attempt_history: { model?: string | null; attempt: number; status: EngineeringExecution['status']; usage: Usage; verification: { command: string; exit_code: number; summary: string; argv?: string[] }[]; outcome: string }[];
   repository_url: string | null;
   branch: string | null;
   worktree_path: string | null;
@@ -42,6 +44,15 @@ type EngineeringExecution = {
   updated_at: string;
   started_at: string | null;
   completed_at: string | null;
+};
+type QAAssessment = {
+  assessment_id: string; target_commit: string; status: 'queued' | 'preparing' | 'assessing' | 'completed' | 'failed';
+  readiness: 'ready' | 'ready_with_findings' | 'not_ready' | null; summary: string;
+  findings: { id: string; severity: string; title: string; evidence: string }[];
+  criterion_evidence: { criterion: string; evidence: string }[];
+  prior_finding_dispositions: { finding_id: string; disposition: string; evidence: string; source_assessment_id?: string; source_commit?: string; source_finding_title?: string; source_finding_severity?: string }[];
+  progress: { at: string; message: string }[]; verification: { command: string; exit_code: number; summary: string; argv?: string[] }[];
+  usage: Usage & { requests: number; usage_status: 'complete' | 'partial' }; model: string | null; error: string | null;
 };
 type Conversation = {
   id: string;
@@ -1046,6 +1057,13 @@ export function ConversationApp() {
                 await refreshMissions();
                 clearPageError('missions');
               } catch (error) { showPageError((error as Error).message, 'missions'); }
+            }} onCommissionQA={async (missionId, commitSha, reassessment) => {
+              try {
+                await request(`/missions/${missionId}/qa${reassessment ? '/reassess' : ''}`, {
+                  method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ commit_sha: commitSha }),
+                });
+                await refreshMissions(); clearPageError('missions');
+              } catch (error) { showPageError((error as Error).message, 'missions'); }
             }} />
         ) : !selectedId ? (
           <section className="welcome-screen">
@@ -1308,7 +1326,7 @@ export function ConversationApp() {
 }
 
 function MissionWorkspace({
-  missions, selectedId, showArchived, onSelect, onToggleArchived, onRefresh, onArchiveChange, onRemediate,
+  missions, selectedId, showArchived, onSelect, onToggleArchived, onRefresh, onArchiveChange, onRemediate, onCommissionQA,
 }: {
   missions: Mission[];
   selectedId: string | null;
@@ -1318,13 +1336,16 @@ function MissionWorkspace({
   onRefresh: () => void;
   onArchiveChange: (missionId: string, archived: boolean) => Promise<void>;
   onRemediate: (missionId: string) => Promise<void>;
+  onCommissionQA: (missionId: string, commitSha: string, reassessment: boolean) => Promise<void>;
 }) {
   const [remediating, setRemediating] = useState(false);
+  const [commissioningQA, setCommissioningQA] = useState(false);
   const selected = missions.find(({ id }) => id === selectedId);
   const refreshRef = useRef(onRefresh);
   const refreshingRef = useRef(false);
-  const hasActiveExecutions = missions.some(({ engineering_execution }) =>
-    engineering_execution && !['completed', 'failed', 'budget_exhausted'].includes(engineering_execution.status));
+  const hasActiveExecutions = missions.some(({ engineering_execution, qa_assessments }) =>
+    (engineering_execution && !['completed', 'failed', 'budget_exhausted'].includes(engineering_execution.status)) ||
+    qa_assessments?.some(({ status }) => !['completed', 'failed'].includes(status)));
   useEffect(() => {
     refreshRef.current = onRefresh;
   }, [onRefresh]);
@@ -1381,6 +1402,33 @@ function MissionWorkspace({
             <MissionList title="Constraints" items={selected.constraints} />
             <EngineeringDetails execution={selected.engineering_execution ?? null} history={selected.engineering_executions ?? []}
               cumulativeUsage={selected.engineering_usage} />
+            <section className="engineering-details" aria-label="Independent QA history">
+              <div className="engineering-heading"><h3>Independent QA assurance</h3></div>
+              {(selected.qa_assessments ?? []).map((assessment) => <details key={assessment.assessment_id} className="engineering-progress" open>
+                <summary>{assessment.status} · {assessment.readiness ?? 'readiness pending'} · {assessment.target_commit.slice(0, 12)}</summary>
+                <p>{assessment.summary || assessment.error || 'Assessment in progress.'}</p>
+                <dl className="engineering-meta"><div><dt>Model</dt><dd>{assessment.model ?? 'pending'}</dd></div>
+                  <div><dt>Usage</dt><dd>{number(assessment.usage.total_tokens)} tokens · {assessment.usage.usage_status}</dd></div></dl>
+                {assessment.findings.map((finding) => <p key={finding.id}><strong>{finding.severity}: {finding.title}</strong><br /><code>Finding {finding.id}</code><br />{finding.evidence}</p>)}
+                {assessment.criterion_evidence.map((item) => <p key={item.criterion}><strong>Mission criterion: {item.criterion}</strong><br />{item.evidence}</p>)}
+                {assessment.prior_finding_dispositions.map((item) => <p key={item.finding_id}>Prior finding <code>{item.finding_id}</code> ({item.source_finding_severity ?? 'unknown'}: {item.source_finding_title ?? 'source finding'} from {item.source_assessment_id ?? 'earlier assessment'} · {item.source_commit?.slice(0, 12) ?? 'commit unavailable'}) — {item.disposition}: {item.evidence}</p>)}
+                {assessment.verification.map((item, index) => <p key={`${item.command}-${index}`}>{item.exit_code === 0 ? 'Verified' : 'Failed'} · <code>{item.command}</code>: {item.summary}</p>)}
+                {assessment.progress.map(({ at, message }, index) => <p key={`${at}-${index}`}>{new Date(at).toLocaleString()} · {message}</p>)}
+              </details>)}
+              {selected.engineering_execution?.commit_sha && selected.engineering_execution.status === 'completed' && !selected.archived && (() => {
+                const history = selected.qa_assessments ?? [];
+                const reassessment = history.length > 0;
+                const candidateCommit = selected.engineering_execution?.commit_sha?.toLowerCase() ?? '';
+                const sameCandidate = hasActiveOrCompletedAssessmentForCommit(history, candidateCommit);
+                return <button className="mission-refresh" type="button" disabled={commissioningQA || sameCandidate}
+                  onClick={async () => { setCommissioningQA(true); try {
+                    await onCommissionQA(selected.id, selected.engineering_execution!.commit_sha!, reassessment);
+                  } finally { setCommissioningQA(false); } }}>
+                  {commissioningQA ? 'Commissioning QA…' : sameCandidate ? 'Candidate already assessed' : reassessment ? 'Reassess latest candidate' : 'Commission independent QA'}
+                </button>;
+              })()}
+              <p>QA is an independent readiness assessment only; it does not accept, merge, or deploy a mission.</p>
+            </section>
             {selected.archived ? (
               <button className="mission-refresh" type="button" onClick={() => void onArchiveChange(selected.id, false)}>Restore mission</button>
             ) : selected.engineering_execution?.status === 'completed' ? (

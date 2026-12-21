@@ -8,7 +8,8 @@ const maxBuffer = 10 * 1024 * 1024;
 const processGroups = process.platform !== 'win32';
 const commandPath = () => (process.env.PATH ?? '/usr/bin:/bin').split(':').filter(isAbsolute);
 
-type CommandOptions = { cwd: string; timeoutMs: number; signal?: AbortSignal; input?: string; network?: boolean };
+type CommandOptions = { cwd: string; timeoutMs: number; signal?: AbortSignal; input?: string; network?: boolean;
+  npmCachePath?: string; npmCacheReadOnly?: boolean };
 type CommandResult = { exitCode: number; stdout: string; stderr: string; error?: string; signal?: NodeJS.Signals };
 
 function inside(root: string, candidate: string) {
@@ -47,7 +48,8 @@ async function findBubblewrap() {
   throw new Error('Linux bubblewrap (bwrap) was not found on PATH');
 }
 
-async function sandboxArguments(cwd: string, argv: string[], egressSocket: string | undefined, etcPath: string, bubblewrap: string) {
+async function sandboxArguments(cwd: string, argv: string[], egressSocket: string | undefined, etcPath: string, bubblewrap: string,
+  npmCachePath?: string, npmCacheReadOnly = false) {
   const cwdPath = await realpath(cwd);
   const nodeExecutable = await realpath(process.execPath);
   const runtimeRoot = resolve(dirname(nodeExecutable), '..');
@@ -77,6 +79,10 @@ async function sandboxArguments(cwd: string, argv: string[], egressSocket: strin
   if (!inside('/usr', bubblewrap)) args.push('--ro-bind', bubblewrap, '/sandbox-bin/bwrap');
   args.push('--symlink', '/usr/bin', '/bin', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
     '--dir', '/workspace', '--bind', cwdPath, '/workspace');
+  if (npmCachePath) {
+    const cache = await realpath(npmCachePath);
+    args.push(npmCacheReadOnly ? '--ro-bind' : '--bind', cache, '/qa-npm-cache');
+  }
 
   // Project code gets source files, not Git metadata, refs, hooks, credentials,
   // or object data from another mission.
@@ -84,14 +90,15 @@ async function sandboxArguments(cwd: string, argv: string[], egressSocket: strin
   if (egressSocket) args.push('--ro-bind', egressSocket, '/run/factory-egress.sock');
   args.push('--chdir', '/workspace', '--setenv', 'HOME', '/tmp', '--setenv', 'TMPDIR', '/tmp',
     '--setenv', 'PATH', `${runtimeBin}:/usr/bin:/bin:/sandbox-bin`, '--setenv', 'LANG', 'C.UTF-8',
-    '--setenv', 'CI', 'true', '--setenv', 'npm_config_cache', '/tmp/npm-cache', '--setenv', 'GIT_CONFIG_NOSYSTEM', '1',
+    '--setenv', 'CI', 'true', '--setenv', 'npm_config_cache', npmCachePath ? '/qa-npm-cache' : '/tmp/npm-cache', '--setenv', 'GIT_CONFIG_NOSYSTEM', '1',
     '--setenv', 'GIT_CONFIG_GLOBAL', '/dev/null', '--setenv', 'GIT_OPTIONAL_LOCKS', '0', '--setenv', 'HUSKY', '0');
   args.push('--', ...(egressSocket ? [runtimeBin + '/node', '-e', proxyLauncher, '--', ...argv] : argv));
   return args;
 }
 
 /** Execute a project command in a filesystem and process namespace, without host credentials or writable Git metadata. */
-export async function runCommand(command: string | string[], { cwd, timeoutMs, signal, input, network = true }: CommandOptions): Promise<CommandResult> {
+export async function runCommand(command: string | string[], { cwd, timeoutMs, signal, input, network = true,
+  npmCachePath, npmCacheReadOnly = false }: CommandOptions): Promise<CommandResult> {
   if (signal?.aborted) return { exitCode: 130, stdout: '', stderr: '', error: 'Command interrupted' };
   const argv = typeof command === 'string' ? ['/bin/sh', '-c', command] : command;
   if (!argv[0]?.trim() || argv.some((arg) => arg.includes('\0')) || (typeof command === 'string' && !command.trim())) return { exitCode: 1, stdout: '', stderr: '', error: 'Command must not be empty' };
@@ -100,7 +107,7 @@ export async function runCommand(command: string | string[], { cwd, timeoutMs, s
   if (!bubblewrap) return { exitCode: 126, stdout: '', stderr: '', error: 'Linux bubblewrap (bwrap) was not found on PATH' };
   const broker = await createEgressBroker(network);
   let args: string[];
-  try { args = await sandboxArguments(cwd, argv, network ? broker.socketPath : undefined, broker.etcPath, bubblewrap); }
+  try { args = await sandboxArguments(cwd, argv, network ? broker.socketPath : undefined, broker.etcPath, bubblewrap, npmCachePath, npmCacheReadOnly); }
   catch (error) { await broker.close(); throw error; }
   if (signal?.aborted) { await broker.close(); return { exitCode: 130, stdout: '', stderr: '', error: 'Command interrupted' }; }
   return new Promise((resolvePromise) => {

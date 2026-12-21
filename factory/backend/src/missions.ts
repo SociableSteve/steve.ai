@@ -1,4 +1,15 @@
 export type MissionStatus = 'draft' | 'ready';
+export type QAStatus = 'queued' | 'preparing' | 'assessing' | 'completed' | 'failed';
+export type QAFinding = { id: string; severity: 'critical' | 'high' | 'medium' | 'low' | 'info'; title: string; evidence: string; requirement?: string };
+export type QAFindingDisposition = { finding_id: string; disposition: 'resolved' | 'outstanding' | 'superseded'; evidence: string;
+  source_assessment_id?: string; source_commit?: string; source_finding_title?: string; source_finding_severity?: QAFinding['severity'] };
+export type QACriterionEvidence = { criterion: string; evidence: string };
+export type QAAssessment = { assessment_id: string; mission_id: string; target_commit: string; status: QAStatus;
+  readiness: 'ready' | 'ready_with_findings' | 'not_ready' | null; summary: string; findings: QAFinding[];
+  criterion_evidence: QACriterionEvidence[];
+  prior_finding_dispositions: QAFindingDisposition[]; progress: { at: string; message: string }[];
+  verification: { command: string; exit_code: number; summary: string; argv?: string[] }[]; usage: EngineeringUsage; model: string | null;
+  error: string | null; created_at: string; updated_at: string; started_at: string | null; completed_at: string | null };
 export type EngineeringStatus = 'queued' | 'preparing' | 'implementing' | 'verifying' | 'publishing' | 'completed' | 'failed' | 'budget_exhausted';
 export type EngineeringUsage = {
   requests: number; input_tokens: number; cached_input_tokens: number; output_tokens: number;
@@ -53,6 +64,7 @@ export type Mission = {
   engineering_execution: EngineeringExecution | null;
   engineering_executions: EngineeringExecution[];
   engineering_usage: EngineeringUsage;
+  qa_assessments: QAAssessment[];
 };
 
 export type MissionInput = {
@@ -76,4 +88,6 @@ export interface MissionOperations {
   refineMission(id: string, changes: MissionRefinement): Mission;
   commissionMission(id: string): EngineeringExecution;
   remediateMission(id: string): EngineeringExecution;
+  commissionQA(id: string, commitSha: string): QAAssessment;
+  reassessQA(id: string, commitSha: string): QAAssessment;
 }
