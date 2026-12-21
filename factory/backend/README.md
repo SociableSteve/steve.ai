@@ -60,7 +60,7 @@ There is intentionally no authentication or CORS policy in this local applicatio
 | `POST /missions/:missionId/restore` | Restore an archived mission to the default active missions list. |
 | `POST /missions/:missionId/remediate` | Commission a fresh review-remediation execution for a completed mission PR; returns `202 { execution }`. |
 | `POST /missions/:missionId/qa` | Commission initial independent QA for `{ "commit_sha": "<full SHA>" }`; returns `202 { assessment }`. |
-| `POST /missions/:missionId/qa/reassess` | Commission a new assessment of a later commit; prior findings require independent disposition. |
+| `POST /missions/:missionId/qa/reassess` | Commission an independent reassessment of a later commit, or retry a failed/interrupted candidate; prior completed findings require independent disposition. |
 
 SSE emits `queued`, `started`, `delta`, and one terminal `completed`, `failed` or
 `interrupted` event. Each event has a monotonically increasing, turn-local `id`;

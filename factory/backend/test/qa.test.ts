@@ -8,7 +8,7 @@ import { ConversationService } from '../src/service.ts';
 import { createApp } from '../src/app.ts';
 import type { AgentUsage } from '../src/agent.ts';
 import type { Mission, QAAssessment } from '../src/missions.ts';
-import { MAX_QA_CANDIDATE_FILE_BYTES, provisionVerificationDependencies, readCandidateFile, runFreshVerificationCheck, runQACommand, withVerificationWorkspace } from '../src/qa.ts';
+import { MAX_QA_CANDIDATE_FILE_BYTES, createBudgetedQACommandRunner, createQAVerificationAttemptBudget, provisionVerificationDependencies, readCandidateFile, runFreshVerificationCheck, runQACommand, withVerificationWorkspace } from '../src/qa.ts';
 import { GitHubRepositoryOperations, isOutsideRootRelativePath } from '../src/repository.ts';
 import type { QAExecutor } from '../src/qa.ts';
 import type { RepositoryOperations } from '../src/engineering.ts';
@@ -88,7 +88,7 @@ test('QA commissioning persists an independent assessment and reassessment witho
     assert.deepEqual(history2[1].prior_finding_dispositions, [{ finding_id: frozenFinding.id, disposition: 'resolved',
       evidence: 'Rechecked the cited code at this candidate commit; the defect is absent.' }]);
     assert.equal(history2[1].target_commit, nextCommit);
-    assert.throws(() => service.reassessQA(mission.id, firstCommit.toUpperCase()), /already been assessed/);
+    assert.throws(() => service.reassessQA(mission.id, firstCommit.toUpperCase()), /already completed an assessment/);
     assert.equal(service.getQAAssessments(mission.id).length, 2);
     assert.deepEqual(candidates, [firstCommit, nextCommit]);
     assert.equal(seen[0].mission.objective, 'Inspect delivery');
@@ -197,6 +197,110 @@ test('a queued reassessment for a busy mission does not block another mission', 
   } finally { releaseAssessment(); await service.close(); }
 });
 
+test('failed same-commit QA can be independently recommissioned without losing prior evidence or usage', async () => {
+  let calls = 0;
+  const executor: QAExecutor = { model: 'qa-recovery', async run(_mission, _candidate, _history, _progress, onUsage, onVerification) {
+    calls++;
+    onUsage({ ...usage, requests: calls });
+    if (calls === 1) {
+      onVerification([{ argv: ['npm', 'ci', '--ignore-scripts'], command: 'npm ci --ignore-scripts', exit_code: 1,
+        summary: 'Temporary dependency registry failure' }]);
+      throw new Error('temporary QA interruption');
+    }
+    onVerification([{ argv: ['npm', 'test'], command: 'npm test', exit_code: 0, summary: 'Independent tests passed on retry' }]);
+    return { readiness: 'ready', summary: 'Recovered assessment independently verified', findings: [], dispositions: [] };
+  } };
+  const { service, mission } = setup('qa-same-commit-recovery', executor);
+  try {
+    service.commissionQA(mission.id, firstCommit);
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (service.getMission(mission.id).qa_assessments[0].status === 'failed') break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const failed = service.getMission(mission.id).qa_assessments[0];
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.error ?? '', /temporary QA interruption/);
+    assert.deepEqual(failed.verification.map(({ exit_code }) => exit_code), [1]);
+    assert.equal(failed.usage.requests, 1);
+
+    const retry = service.reassessQA(mission.id, firstCommit);
+    assert.equal(retry.status, 'queued');
+    const history = await waitFor(service, mission.id, 2);
+    assert.equal(history[0].status, 'failed');
+    assert.equal(history[0].error, failed.error);
+    assert.deepEqual(history[0].verification, failed.verification);
+    assert.equal(history[0].usage.requests, 1);
+    assert.equal(history[1].status, 'completed');
+    assert.equal(history[1].readiness, 'ready');
+    assert.equal(history[1].target_commit, firstCommit);
+    assert.equal(history[1].usage.requests, 2);
+    assert.throws(() => service.reassessQA(mission.id, firstCommit), /already completed an assessment/);
+    assert.equal(calls, 2);
+  } finally { await service.close(); }
+});
+
+test('a persisted interrupted QA attempt is recovered and can be retried on the same commit', async () => {
+  const { service, mission } = setup('qa-restart-recovery', assessor(() => {}));
+  const connection = (service as unknown as { database: { connection: {
+    prepare(sql: string): { run(...values: unknown[]): unknown };
+  } } }).database.connection;
+  const timestamp = new Date().toISOString();
+  const interruptedId = 'qa-interrupted-at-restart';
+  connection.prepare(`INSERT INTO qa_assessments(assessment_id,mission_id,mission_json,is_initial,target_commit,status,
+    verification_json,usage_json,created_at,updated_at) VALUES (?,?,?,1,?,'assessing',?,?,?,?)`)
+    .run(interruptedId, mission.id, JSON.stringify(mission), firstCommit,
+      JSON.stringify([{ argv: ['npm', 'ci', '--ignore-scripts'], command: 'npm ci --ignore-scripts', exit_code: 1,
+        summary: 'Provisioning had not completed before restart' }]), JSON.stringify(usage), timestamp, timestamp);
+  await service.close();
+
+  const executor: QAExecutor = { model: 'qa-restart', async run(_mission, _candidate, _history, _progress, onUsage, onVerification) {
+    onUsage(usage);
+    onVerification([{ argv: ['npm', 'test'], command: 'npm test', exit_code: 0, summary: 'Recovered assessment passed' }]);
+    return { readiness: 'ready', summary: 'Fresh independent post-restart assessment', findings: [], dispositions: [] };
+  } };
+  const repository = { async prepareCandidate(id: string, commitSha: string) {
+    return { worktreePath: join(directory, id), commitSha };
+  }, async removeCandidate() {} } as unknown as RepositoryOperations;
+  const recovered = new ConversationService({ databasePath: join(directory, 'qa-restart-recovery.sqlite'), model: 'owner',
+    executor: { async run() { return usage; } }, engineeringRepository: repository, qaExecutor: executor });
+  try {
+    const prior = recovered.getMission(mission.id).qa_assessments[0];
+    assert.equal(prior.assessment_id, interruptedId);
+    assert.equal(prior.status, 'failed');
+    assert.match(prior.error ?? '', /restarted during QA/);
+    assert.deepEqual(prior.verification[0].exit_code, 1);
+    assert.equal(prior.usage.requests, usage.requests);
+
+    recovered.reassessQA(mission.id, firstCommit);
+    const history = await waitFor(recovered, mission.id, 2);
+    assert.equal(history[0].assessment_id, interruptedId);
+    assert.equal(history[0].status, 'failed');
+    assert.equal(history[1].status, 'completed');
+    assert.equal(history[1].readiness, 'ready');
+    assert.equal(history[1].usage.requests, usage.requests);
+  } finally { await recovered.close(); }
+});
+
+test('duplicate active QA assessments for the same candidate commit are rejected', async () => {
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  const executor: QAExecutor = { async run(_mission, _candidate, _history, _progress, onUsage, onVerification) {
+    onUsage(usage);
+    onVerification([{ argv: ['npm', 'test'], command: 'npm test', exit_code: 0, summary: 'Tests passed' }]);
+    await blocked;
+    return { readiness: 'ready', summary: 'Assessed', findings: [], dispositions: [] };
+  } };
+  const { service, mission } = setup('qa-duplicate-active', executor);
+  try {
+    service.commissionQA(mission.id, firstCommit);
+    assert.throws(() => service.reassessQA(mission.id, firstCommit), /already active/);
+    release();
+    const [assessment] = await waitFor(service, mission.id, 1);
+    assert.equal(assessment.readiness, 'ready');
+    assert.throws(() => service.reassessQA(mission.id, firstCommit), /already completed an assessment/);
+  } finally { release(); await service.close(); }
+});
+
 test('QA preparation or execution failures persist failure progress and partial resource state', async () => {
   const { service, mission } = setup('qa-failure', assessor(() => {}, true));
   try {
@@ -273,6 +377,30 @@ test('a truncated QA snapshot blocks readiness even when a candidate check passe
   } finally { await service.close(); }
 });
 
+test('failed isolated dependency setup blocks readiness despite a later passing candidate check', async () => {
+  const executor: QAExecutor = { model: 'qa', async run(_mission, _candidate, _history, _progress, onUsage, onVerification) {
+    onUsage(usage);
+    onVerification([
+      { argv: ['npm', 'ci', '--ignore-scripts'], command: 'npm ci --ignore-scripts', exit_code: 1,
+        summary: 'network unavailable while provisioning dependencies' },
+      { argv: ['npm', 'test'], command: 'npm test', exit_code: 0, summary: 'The command exited successfully without installed dependencies' },
+    ]);
+    return { readiness: 'ready', summary: 'Candidate reviewed', findings: [], dispositions: [] };
+  } };
+  const { service, mission } = setup('qa-failed-dependency-setup', executor);
+  try {
+    service.commissionQA(mission.id, firstCommit);
+    const [assessment] = await waitFor(service, mission.id, 1);
+    assert.equal(assessment.readiness, 'not_ready');
+    assert.deepEqual(assessment.verification.map(({ exit_code }) => exit_code), [1, 0]);
+    assert.equal(assessment.findings[0].title, 'Independent dependency provisioning unavailable');
+    assert.equal(assessment.findings[0].severity, 'info', 'provisioning limitations are not reported as confirmed candidate defects');
+    assert.match(assessment.findings[0].evidence, /dependent candidate checks cannot be treated as verified/);
+    assert.match(assessment.findings[0].evidence, /network unavailable/);
+    assert.match(assessment.summary, /dependent checks are unverified/);
+  } finally { await service.close(); }
+});
+
 test('QA dependency setup evidence alone does not establish candidate readiness', async () => {
   const executor: QAExecutor = { model: 'qa', async run(_mission, _candidate, _history, _progress, onUsage, onVerification) {
     onUsage(usage);
@@ -336,6 +464,25 @@ test('verification snapshot cleanup covers population and execution failures', a
   assert.deepEqual(snapshotsAfter, snapshotsBefore);
 });
 
+test('verification snapshots bound entry count and nesting depth and report incomplete contents', async () => {
+  const candidate = join(directory, 'qa-traversal-bounds');
+  await mkdir(join(candidate, 'one', 'two', 'three'), { recursive: true });
+  await writeFile(join(candidate, 'one', 'two', 'three', 'deep.txt'), 'deep');
+  await writeFile(join(candidate, 'first.txt'), 'first');
+  const incomplete: { files: string[]; total: number; reason?: string }[] = [];
+  try {
+    await withVerificationWorkspace(candidate, async () => {}, (_files, total, reason) => incomplete.push({ files: _files, total, reason }),
+      { maxEntries: 1 });
+    assert.match(incomplete[0].reason ?? '', /maximum of 1 entries/);
+    assert.equal(incomplete[0].total, 0);
+    incomplete.length = 0;
+    await withVerificationWorkspace(candidate, async () => {}, (files, total, reason) => incomplete.push({ files, total, reason }),
+      { maxDepth: 2 });
+    assert.match(incomplete[0].reason ?? '', /maximum traversal depth of 2/);
+    assert.equal(incomplete[0].total, 0);
+  } finally { await rm(candidate, { recursive: true, force: true }); }
+});
+
 test('verification snapshots reject nested symlinks without invoking checks', async () => {
   const candidate = join(directory, 'qa-symlink-candidate');
   const outside = join(directory, 'qa-symlink-target');
@@ -372,6 +519,34 @@ test('each QA verification check gets a fresh candidate snapshot', async () => {
     assert.deepEqual(seen, ['commissioned source']);
     assert.equal(await import('node:fs/promises').then(({ readFile }) => readFile(join(candidate, 'source.txt'), 'utf8')), 'commissioned source');
   } finally { await rm(candidate, { recursive: true, force: true }); }
+});
+
+test('QA bounds aggregate fresh verification snapshots per assessment', () => {
+  const consume = createQAVerificationAttemptBudget(2);
+  assert.equal(consume(), true);
+  assert.equal(consume(), true);
+  assert.equal(consume(), false);
+  assert.equal(consume(), false);
+});
+
+test('QA verification commands share one cumulative timeout budget across attempts', async () => {
+  let elapsed = 0;
+  const timeouts: number[] = [];
+  let invocations = 0;
+  const runner = createBudgetedQACommandRunner((async (_argv: string[], options: { timeoutMs: number }) => {
+    invocations++;
+    timeouts.push(options.timeoutMs);
+    elapsed += options.timeoutMs === 100 ? 80 : options.timeoutMs;
+    return { exitCode: 0, stdout: '', stderr: '' };
+  }) as never, 100, () => elapsed);
+  const options = { cwd: '/candidate', timeoutMs: 200, network: false };
+  assert.equal((await runner(['npm', 'test'], options)).exitCode, 0);
+  assert.equal((await runner(['npm', 'run', 'typecheck'], options)).exitCode, 0);
+  const exhausted = await runner(['npm', 'run', 'build'], options);
+  assert.equal(exhausted.exitCode, 124);
+  assert.match(exhausted.error ?? '', /Cumulative QA verification command budget exhausted/);
+  assert.deepEqual(timeouts, [100, 20]);
+  assert.equal(invocations, 2, 'commands after the shared budget is exhausted must not execute');
 });
 
 test('candidate verification commands explicitly disable network egress', async () => {

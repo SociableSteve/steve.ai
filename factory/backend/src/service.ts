@@ -231,14 +231,18 @@ export class ConversationService implements MissionOperations {
         "SELECT 1 FROM engineering_executions WHERE mission_id=? AND status='completed' AND lower(commit_sha)=lower(?) LIMIT 1",
       ).get(id, commitSha);
       if (!candidateExecution) throw new HttpError(409, 'QA candidate must be the commit from a completed engineering execution for this mission');
-      const history = this.database.connection.prepare('SELECT target_commit FROM qa_assessments WHERE mission_id=?').all(id) as { target_commit: string }[];
+      const history = this.database.connection.prepare('SELECT target_commit,status FROM qa_assessments WHERE mission_id=?').all(id) as
+        { target_commit: string; status: QAAssessment['status'] }[];
       if (reassessment && history.length === 0) throw new HttpError(409, 'An initial QA assessment is required before reassessment');
       if (!reassessment && history.length > 0) throw new HttpError(409, 'QA history exists; use reassessment to preserve it');
-      if (history.some(({ target_commit }) => target_commit.toLowerCase() === commitSha.toLowerCase()))
-        throw new HttpError(409, 'QA candidate commit has already been assessed for this mission');
+      const sameCandidate = history.filter(({ target_commit }) => target_commit.toLowerCase() === commitSha.toLowerCase());
+      if (sameCandidate.some(({ status }) => ['queued', 'preparing', 'assessing'].includes(status)))
+        throw new HttpError(409, 'An assessment for this candidate commit is already active');
+      if (sameCandidate.some(({ status }) => status === 'completed'))
+        throw new HttpError(409, 'QA candidate commit has already completed an assessment for this mission');
       this.database.connection.prepare("INSERT INTO qa_assessments(assessment_id,mission_id,mission_json,is_initial,target_commit,status,created_at,updated_at) VALUES (?,?,?,?,?,'queued',?,?)")
         .run(assessmentId, id, JSON.stringify(mission), reassessment ? 0 : 1, commitSha, timestamp, timestamp);
-      this.addQAProgress(assessmentId, reassessment ? 'Independent reassessment commissioned for a new candidate commit.' : 'Initial independent QA assessment commissioned.');
+      this.addQAProgress(assessmentId, reassessment ? `Independent reassessment or recovery retry commissioned for candidate ${commitSha}.` : 'Initial independent QA assessment commissioned.');
       this.database.connection.exec('COMMIT');
     } catch (error) {
       this.database.connection.exec('ROLLBACK');
@@ -321,6 +325,9 @@ export class ConversationService implements MissionOperations {
       // response alone can never establish readiness: require at least one
       // successfully recorded test/build/lint/typecheck, or explicitly persist
       // an unverified, non-ready assessment when checks were unavailable.
+      const dependencySetup = recordedVerification.filter(({ argv }) =>
+        argv?.[0] === 'npm' && argv[1] === 'ci' && argv.includes('--ignore-scripts'));
+      const failedDependencySetup = dependencySetup.filter(({ exit_code }) => exit_code !== 0);
       const candidateChecks = recordedVerification.filter(({ argv }) => {
         if (!argv) return false;
         try {
@@ -329,21 +336,28 @@ export class ConversationService implements MissionOperations {
         } catch { return false; }
       });
       const snapshotIntegrityFailure = recordedVerification.some(({ command, exit_code }) => command === 'QA candidate snapshot' && exit_code !== 0);
-      const verificationGap = snapshotIntegrityFailure || candidateChecks.length === 0 || candidateChecks.some(({ exit_code }) => exit_code !== 0);
+      const verificationGap = snapshotIntegrityFailure || failedDependencySetup.length > 0 || candidateChecks.length === 0 || candidateChecks.some(({ exit_code }) => exit_code !== 0);
       const findings = [...assessment.findings];
       let readiness = assessment.readiness;
       let summary = assessment.summary;
       if (verificationGap) {
         readiness = 'not_ready';
+        const failedSetupDetails = failedDependencySetup.map(({ command, exit_code, summary: detail }) =>
+          `${command} (exit ${exit_code}): ${detail}`).join('; ');
         const evidence = snapshotIntegrityFailure
           ? recordedVerification.filter(({ command, exit_code }) => command === 'QA candidate snapshot' && exit_code !== 0).map(({ summary: detail }) => detail).join(' ')
-          : candidateChecks.length === 0
-            ? 'No independent candidate test, build, lint, or typecheck result was recorded. Dependency setup and model claims do not verify the candidate.'
-            : `Independent candidate check(s) failed: ${candidateChecks.filter(({ exit_code }) => exit_code !== 0).map(({ command, exit_code }) => `${command} (exit ${exit_code})`).join('; ')}.`;
-        findings.push({ id: randomUUID(), severity: 'high', title: snapshotIntegrityFailure
-          ? 'Candidate snapshot incomplete' : candidateChecks.length === 0
-            ? 'Independent verification evidence unavailable' : 'Independent verification check failed', evidence });
-        summary = `${summary} ${snapshotIntegrityFailure ? 'Candidate snapshot integrity is incomplete' : candidateChecks.length === 0 ? 'Independent verification is unverified because no candidate check was recorded' : 'Independent verification is not passing'}; delivery is not ready.`;
+          : failedDependencySetup.length > 0
+            ? `Isolated dependency provisioning failed; dependent candidate checks cannot be treated as verified. ${failedSetupDetails}`
+            : candidateChecks.length === 0
+              ? 'No independent candidate test, build, lint, or typecheck result was recorded. Dependency setup and model claims do not verify the candidate.'
+              : `Independent candidate check(s) failed: ${candidateChecks.filter(({ exit_code }) => exit_code !== 0).map(({ command, exit_code }) => `${command} (exit ${exit_code})`).join('; ')}.`;
+        findings.push({ id: randomUUID(), severity: snapshotIntegrityFailure || failedDependencySetup.length > 0 || candidateChecks.length === 0 ? 'info' : 'high', title: snapshotIntegrityFailure
+          ? 'Candidate snapshot incomplete' : failedDependencySetup.length > 0
+            ? 'Independent dependency provisioning unavailable' : candidateChecks.length === 0
+              ? 'Independent verification evidence unavailable' : 'Independent verification check failed', evidence });
+        summary = `${summary} ${snapshotIntegrityFailure ? 'Candidate snapshot integrity is incomplete' : failedDependencySetup.length > 0
+          ? 'Independent dependency provisioning failed, so dependent checks are unverified' : candidateChecks.length === 0
+            ? 'Independent verification is unverified because no candidate check was recorded' : 'Independent verification is not passing'}; delivery is not ready.`;
       }
       this.updateQA(assessmentId, { status: 'completed', readiness, summary,
         findings, prior_finding_dispositions: assessment.dispositions, completed_at: now(), error: null });

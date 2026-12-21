@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
-import { chmod, lstat, mkdtemp, open, readdir, realpath, rm, mkdir, unlink } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, open, opendir, realpath, rm, mkdir, unlink } from 'node:fs/promises';
 import { resolve, relative, isAbsolute, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { constants } from 'node:fs';
@@ -14,26 +14,44 @@ import type { Mission, QAAssessment, QAFinding, QAFindingDisposition } from './m
 
 export type QACandidate = { worktreePath: string; commitSha: string };
 
-// Candidate commits are untrusted. Limit both individual files and the entire
-// snapshot so copying one candidate cannot exhaust the factory process memory.
+// Candidate commits are untrusted. Bound file and snapshot bytes, entry count and
+// recursion depth so copying a candidate cannot exhaust factory process resources.
 export const MAX_QA_CANDIDATE_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_QA_CANDIDATE_SNAPSHOT_BYTES = 100 * 1024 * 1024;
+export const MAX_QA_CANDIDATE_SNAPSHOT_ENTRIES = 100_000;
+export const MAX_QA_CANDIDATE_SNAPSHOT_DEPTH = 64;
+export const MAX_QA_VERIFICATION_BUDGET_MS = 15 * 60 * 1000;
+export const MAX_QA_VERIFICATION_CHECKS = 10;
 const QA_COPY_CHUNK_BYTES = 64 * 1024;
 const MAX_REPORTED_OVERSIZED_FILES = 100;
-type SnapshotState = { copiedBytes: number; oversizedFiles: string[]; oversizedFileCount: number };
+type SnapshotState = { copiedBytes: number; oversizedFiles: string[]; oversizedFileCount: number; entries: number; traversalLimit?: string };
+type SnapshotLimits = { maxEntries?: number; maxDepth?: number };
 
 function reportOversizedFile(state: SnapshotState, source: string) {
   state.oversizedFileCount++;
   if (state.oversizedFiles.length < MAX_REPORTED_OVERSIZED_FILES) state.oversizedFiles.push(source);
 }
 
-async function copyCandidateEntry(source: string, destination: string, state: SnapshotState): Promise<void> {
+async function copyCandidateEntry(source: string, destination: string, state: SnapshotState,
+  depth: number, limits: Required<SnapshotLimits>): Promise<void> {
+  if (depth > limits.maxDepth) {
+    state.traversalLimit = `Candidate snapshot exceeded the maximum traversal depth of ${limits.maxDepth}; remaining contents are unverified`;
+    return;
+  }
+  if (state.entries >= limits.maxEntries) {
+    state.traversalLimit = `Candidate snapshot exceeded the maximum of ${limits.maxEntries} entries; remaining contents are unverified`;
+    return;
+  }
+  state.entries++;
   const info = await lstat(source);
   if (info.isSymbolicLink()) throw new Error(`Refusing to snapshot symbolic link in QA candidate: ${source}`);
   if (info.isDirectory()) {
     await mkdir(destination, { mode: 0o700 });
-    for (const entry of await readdir(source))
-      await copyCandidateEntry(join(source, entry), join(destination, entry), state);
+    const entries = await opendir(source);
+    for await (const entry of entries) {
+      if (state.traversalLimit) break;
+      await copyCandidateEntry(join(source, entry.name), join(destination, entry.name), state, depth + 1, limits);
+    }
     await chmod(destination, info.mode & 0o777);
     return;
   }
@@ -83,15 +101,21 @@ async function copyCandidateEntry(source: string, destination: string, state: Sn
 }
 
 export async function withVerificationWorkspace<T>(candidateRoot: string, execute: (workspace: string) => Promise<T>,
-  onUnverifiedFiles: (files: string[], total: number) => void = () => {}): Promise<T> {
+  onUnverifiedFiles: (files: string[], total: number, reason?: string) => void = () => {},
+  limits: SnapshotLimits = {}): Promise<T> {
   const verificationRoot = await mkdtemp(join(tmpdir(), 'factory-qa-snapshot-'));
   try {
-    const state: SnapshotState = { copiedBytes: 0, oversizedFiles: [], oversizedFileCount: 0 };
-    for (const entry of await readdir(candidateRoot)) {
-      if (entry === '.git') continue;
-      await copyCandidateEntry(join(candidateRoot, entry), join(verificationRoot, entry), state);
+    const state: SnapshotState = { copiedBytes: 0, oversizedFiles: [], oversizedFileCount: 0, entries: 0 };
+    const effectiveLimits = { maxEntries: limits.maxEntries ?? MAX_QA_CANDIDATE_SNAPSHOT_ENTRIES,
+      maxDepth: limits.maxDepth ?? MAX_QA_CANDIDATE_SNAPSHOT_DEPTH };
+    const entries = await opendir(candidateRoot);
+    for await (const entry of entries) {
+      if (entry.name === '.git') continue;
+      if (state.traversalLimit) break;
+      await copyCandidateEntry(join(candidateRoot, entry.name), join(verificationRoot, entry.name), state, 1, effectiveLimits);
     }
-    if (state.oversizedFileCount) onUnverifiedFiles(state.oversizedFiles, state.oversizedFileCount);
+    if (state.oversizedFileCount || state.traversalLimit)
+      onUnverifiedFiles(state.oversizedFiles, state.oversizedFileCount, state.traversalLimit);
     return await execute(verificationRoot);
   } finally {
     await rm(verificationRoot, { recursive: true, force: true });
@@ -144,6 +168,32 @@ export async function provisionVerificationDependencies(root: string, onVerifica
   return evidenceItems;
 }
 
+/** Bound repeated fresh-snapshot work across one QA assessment. */
+export function createQAVerificationAttemptBudget(maxAttempts = MAX_QA_VERIFICATION_CHECKS): () => boolean {
+  let attempts = 0;
+  return () => {
+    if (attempts >= maxAttempts) return false;
+    attempts++;
+    return true;
+  };
+}
+
+/** Bound total subprocess time across all dependency setups and checks in one QA run. */
+export function createBudgetedQACommandRunner(commandRunner: typeof runCommand = runCommand,
+  budgetMs = MAX_QA_VERIFICATION_BUDGET_MS, clock: () => number = Date.now): typeof runCommand {
+  let consumedMs = 0;
+  return async (argv, options) => {
+    const remainingMs = budgetMs - consumedMs;
+    if (remainingMs <= 0) return { exitCode: 124, stdout: '', stderr: '', error: `Cumulative QA verification command budget exhausted (${budgetMs} ms)` };
+    const started = clock();
+    try {
+      return await commandRunner(argv, { ...options, timeoutMs: Math.min(options.timeoutMs, remainingMs) });
+    } finally {
+      consumedMs += Math.max(0, clock() - started);
+    }
+  };
+}
+
 /** Candidate-controlled checks must not be able to contact external services. */
 export function runQACommand(argv: string[], cwd: string, signal?: AbortSignal, commandRunner: typeof runCommand = runCommand) {
   return commandRunner(argv, { cwd, timeoutMs: defaultTimeoutMs, signal, network: false });
@@ -154,7 +204,7 @@ export function runQACommand(argv: string[], cwd: string, signal?: AbortSignal, 
  * are shared with another check. */
 export async function runFreshVerificationCheck(candidateRoot: string, argv: string[], signal: AbortSignal,
   onSetupEvidence: (evidence: VerificationEvidence[]) => void, onProgress: (message: string) => void,
-  onUnverifiedFiles: (files: string[], total: number) => void,
+  onUnverifiedFiles: (files: string[], total: number, reason?: string) => void,
   commandRunner: typeof runCommand = runCommand) {
   return withVerificationWorkspace(candidateRoot, async (workspace) => {
     await provisionVerificationDependencies(workspace, onSetupEvidence, onProgress, commandRunner, signal);
@@ -222,29 +272,38 @@ export class OpenAIQAExecutor implements QAExecutor {
   async run(mission: Mission, candidate: QACandidate, previous: QAAssessment[], onProgress: (message: string) => void,
     onUsage: (usage: AgentUsage) => void, onVerification: (evidence: VerificationEvidence[]) => void, signal: AbortSignal) {
     const root = resolve(candidate.worktreePath), verifications: VerificationEvidence[] = [];
+    const commandRunner = createBudgetedQACommandRunner();
+    const consumeVerificationAttempt = createQAVerificationAttemptBudget();
     let resultValue: { readiness: 'ready' | 'ready_with_findings' | 'not_ready'; summary: string; findings: QAFinding[]; dispositions: QAFindingDisposition[] } | undefined;
     const readFile = tool({ name: 'read_candidate_file', description: 'Read UTF-8 source or project guidance from the specified candidate commit. No write access is available.',
       parameters: z.object({ path: z.string() }), execute: async ({ path }) => {
         return readCandidateFile(root, path);
       } });
-    const verify = tool({ name: 'verify_candidate', description: 'Run and record an actual test/build/lint/typecheck against this candidate commit in a sandbox with network egress disabled. Network-dependent checks are unverified.',
+    const verify = tool({ name: 'verify_candidate', description: 'Run and record an actual test/build/lint/typecheck against this candidate commit in a sandbox with network egress disabled and a shared per-assessment command-time budget. Network-dependent checks are unverified.',
       parameters: z.object({ argv: z.array(z.string().max(4096)).min(1).max(64) }), execute: async ({ argv }) => {
         assertVerificationArgv(argv);
+        if (!consumeVerificationAttempt()) {
+          const evidence = verificationEvidence(argv, { exitCode: 124, stdout: '', stderr: '',
+            error: `Per-assessment limit of ${MAX_QA_VERIFICATION_CHECKS} independent verification checks reached` });
+          verifications.push(evidence); onVerification([...verifications]);
+          onProgress(evidence.summary);
+          return JSON.stringify(evidence);
+        }
         let recordedSetupEvidence = 0;
         const output = await runFreshVerificationCheck(root, argv, signal, (items) => {
           verifications.push(...items.slice(recordedSetupEvidence));
           recordedSetupEvidence = items.length;
           onVerification([...verifications]);
-        }, onProgress, (files, total) => {
+        }, onProgress, (files, total, reason) => {
           const listed = files.map((file) => relative(root, file));
-          const message = `${total} candidate file(s) exceeded the bounded snapshot limits and were omitted: ${listed.join(', ')}${total > files.length ? ` (and ${total - files.length} more)` : ''}`;
+          const message = reason ?? `${total} candidate file(s) exceeded the bounded snapshot limits and were omitted: ${listed.join(', ')}${total > files.length ? ` (and ${total - files.length} more)` : ''}`;
           if (!verifications.some(({ command }) => command === 'QA candidate snapshot')) {
             verifications.push({ command: 'QA candidate snapshot', exit_code: 1,
-              summary: `${message}. Contents are unverified; individual files are limited to ${MAX_QA_CANDIDATE_FILE_BYTES} bytes and the snapshot to ${MAX_QA_CANDIDATE_SNAPSHOT_BYTES} bytes.` });
+              summary: `${message}. Contents are unverified; individual files are limited to ${MAX_QA_CANDIDATE_FILE_BYTES} bytes, the snapshot to ${MAX_QA_CANDIDATE_SNAPSHOT_BYTES} bytes, entries to ${MAX_QA_CANDIDATE_SNAPSHOT_ENTRIES}, and depth to ${MAX_QA_CANDIDATE_SNAPSHOT_DEPTH}.` });
             onVerification([...verifications]);
           }
           onProgress(message);
-        });
+        }, commandRunner);
         const evidence = verificationEvidence(argv, output); verifications.push(evidence); onVerification([...verifications]);
         onProgress(`Independent verification ${evidence.exit_code === 0 ? 'passed' : 'failed'}: ${evidence.command}`);
         return JSON.stringify(evidence);
@@ -277,7 +336,7 @@ Earlier QA findings requiring reassessment:\n${JSON.stringify(prior)}
 Do not treat engineering claims as QA evidence. A passing test does not by itself establish complete mission coverage. If a check cannot be run, explain why and treat it as unverified.` });
     const started = performance.now(), runner = new Runner({ tracingDisabled: true, modelSettings: { preserveRawUsage: true, parallelToolCalls: false } });
     let response;
-    response = await runner.run(agent, `Independently assess commit ${candidate.commitSha}. Begin by inspecting repository instructions and build/test configuration, then inspect implementation against the mission and run suitable checks. Each verification check is provisioned and run in a fresh copy of the candidate, so mutations from one check cannot affect another. Dependency setup evidence is recorded alongside the check. Snapshot omissions are recorded as an independent readiness blocker and must be reported as unverified. A failed isolated setup is evidence that dependent checks are unverified, not a reason to stop this assessment; continue inspecting the source and report any checks that cannot run.`, { signal, maxTurns: this.maxTurns });
+    response = await runner.run(agent, `Independently assess commit ${candidate.commitSha}. Begin by inspecting repository instructions and build/test configuration, then inspect implementation against the mission and run suitable checks. Each verification check is provisioned and run in a fresh copy of the candidate, so mutations from one check cannot affect another. Dependency setup evidence is recorded alongside the check, and all verification subprocesses share one bounded per-assessment time budget, and the number of independent checks is capped. Snapshot omissions are recorded as an independent readiness blocker and must be reported as unverified. A failed isolated setup is evidence that dependent checks are unverified, not a reason to stop this assessment; continue inspecting the source and report any checks that cannot run.`, { signal, maxTurns: this.maxTurns });
     const final = response.runContext.usage;
     const usage: AgentUsage = { requests: final.requests, input_tokens: final.inputTokens,
       cached_input_tokens: final.inputTokensDetails.reduce((n, d) => n + (typeof d.cachedTokens === 'number' ? d.cachedTokens : 0), 0), output_tokens: final.outputTokens,
