@@ -140,17 +140,37 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     if (!/^[a-f0-9]{40,64}$/i.test(commitSha)) throw new Error('QA candidate must be identified by a full commit SHA');
     const repository = await realpath(this.repositoryPath);
     await assertSafeGitConfig(repository, (cwd, args) => git(cwd, args, signal));
+    const configuredRootRelative = relative(repository, this.worktreeRoot);
+    if (configuredRootRelative === '' || (configuredRootRelative !== '..' &&
+      !configuredRootRelative.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) && !isAbsolute(configuredRootRelative)))
+      throw new Error('Configured worktree root must be outside the authorized repository checkout');
+    await mkdir(this.worktreeRoot, { recursive: true });
+    const canonicalWorktreeRoot = await realpath(this.worktreeRoot);
+    const canonicalRootRelative = relative(repository, canonicalWorktreeRoot);
+    if (canonicalRootRelative === '' || (canonicalRootRelative !== '..' &&
+      !canonicalRootRelative.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) && !isAbsolute(canonicalRootRelative)))
+      throw new Error('Configured worktree root must be outside the authorized repository checkout');
     const candidate = resolve(this.worktreeRoot, 'qa', assessmentId);
     const relativePath = relative(resolve(this.worktreeRoot, 'qa'), candidate);
     if (relativePath === '..' || relativePath.startsWith(`..${process.platform === 'win32' ? '\\\\' : '/'}`) || isAbsolute(relativePath))
       throw new Error('QA candidate worktree path is invalid');
     await mkdir(dirname(candidate), { recursive: true });
+    const canonicalQARoot = await realpath(resolve(canonicalWorktreeRoot, 'qa'));
+    const qaRootRelative = relative(canonicalWorktreeRoot, canonicalQARoot);
+    if (!qaRootRelative || qaRootRelative === '..' ||
+      qaRootRelative.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(qaRootRelative))
+      throw new Error('QA candidate root resolves outside its configured worktree root');
     try {
       const available = await git(repository, ['cat-file', '-e', `${commitSha}^{commit}`], signal).then(() => true, () => false);
       if (!available) await git(repository, ['fetch', '--no-tags', 'origin', commitSha], signal);
       const verified = await git(repository, ['rev-parse', `${commitSha}^{commit}`], signal);
       if (verified.toLowerCase() !== commitSha.toLowerCase()) throw new Error('QA candidate commit did not resolve exactly');
       await git(repository, ['worktree', 'add', '--detach', candidate, verified], signal);
+      const canonicalCandidate = await realpath(candidate);
+      const canonicalCandidateRelative = relative(canonicalQARoot, canonicalCandidate);
+      if (!canonicalCandidateRelative || canonicalCandidateRelative === '..' ||
+        canonicalCandidateRelative.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(canonicalCandidateRelative))
+        throw new Error('Created QA worktree resolves outside its assigned worktree root');
       return { worktreePath: candidate, commitSha: verified };
     } catch (error) {
       await rm(candidate, { recursive: true, force: true });

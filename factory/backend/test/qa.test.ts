@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -7,7 +8,8 @@ import { ConversationService } from '../src/service.ts';
 import { createApp } from '../src/app.ts';
 import type { AgentUsage } from '../src/agent.ts';
 import type { Mission, QAAssessment } from '../src/missions.ts';
-import { readCandidateFile } from '../src/qa.ts';
+import { provisionVerificationDependencies, readCandidateFile, withVerificationWorkspace } from '../src/qa.ts';
+import { GitHubRepositoryOperations } from '../src/repository.ts';
 import type { QAExecutor } from '../src/qa.ts';
 import type { RepositoryOperations } from '../src/engineering.ts';
 
@@ -15,6 +17,13 @@ const usage: AgentUsage = { requests: 1, input_tokens: 20, cached_input_tokens: 
   reasoning_tokens: 2, total_tokens: 28, elapsed_ms: 10, usage_status: 'complete' };
 const firstCommit = 'a'.repeat(40), nextCommit = 'b'.repeat(40);
 let directory = '';
+function seedEngineeringCandidate(service: ConversationService, missionId: string, commitSha: string) {
+  const database = (service as unknown as { database: { connection: { prepare(sql: string): { run(...values: unknown[]): unknown } } } }).database;
+  const timestamp = new Date().toISOString();
+  database.connection.prepare(`INSERT INTO engineering_executions(execution_id,mission_id,status,progress_json,usage_json,
+    verification_json,attempt,created_at,updated_at,completed_at,commit_sha) VALUES (?,?, 'completed','[]','{}','[]',1,?,?,?,?)`)
+    .run(`engineering-${commitSha[0]}-${missionId}`, missionId, timestamp, timestamp, timestamp, commitSha);
+}
 before(async () => { directory = await mkdtemp(join(tmpdir(), 'factory-qa-')); });
 after(async () => { await rm(directory, { recursive: true, force: true }); });
 
@@ -28,6 +37,7 @@ function setup(name: string, executor: QAExecutor) {
   const conversation = service.createConversation();
   const mission = service.createMission(conversation.id, { title: 'Assessment mission', objective: 'Inspect delivery',
     requirements: ['Preserve history'], acceptance_criteria: ['Evidence is recorded'], status: 'ready' });
+  seedEngineeringCandidate(service, mission.id, firstCommit);
   return { service, mission, candidates };
 }
 
@@ -70,6 +80,7 @@ test('QA commissioning persists an independent assessment and reassessment witho
     assert.deepEqual(history1[0].usage, usage);
     assert.deepEqual(history1[0].verification.map((item) => item.exit_code), [0]);
     assert.ok(history1[0].progress.some(({ message }) => message.includes('Reviewed candidate')));
+    seedEngineeringCandidate(service, mission.id, nextCommit);
     const second = service.reassessQA(mission.id, nextCommit);
     assert.equal(second.status, 'queued');
     const history2 = await waitFor(service, mission.id, 2);
@@ -89,6 +100,17 @@ test('QA commissioning persists an independent assessment and reassessment witho
     const reopened = new ConversationService({ databasePath: join(directory, 'qa-history.sqlite'), model: 'owner', executor: { async run() { return usage; } } });
     try { assert.equal(reopened.getMission(mission.id).qa_assessments.length, 2); }
     finally { await reopened.close(); }
+  } finally { await service.close(); }
+});
+
+test('QA commissioning rejects valid-looking commits not completed by this mission engineering history', async () => {
+  const { service, mission } = setup('qa-candidate-provenance', assessor(() => {}));
+  try {
+    assert.throws(() => service.commissionQA(mission.id, 'c'.repeat(40)), /completed engineering execution for this mission/);
+    const connection = (service as unknown as { database: { connection: { prepare(sql: string): { run(...values: unknown[]): unknown } } } }).database.connection;
+    connection.prepare("UPDATE engineering_executions SET status='failed' WHERE mission_id=?").run(mission.id);
+    assert.throws(() => service.commissionQA(mission.id, firstCommit), /completed engineering execution for this mission/);
+    assert.equal(service.getQAAssessments(mission.id).length, 0);
   } finally { await service.close(); }
 });
 
@@ -114,6 +136,44 @@ test('QA commissioning API exposes progress and resource records and rejects una
   } finally { await app.close(); }
 });
 
+test('a queued reassessment for a busy mission does not block another mission', async () => {
+  let releaseAssessment!: () => void;
+  const blocked = new Promise<void>((resolve) => { releaseAssessment = resolve; });
+  let reassessmentStarted!: () => void;
+  const active = new Promise<void>((resolve) => { reassessmentStarted = resolve; });
+  let otherMissionStarted!: () => void;
+  const other = new Promise<void>((resolve) => { otherMissionStarted = resolve; });
+  let calls = 0;
+  const executor: QAExecutor = { async run(_mission, candidate, history, _progress, onUsage) {
+    calls++;
+    onUsage(usage);
+    if (candidate.commitSha === nextCommit) { reassessmentStarted(); await blocked; }
+    if (candidate.commitSha === 'd'.repeat(40)) otherMissionStarted();
+    return { readiness: 'ready', summary: 'Independently assessed', findings: [], dispositions: history.flatMap(({ findings }) =>
+      findings.map(({ id }) => ({ finding_id: id, disposition: 'outstanding' as const, evidence: 'Rechecked and still present.' }))) };
+  } };
+  const { service, mission } = setup('qa-scheduler', executor);
+  const otherConversation = service.createConversation();
+  const otherMission = service.createMission(otherConversation.id, { title: 'Other mission', objective: 'Assess separately',
+    acceptance_criteria: ['Independent check'], status: 'ready' });
+  seedEngineeringCandidate(service, mission.id, nextCommit);
+  seedEngineeringCandidate(service, mission.id, 'c'.repeat(40));
+  seedEngineeringCandidate(service, otherMission.id, 'd'.repeat(40));
+  try {
+    service.commissionQA(mission.id, firstCommit);
+    await waitFor(service, mission.id, 1);
+    service.reassessQA(mission.id, nextCommit);
+    await active;
+    service.reassessQA(mission.id, 'c'.repeat(40));
+    service.commissionQA(otherMission.id, 'd'.repeat(40));
+    await Promise.race([other, new Promise((_, reject) => setTimeout(() => reject(new Error('other mission was starved')), 1000))]);
+    assert.equal(calls, 3);
+    releaseAssessment();
+    await waitFor(service, mission.id, 3);
+    await waitFor(service, otherMission.id, 1);
+  } finally { releaseAssessment(); await service.close(); }
+});
+
 test('QA preparation or execution failures persist failure progress and partial resource state', async () => {
   const { service, mission } = setup('qa-failure', assessor(() => {}, true));
   try {
@@ -133,8 +193,13 @@ test('QA preparation or execution failures persist failure progress and partial 
 });
 
 test('only a new independent assessment can disposition previous findings', async () => {
-  const noDisposition: QAExecutor = { model: 'qa', async run(_mission, candidate, _history, _progress, onUsage) {
-    onUsage(usage); return { readiness: 'not_ready', summary: 'Not complete', findings: [], dispositions: [] };
+  const duplicateDisposition: QAExecutor = { model: 'qa', async run(_mission, _candidate, history, _progress, onUsage) {
+    onUsage(usage);
+    const findingId = history[0].findings[0].id;
+    return { readiness: 'not_ready', summary: 'Conflicting disposition records', findings: [], dispositions: [
+      { finding_id: findingId, disposition: 'resolved', evidence: 'Evidence A' },
+      { finding_id: findingId, disposition: 'outstanding', evidence: 'Evidence B' },
+    ] };
   } };
   const { service, mission } = setup('qa-authorization', assessor(() => {}));
   try {
@@ -143,8 +208,9 @@ test('only a new independent assessment can disposition previous findings', asyn
     const reopened = new ConversationService({ databasePath: join(directory, 'qa-authorization.sqlite'), model: 'owner',
       executor: { async run() { return usage; } }, engineeringRepository: { async prepareCandidate(_id: string, commitSha: string) {
         return { worktreePath: directory, commitSha };
-      } } as unknown as RepositoryOperations, qaExecutor: noDisposition });
+      } } as unknown as RepositoryOperations, qaExecutor: duplicateDisposition });
     try {
+      seedEngineeringCandidate(reopened, mission.id, nextCommit);
       reopened.reassessQA(mission.id, nextCommit);
       for (let attempt = 0; attempt < 100; attempt++) {
         const assessment = reopened.getMission(mission.id).qa_assessments[1];
@@ -152,11 +218,70 @@ test('only a new independent assessment can disposition previous findings', asyn
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
       assert.equal(reopened.getMission(mission.id).qa_assessments[1].status, 'failed');
+      assert.match(reopened.getMission(mission.id).qa_assessments[1].error ?? '', /exactly one disposition/);
       assert.deepEqual(reopened.getMission(mission.id).qa_assessments[0].prior_finding_dispositions, []);
     } finally { await reopened.close(); }
   } finally { await service.close(); }
 });
 
+
+test('verification snapshot cleanup covers population and execution failures', async () => {
+  const snapshotsBefore = (await readdir(tmpdir())).filter((entry) => entry.startsWith('factory-qa-snapshot-')).sort();
+  await assert.rejects(withVerificationWorkspace(join(directory, 'missing-candidate'), async () => 'unused'), /ENOENT/);
+  let snapshot = '';
+  await assert.rejects(withVerificationWorkspace(directory, async (workspace) => {
+    snapshot = workspace;
+    throw new Error('simulated verification setup failure');
+  }), /simulated verification setup failure/);
+  assert.ok(snapshot);
+  await assert.rejects(readdir(snapshot), { code: 'ENOENT' });
+  const snapshotsAfter = (await readdir(tmpdir())).filter((entry) => entry.startsWith('factory-qa-snapshot-')).sort();
+  assert.deepEqual(snapshotsAfter, snapshotsBefore);
+});
+
+test('isolated QA dependencies are installed from committed lockfiles and failures are recorded', async () => {
+  const root = join(directory, 'qa-dependency-workspace');
+  const backend = join(root, 'factory', 'backend');
+  await mkdir(backend, { recursive: true });
+  for (const packageRoot of [root, backend]) {
+    await writeFile(join(packageRoot, 'package.json'), JSON.stringify({ name: 'qa-fixture', version: '1.0.0' }));
+    await writeFile(join(packageRoot, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: {} }));
+  }
+  const calls: { argv: string[]; cwd: string }[] = [];
+  const evidence: { command: string; exit_code: number }[][] = [];
+  const progress: string[] = [];
+  const runner = async (argv: string[], options: { cwd: string }) => {
+    calls.push({ argv, cwd: options.cwd });
+    return { exitCode: 0, stdout: 'dependencies installed', stderr: '' };
+  };
+  await provisionVerificationDependencies(root, (items) => evidence.push(items), (message) => progress.push(message), runner as never);
+  assert.deepEqual(calls.map(({ argv }) => argv), [['npm', 'ci'], ['npm', 'ci']]);
+  assert.deepEqual(calls.map(({ cwd }) => cwd), [root, backend]);
+  assert.deepEqual(evidence.at(-1)?.map(({ exit_code }) => exit_code), [0, 0]);
+  assert.equal(progress.length, 2);
+  await assert.rejects(provisionVerificationDependencies(root, () => {}, () => {}, async () => ({
+    exitCode: 1, stdout: '', stderr: 'network unavailable', error: 'network unavailable',
+  }) as never), /QA dependency setup failed/);
+  const external = join(directory, 'qa-external-package');
+  await mkdir(external, { recursive: true });
+  await writeFile(join(external, 'package.json'), '{}');
+  await writeFile(join(external, 'package-lock.json'), '{}');
+  await symlink(external, join(root, 'factory', 'frontend'));
+  await assert.rejects(provisionVerificationDependencies(root, () => {}, () => {}, runner as never), /symbolic link/);
+});
+
+test('QA worktree setup rejects lexical and canonical roots inside the authorized checkout', async () => {
+  const repository = join(directory, 'qa-isolation-repository');
+  await import('node:fs/promises').then(({ mkdir }) => mkdir(repository, { recursive: true }));
+  execFileSync('git', ['init', repository], { stdio: 'ignore' });
+  const nested = new GitHubRepositoryOperations({ repositoryPath: repository, worktreeRoot: join(repository, '.factory-worktrees') });
+  await assert.rejects(nested.prepareCandidate('assessment-nested', firstCommit), /outside the authorized repository checkout/);
+  const canonicalTarget = join(repository, '.factory-worktrees-canonical');
+  const alias = join(directory, 'qa-worktree-alias');
+  await import('node:fs/promises').then(async ({ mkdir }) => { await mkdir(canonicalTarget); await symlink(canonicalTarget, alias); });
+  const aliased = new GitHubRepositoryOperations({ repositoryPath: repository, worktreeRoot: alias });
+  await assert.rejects(aliased.prepareCandidate('assessment-aliased', firstCommit), /outside the authorized repository checkout/);
+});
 
 test('QA candidate file access rejects symlinks and traversal outside the immutable candidate', async () => {
   const root = await mkdtemp(join(directory, 'qa-files-'));

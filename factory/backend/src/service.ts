@@ -223,6 +223,10 @@ export class ConversationService implements MissionOperations {
     const mission = this.getMission(id);
     if (mission.status !== 'ready') throw new HttpError(409, 'Only ready missions can be assessed');
     if (!/^[a-f0-9]{40,64}$/i.test(commitSha)) throw new HttpError(400, 'Candidate must be a full commit SHA');
+    const candidateExecution = this.database.connection.prepare(
+      "SELECT 1 FROM engineering_executions WHERE mission_id=? AND status='completed' AND lower(commit_sha)=lower(?) LIMIT 1",
+    ).get(id, commitSha);
+    if (!candidateExecution) throw new HttpError(409, 'QA candidate must be the commit from a completed engineering execution for this mission');
     const history = this.getQAAssessments(id);
     if (reassessment && history.length === 0) throw new HttpError(409, 'An initial QA assessment is required before reassessment');
     if (!reassessment && history.length > 0) throw new HttpError(409, 'QA history exists; use reassessment to preserve it');
@@ -261,9 +265,12 @@ export class ConversationService implements MissionOperations {
   private pumpQA() {
     if (this.stopping || this.databaseClosed || !this.qaExecutor || !this.engineeringRepository?.prepareCandidate) return;
     while (this.activeQA.size < this.maxConcurrentEngineering) {
-      const row = this.database.connection.prepare("SELECT assessment_id,mission_id FROM qa_assessments WHERE status='queued' ORDER BY created_at,rowid LIMIT 1")
-        .get() as { assessment_id: string; mission_id: string } | undefined;
-      if (!row || [...this.activeQA.values()].some((active) => (active as ActiveExecution & { missionId?: string }).missionId === row.mission_id)) return;
+      const queued = this.database.connection.prepare("SELECT assessment_id,mission_id FROM qa_assessments WHERE status='queued' ORDER BY created_at,rowid")
+        .all() as { assessment_id: string; mission_id: string }[];
+      const activeMissions = new Set([...this.activeQA.values()].map((active) =>
+        (active as ActiveExecution & { missionId?: string }).missionId));
+      const row = queued.find(({ mission_id }) => !activeMissions.has(mission_id));
+      if (!row) return;
       const controller = new AbortController();
       const task = Promise.resolve().then(() => this.executeQA(row.assessment_id, controller.signal))
         .catch((error) => console.error('Unexpected QA assessment failure', error))
@@ -291,9 +298,11 @@ export class ConversationService implements MissionOperations {
         (usage) => this.updateQA(assessmentId, { usage }),
         (verification) => this.updateQA(assessmentId, { verification }), signal);
       const priorFindings = history.flatMap(({ findings }) => findings);
-      if (priorFindings.some(({ id }) => !assessment.dispositions.some((item) => item.finding_id === id)) ||
-        assessment.dispositions.some(({ finding_id }) => !priorFindings.some(({ id }) => id === finding_id)))
-        throw new Error('Reassessment must disposition every prior QA finding based on independent evidence');
+      const dispositionIds = assessment.dispositions.map(({ finding_id }) => finding_id);
+      if (new Set(dispositionIds).size !== dispositionIds.length ||
+        priorFindings.some(({ id }) => !dispositionIds.includes(id)) ||
+        dispositionIds.some((finding_id) => !priorFindings.some(({ id }) => id === finding_id)))
+        throw new Error('Reassessment must provide exactly one disposition for every prior QA finding based on independent evidence');
       if (signal.aborted) return;
       this.updateQA(assessmentId, { status: 'completed', readiness: assessment.readiness, summary: assessment.summary,
         findings: assessment.findings, prior_finding_dispositions: assessment.dispositions, completed_at: now(), error: null });

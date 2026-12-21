@@ -12,6 +12,54 @@ import type { AgentUsage } from './agent.ts';
 import type { Mission, QAAssessment, QAFinding, QAFindingDisposition } from './missions.ts';
 
 export type QACandidate = { worktreePath: string; commitSha: string };
+
+export async function withVerificationWorkspace<T>(candidateRoot: string, execute: (workspace: string) => Promise<T>): Promise<T> {
+  const verificationRoot = await mkdtemp(join(tmpdir(), 'factory-qa-snapshot-'));
+  try {
+    for (const entry of await readdir(candidateRoot)) {
+      if (entry === '.git') continue;
+      await cp(join(candidateRoot, entry), join(verificationRoot, entry), { recursive: true, force: false });
+    }
+    return await execute(verificationRoot);
+  } finally {
+    await rm(verificationRoot, { recursive: true, force: true });
+  }
+}
+
+export async function provisionVerificationDependencies(root: string, onVerification: (evidence: VerificationEvidence[]) => void,
+  onProgress: (message: string) => void, commandRunner: typeof runCommand = runCommand, signal?: AbortSignal) {
+  const evidenceItems: VerificationEvidence[] = [];
+  const canonicalRoot = await realpath(root);
+  for (const relativeRoot of ['.', 'factory/backend', 'factory/frontend']) {
+    const packageRoot = resolve(canonicalRoot, relativeRoot);
+    let current = canonicalRoot, packageDirectoryExists = true;
+    for (const component of relative(canonicalRoot, packageRoot).split(/[\\/]/).filter(Boolean)) {
+      current = join(current, component);
+      const info = await lstat(current).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return undefined;
+        throw error;
+      });
+      if (!info) { packageDirectoryExists = false; break; }
+      if (info.isSymbolicLink() || !info.isDirectory())
+        throw new Error(`Refusing dependency setup through a non-directory or symbolic link at ${relativeRoot}`);
+    }
+    if (!packageDirectoryExists) continue;
+    const [lock, manifest] = await Promise.all([
+      lstat(resolve(packageRoot, 'package-lock.json')).catch((error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? undefined : Promise.reject(error)),
+      lstat(resolve(packageRoot, 'package.json')).catch((error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? undefined : Promise.reject(error)),
+    ]);
+    if (!lock || !manifest) continue;
+    if (!lock.isFile() || lock.isSymbolicLink() || !manifest.isFile() || manifest.isSymbolicLink())
+      throw new Error(`Refusing dependency setup from non-regular package metadata at ${relativeRoot}`);
+    const setup = await commandRunner(['npm', 'ci'], { cwd: packageRoot, timeoutMs: 600_000, signal });
+    const evidence = verificationEvidence(['npm', 'ci'], setup);
+    evidenceItems.push(evidence); onVerification([...evidenceItems]);
+    onProgress(`Isolated dependencies ${evidence.exit_code === 0 ? 'installed' : 'failed'} at ${relativeRoot}: ${evidence.summary}`);
+    if (setup.exitCode !== 0) throw new Error(`QA dependency setup failed at ${relativeRoot}: ${evidence.summary}`);
+  }
+  return evidenceItems;
+}
+
 export type QAExecutor = { readonly model?: string; run(mission: Mission, candidate: QACandidate,
   previous: QAAssessment[], onProgress: (message: string) => void, onUsage: (usage: AgentUsage) => void,
   onVerification: (evidence: VerificationEvidence[]) => void, signal: AbortSignal): Promise<{
@@ -51,11 +99,7 @@ export class OpenAIQAExecutor implements QAExecutor {
   async run(mission: Mission, candidate: QACandidate, previous: QAAssessment[], onProgress: (message: string) => void,
     onUsage: (usage: AgentUsage) => void, onVerification: (evidence: VerificationEvidence[]) => void, signal: AbortSignal) {
     const root = resolve(candidate.worktreePath), verifications: VerificationEvidence[] = [];
-    const verificationRoot = await mkdtemp(join(tmpdir(), 'factory-qa-snapshot-'));
-    for (const entry of await readdir(root)) {
-      if (entry === '.git') continue;
-      await cp(join(root, entry), join(verificationRoot, entry), { recursive: true, force: false });
-    }
+    let verificationRoot = '';
     let resultValue: { readiness: 'ready' | 'ready_with_findings' | 'not_ready'; summary: string; findings: QAFinding[]; dispositions: QAFindingDisposition[] } | undefined;
     const readFile = tool({ name: 'read_candidate_file', description: 'Read UTF-8 source or project guidance from the specified candidate commit. No write access is available.',
       parameters: z.object({ path: z.string() }), execute: async ({ path }) => {
@@ -97,9 +141,14 @@ Earlier QA findings requiring reassessment:\n${JSON.stringify(prior)}
 Do not treat engineering claims as QA evidence. A passing test does not by itself establish complete mission coverage. If a check cannot be run, explain why and treat it as unverified.` });
     const started = performance.now(), runner = new Runner({ tracingDisabled: true, modelSettings: { preserveRawUsage: true, parallelToolCalls: false } });
     let response;
-    try {
-      response = await runner.run(agent, `Independently assess commit ${candidate.commitSha}. Begin by inspecting repository instructions and build/test configuration, then inspect implementation against the mission and run suitable checks.`, { signal, maxTurns: this.maxTurns });
-    } finally { await rm(verificationRoot, { recursive: true, force: true }); }
+    response = await withVerificationWorkspace(root, async (workspace) => {
+      verificationRoot = workspace;
+      // QA runs in a clean copy of the commit; provision committed lockfiles first.
+      await provisionVerificationDependencies(verificationRoot, (items) => {
+        verifications.push(...items.slice(verifications.length)); onVerification([...verifications]);
+      }, onProgress, runCommand, signal);
+      return runner.run(agent, `Independently assess commit ${candidate.commitSha}. Begin by inspecting repository instructions and build/test configuration, then inspect implementation against the mission and run suitable checks.`, { signal, maxTurns: this.maxTurns });
+    });
     const final = response.runContext.usage;
     const usage: AgentUsage = { requests: final.requests, input_tokens: final.inputTokens,
       cached_input_tokens: final.inputTokensDetails.reduce((n, d) => n + (typeof d.cachedTokens === 'number' ? d.cachedTokens : 0), 0), output_tokens: final.outputTokens,
