@@ -88,6 +88,8 @@ test('QA commissioning persists an independent assessment and reassessment witho
     assert.deepEqual(history2[1].prior_finding_dispositions, [{ finding_id: frozenFinding.id, disposition: 'resolved',
       evidence: 'Rechecked the cited code at this candidate commit; the defect is absent.' }]);
     assert.equal(history2[1].target_commit, nextCommit);
+    assert.throws(() => service.reassessQA(mission.id, firstCommit.toUpperCase()), /already been assessed/);
+    assert.equal(service.getQAAssessments(mission.id).length, 2);
     assert.deepEqual(candidates, [firstCommit, nextCommit]);
     assert.equal(seen[0].mission.objective, 'Inspect delivery');
     assert.deepEqual(seen[0].mission.requirements, ['Preserve history']);

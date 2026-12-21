@@ -230,7 +230,8 @@ export class ConversationService implements MissionOperations {
     const history = this.getQAAssessments(id);
     if (reassessment && history.length === 0) throw new HttpError(409, 'An initial QA assessment is required before reassessment');
     if (!reassessment && history.length > 0) throw new HttpError(409, 'QA history exists; use reassessment to preserve it');
-    if (history.at(-1)?.target_commit.toLowerCase() === commitSha.toLowerCase()) throw new HttpError(409, 'Reassessment must target a different candidate commit');
+    if (history.some(({ target_commit }) => target_commit.toLowerCase() === commitSha.toLowerCase()))
+      throw new HttpError(409, 'QA candidate commit has already been assessed for this mission');
     const assessmentId = randomUUID(), timestamp = now();
     this.database.connection.prepare("INSERT INTO qa_assessments(assessment_id,mission_id,mission_json,target_commit,status,created_at,updated_at) VALUES (?,?,?,?,'queued',?,?)")
       .run(assessmentId, id, JSON.stringify(mission), commitSha, timestamp, timestamp);
