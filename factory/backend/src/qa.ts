@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
-import { chmod, lstat, mkdtemp, open, readFile, readdir, realpath, rm, writeFile, mkdir } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, open, readdir, realpath, rm, mkdir, unlink } from 'node:fs/promises';
 import { resolve, relative, isAbsolute, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { constants } from 'node:fs';
@@ -14,13 +14,26 @@ import type { Mission, QAAssessment, QAFinding, QAFindingDisposition } from './m
 
 export type QACandidate = { worktreePath: string; commitSha: string };
 
-async function copyCandidateEntry(source: string, destination: string): Promise<void> {
+// Candidate commits are untrusted. Limit both individual files and the entire
+// snapshot so copying one candidate cannot exhaust the factory process memory.
+export const MAX_QA_CANDIDATE_FILE_BYTES = 10 * 1024 * 1024;
+export const MAX_QA_CANDIDATE_SNAPSHOT_BYTES = 100 * 1024 * 1024;
+const QA_COPY_CHUNK_BYTES = 64 * 1024;
+const MAX_REPORTED_OVERSIZED_FILES = 100;
+type SnapshotState = { copiedBytes: number; oversizedFiles: string[]; oversizedFileCount: number };
+
+function reportOversizedFile(state: SnapshotState, source: string) {
+  state.oversizedFileCount++;
+  if (state.oversizedFiles.length < MAX_REPORTED_OVERSIZED_FILES) state.oversizedFiles.push(source);
+}
+
+async function copyCandidateEntry(source: string, destination: string, state: SnapshotState): Promise<void> {
   const info = await lstat(source);
   if (info.isSymbolicLink()) throw new Error(`Refusing to snapshot symbolic link in QA candidate: ${source}`);
   if (info.isDirectory()) {
     await mkdir(destination, { mode: 0o700 });
     for (const entry of await readdir(source))
-      await copyCandidateEntry(join(source, entry), join(destination, entry));
+      await copyCandidateEntry(join(source, entry), join(destination, entry), state);
     await chmod(destination, info.mode & 0o777);
     return;
   }
@@ -29,20 +42,56 @@ async function copyCandidateEntry(source: string, destination: string): Promise<
   try {
     const opened = await handle.stat();
     if (!opened.isFile()) throw new Error(`Refusing to snapshot non-regular QA candidate entry: ${source}`);
-    await writeFile(destination, await handle.readFile(), { mode: opened.mode & 0o777, flag: 'wx' });
+    const remaining = MAX_QA_CANDIDATE_SNAPSHOT_BYTES - state.copiedBytes;
+    if (opened.size > MAX_QA_CANDIDATE_FILE_BYTES || opened.size > remaining) {
+      reportOversizedFile(state, source);
+      return;
+    }
+    const output = await open(destination, 'wx', opened.mode & 0o777);
+    let fileBytes = 0, oversized = false;
+    try {
+      const buffer = Buffer.allocUnsafe(QA_COPY_CHUNK_BYTES);
+      while (true) {
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, fileBytes);
+        if (bytesRead === 0) break;
+        if (fileBytes + bytesRead > MAX_QA_CANDIDATE_FILE_BYTES ||
+          state.copiedBytes + fileBytes + bytesRead > MAX_QA_CANDIDATE_SNAPSHOT_BYTES) {
+          oversized = true;
+          break;
+        }
+        let offset = 0;
+        while (offset < bytesRead) {
+          const { bytesWritten } = await output.write(buffer, offset, bytesRead - offset, fileBytes + offset);
+          if (bytesWritten === 0) throw new Error(`Unable to write QA snapshot file: ${destination}`);
+          offset += bytesWritten;
+        }
+        fileBytes += bytesRead;
+      }
+    } finally {
+      await output.close();
+    }
+    if (oversized) {
+      await unlink(destination);
+      reportOversizedFile(state, source);
+      return;
+    }
+    state.copiedBytes += fileBytes;
     await chmod(destination, opened.mode & 0o777);
   } finally {
     await handle.close();
   }
 }
 
-export async function withVerificationWorkspace<T>(candidateRoot: string, execute: (workspace: string) => Promise<T>): Promise<T> {
+export async function withVerificationWorkspace<T>(candidateRoot: string, execute: (workspace: string) => Promise<T>,
+  onUnverifiedFiles: (files: string[], total: number) => void = () => {}): Promise<T> {
   const verificationRoot = await mkdtemp(join(tmpdir(), 'factory-qa-snapshot-'));
   try {
+    const state: SnapshotState = { copiedBytes: 0, oversizedFiles: [], oversizedFileCount: 0 };
     for (const entry of await readdir(candidateRoot)) {
       if (entry === '.git') continue;
-      await copyCandidateEntry(join(candidateRoot, entry), join(verificationRoot, entry));
+      await copyCandidateEntry(join(candidateRoot, entry), join(verificationRoot, entry), state);
     }
+    if (state.oversizedFileCount) onUnverifiedFiles(state.oversizedFiles, state.oversizedFileCount);
     return await execute(verificationRoot);
   } finally {
     await rm(verificationRoot, { recursive: true, force: true });
@@ -128,7 +177,28 @@ export async function readCandidateFile(root: string, input: string) {
     if (index < components.length - 1 && !entry.isDirectory()) throw new Error('QA candidate path component is not a directory');
     if (index === components.length - 1 && !entry.isFile()) throw new Error('Only regular candidate files can be read');
   }
-  const data = await readFile(target);
+  const handle = await open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  let data: Buffer;
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) throw new Error('Only regular candidate files can be read');
+    if (info.size > MAX_QA_CANDIDATE_FILE_BYTES)
+      throw new Error(`Candidate file exceeds the ${MAX_QA_CANDIDATE_FILE_BYTES}-byte QA read limit; its contents are unverified`);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (true) {
+      const chunk = Buffer.allocUnsafe(Math.min(QA_COPY_CHUNK_BYTES, MAX_QA_CANDIDATE_FILE_BYTES - total + 1));
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > MAX_QA_CANDIDATE_FILE_BYTES)
+        throw new Error(`Candidate file exceeds the ${MAX_QA_CANDIDATE_FILE_BYTES}-byte QA read limit; its contents are unverified`);
+      chunks.push(chunk.subarray(0, bytesRead));
+    }
+    data = Buffer.concat(chunks, total);
+  } finally {
+    await handle.close();
+  }
   if (!isUtf8(data) || data.includes(0)) throw new Error('Only UTF-8 text files can be read');
   return data.toString('utf8');
 }
@@ -140,6 +210,7 @@ export class OpenAIQAExecutor implements QAExecutor {
     onUsage: (usage: AgentUsage) => void, onVerification: (evidence: VerificationEvidence[]) => void, signal: AbortSignal) {
     const root = resolve(candidate.worktreePath), verifications: VerificationEvidence[] = [];
     let verificationRoot = '';
+    let snapshotUnverified = '';
     let resultValue: { readiness: 'ready' | 'ready_with_findings' | 'not_ready'; summary: string; findings: QAFinding[]; dispositions: QAFindingDisposition[] } | undefined;
     const readFile = tool({ name: 'read_candidate_file', description: 'Read UTF-8 source or project guidance from the specified candidate commit. No write access is available.',
       parameters: z.object({ path: z.string() }), execute: async ({ path }) => {
@@ -184,10 +255,19 @@ Do not treat engineering claims as QA evidence. A passing test does not by itsel
     response = await withVerificationWorkspace(root, async (workspace) => {
       verificationRoot = workspace;
       // QA runs in a clean copy of the commit; provision committed lockfiles first.
+      let recordedSetupEvidence = 0;
       const setupEvidence = await provisionVerificationDependencies(verificationRoot, (items) => {
-        verifications.push(...items.slice(verifications.length)); onVerification([...verifications]);
+        verifications.push(...items.slice(recordedSetupEvidence));
+        recordedSetupEvidence = items.length;
+        onVerification([...verifications]);
       }, onProgress, runCommand, signal);
-      return runner.run(agent, `Independently assess commit ${candidate.commitSha}. Begin by inspecting repository instructions and build/test configuration, then inspect implementation against the mission and run suitable checks. Dependency setup evidence: ${JSON.stringify(setupEvidence)}. A failed isolated setup is evidence that dependent checks are unverified, not a reason to stop this assessment; continue inspecting the source and report any checks that cannot run.`, { signal, maxTurns: this.maxTurns });
+      return runner.run(agent, `Independently assess commit ${candidate.commitSha}. Begin by inspecting repository instructions and build/test configuration, then inspect implementation against the mission and run suitable checks. Dependency setup evidence: ${JSON.stringify(setupEvidence)}. ${snapshotUnverified ? `Snapshot omissions: ${snapshotUnverified}. These files could not be independently inspected and must be reported as unverified.` : ''} A failed isolated setup is evidence that dependent checks are unverified, not a reason to stop this assessment; continue inspecting the source and report any checks that cannot run.`, { signal, maxTurns: this.maxTurns });
+    }, (files, total) => {
+      const listed = files.map((file) => relative(root, file));
+      snapshotUnverified = `${total} candidate file(s) exceeded the bounded snapshot limits and were omitted: ${listed.join(', ')}${total > files.length ? ` (and ${total - files.length} more)` : ''}`;
+      verifications.push({ command: 'QA candidate snapshot', exit_code: 1, summary: `${snapshotUnverified}. Contents are unverified; individual files are limited to ${MAX_QA_CANDIDATE_FILE_BYTES} bytes and the snapshot to ${MAX_QA_CANDIDATE_SNAPSHOT_BYTES} bytes.` });
+      onVerification([...verifications]);
+      onProgress(snapshotUnverified);
     });
     const final = response.runContext.usage;
     const usage: AgentUsage = { requests: final.requests, input_tokens: final.inputTokens,

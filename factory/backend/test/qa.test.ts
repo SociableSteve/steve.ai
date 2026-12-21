@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile, truncate } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -8,7 +8,7 @@ import { ConversationService } from '../src/service.ts';
 import { createApp } from '../src/app.ts';
 import type { AgentUsage } from '../src/agent.ts';
 import type { Mission, QAAssessment } from '../src/missions.ts';
-import { provisionVerificationDependencies, readCandidateFile, runQACommand, withVerificationWorkspace } from '../src/qa.ts';
+import { MAX_QA_CANDIDATE_FILE_BYTES, provisionVerificationDependencies, readCandidateFile, runQACommand, withVerificationWorkspace } from '../src/qa.ts';
 import { GitHubRepositoryOperations, isOutsideRootRelativePath } from '../src/repository.ts';
 import type { QAExecutor } from '../src/qa.ts';
 import type { RepositoryOperations } from '../src/engineering.ts';
@@ -395,5 +395,29 @@ test('QA candidate file access rejects symlinks and traversal outside the immuta
   } finally {
     await rm(root, { recursive: true, force: true });
     await rm(outside, { force: true });
+  }
+});
+
+
+test('oversized QA candidate files are skipped and reported without whole-file reads', async () => {
+  const candidate = join(directory, 'qa-oversized-candidate');
+  await mkdir(candidate, { recursive: true });
+  const tooLarge = join(candidate, 'large.bin');
+  await writeFile(tooLarge, '');
+  await truncate(tooLarge, MAX_QA_CANDIDATE_FILE_BYTES + 1);
+  await writeFile(join(candidate, 'small.txt'), 'inspectable source');
+  const unverified: { files: string[]; total: number }[] = [];
+  let snapshot = '';
+  try {
+    await withVerificationWorkspace(candidate, async (workspace) => {
+      snapshot = workspace;
+      assert.equal(await import('node:fs/promises').then(({ readFile }) => readFile(join(workspace, 'small.txt'), 'utf8')), 'inspectable source');
+      await assert.rejects(import('node:fs/promises').then(({ stat }) => stat(join(workspace, 'large.bin'))), { code: 'ENOENT' });
+    }, (files, total) => unverified.push({ files, total }));
+    assert.deepEqual(unverified, [{ files: [tooLarge], total: 1 }]);
+    await assert.rejects(readCandidateFile(candidate, 'large.bin'), /contents are unverified/);
+  } finally {
+    await rm(candidate, { recursive: true, force: true });
+    if (snapshot) await rm(snapshot, { recursive: true, force: true });
   }
 });
