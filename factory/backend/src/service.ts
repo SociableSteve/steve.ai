@@ -328,18 +328,22 @@ export class ConversationService implements MissionOperations {
           return true;
         } catch { return false; }
       });
-      const verificationGap = candidateChecks.length === 0 || candidateChecks.some(({ exit_code }) => exit_code !== 0);
+      const snapshotIntegrityFailure = recordedVerification.some(({ command, exit_code }) => command === 'QA candidate snapshot' && exit_code !== 0);
+      const verificationGap = snapshotIntegrityFailure || candidateChecks.length === 0 || candidateChecks.some(({ exit_code }) => exit_code !== 0);
       const findings = [...assessment.findings];
       let readiness = assessment.readiness;
       let summary = assessment.summary;
       if (verificationGap) {
         readiness = 'not_ready';
-        const evidence = candidateChecks.length === 0
-          ? 'No independent candidate test, build, lint, or typecheck result was recorded. Dependency setup and model claims do not verify the candidate.'
-          : `Independent candidate check(s) failed: ${candidateChecks.filter(({ exit_code }) => exit_code !== 0).map(({ command, exit_code }) => `${command} (exit ${exit_code})`).join('; ')}.`;
-        findings.push({ id: randomUUID(), severity: 'high', title: candidateChecks.length === 0
-          ? 'Independent verification evidence unavailable' : 'Independent verification check failed', evidence });
-        summary = `${summary} Independent verification is ${candidateChecks.length === 0 ? 'unverified because no candidate check was recorded' : 'not passing'}; delivery is not ready.`;
+        const evidence = snapshotIntegrityFailure
+          ? recordedVerification.filter(({ command, exit_code }) => command === 'QA candidate snapshot' && exit_code !== 0).map(({ summary: detail }) => detail).join(' ')
+          : candidateChecks.length === 0
+            ? 'No independent candidate test, build, lint, or typecheck result was recorded. Dependency setup and model claims do not verify the candidate.'
+            : `Independent candidate check(s) failed: ${candidateChecks.filter(({ exit_code }) => exit_code !== 0).map(({ command, exit_code }) => `${command} (exit ${exit_code})`).join('; ')}.`;
+        findings.push({ id: randomUUID(), severity: 'high', title: snapshotIntegrityFailure
+          ? 'Candidate snapshot incomplete' : candidateChecks.length === 0
+            ? 'Independent verification evidence unavailable' : 'Independent verification check failed', evidence });
+        summary = `${summary} ${snapshotIntegrityFailure ? 'Candidate snapshot integrity is incomplete' : candidateChecks.length === 0 ? 'Independent verification is unverified because no candidate check was recorded' : 'Independent verification is not passing'}; delivery is not ready.`;
       }
       this.updateQA(assessmentId, { status: 'completed', readiness, summary,
         findings, prior_finding_dispositions: assessment.dispositions, completed_at: now(), error: null });

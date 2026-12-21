@@ -8,7 +8,7 @@ import { ConversationService } from '../src/service.ts';
 import { createApp } from '../src/app.ts';
 import type { AgentUsage } from '../src/agent.ts';
 import type { Mission, QAAssessment } from '../src/missions.ts';
-import { MAX_QA_CANDIDATE_FILE_BYTES, provisionVerificationDependencies, readCandidateFile, runQACommand, withVerificationWorkspace } from '../src/qa.ts';
+import { MAX_QA_CANDIDATE_FILE_BYTES, provisionVerificationDependencies, readCandidateFile, runFreshVerificationCheck, runQACommand, withVerificationWorkspace } from '../src/qa.ts';
 import { GitHubRepositoryOperations, isOutsideRootRelativePath } from '../src/repository.ts';
 import type { QAExecutor } from '../src/qa.ts';
 import type { RepositoryOperations } from '../src/engineering.ts';
@@ -252,6 +252,27 @@ test('QA cannot claim readiness when the independently recorded candidate check 
   } finally { await service.close(); }
 });
 
+test('a truncated QA snapshot blocks readiness even when a candidate check passes', async () => {
+  const executor: QAExecutor = { model: 'qa', async run(_mission, _candidate, _history, _progress, onUsage, onVerification) {
+    onUsage(usage);
+    onVerification([
+      { command: 'QA candidate snapshot', exit_code: 1, summary: 'large.ts was omitted from the bounded candidate snapshot' },
+      { argv: ['npm', 'test'], command: 'npm test', exit_code: 0, summary: 'Tests passed on the partial snapshot' },
+    ]);
+    return { readiness: 'ready', summary: 'Candidate checks passed', findings: [], dispositions: [] };
+  } };
+  const { service, mission } = setup('qa-incomplete-snapshot', executor);
+  try {
+    service.commissionQA(mission.id, firstCommit);
+    const [assessment] = await waitFor(service, mission.id, 1);
+    assert.equal(assessment.readiness, 'not_ready');
+    assert.equal(assessment.verification[1].exit_code, 0);
+    assert.equal(assessment.findings[0].title, 'Candidate snapshot incomplete');
+    assert.match(assessment.findings[0].evidence, /large.ts was omitted/);
+    assert.match(assessment.summary, /snapshot integrity is incomplete/);
+  } finally { await service.close(); }
+});
+
 test('QA dependency setup evidence alone does not establish candidate readiness', async () => {
   const executor: QAExecutor = { model: 'qa', async run(_mission, _candidate, _history, _progress, onUsage, onVerification) {
     onUsage(usage);
@@ -330,6 +351,27 @@ test('verification snapshots reject nested symlinks without invoking checks', as
     await rm(candidate, { recursive: true, force: true });
     await rm(outside, { force: true });
   }
+});
+
+test('each QA verification check gets a fresh candidate snapshot', async () => {
+  const candidate = join(directory, 'qa-fresh-checks');
+  await mkdir(candidate, { recursive: true });
+  await writeFile(join(candidate, 'source.txt'), 'commissioned source');
+  const seen: string[] = [];
+  let call = 0;
+  const runner = async (_argv: string[], options: { cwd: string }) => {
+    call++;
+    if (call === 1) await writeFile(join(options.cwd, 'source.txt'), 'mutated by prior check');
+    else seen.push(await import('node:fs/promises').then(({ readFile }) => readFile(join(options.cwd, 'source.txt'), 'utf8')));
+    return { exitCode: 0, stdout: '', stderr: '' };
+  };
+  const noop = () => {};
+  try {
+    await runFreshVerificationCheck(candidate, ['npm', 'test'], new AbortController().signal, noop, noop, noop, runner as never);
+    await runFreshVerificationCheck(candidate, ['npm', 'run', 'typecheck'], new AbortController().signal, noop, noop, noop, runner as never);
+    assert.deepEqual(seen, ['commissioned source']);
+    assert.equal(await import('node:fs/promises').then(({ readFile }) => readFile(join(candidate, 'source.txt'), 'utf8')), 'commissioned source');
+  } finally { await rm(candidate, { recursive: true, force: true }); }
 });
 
 test('candidate verification commands explicitly disable network egress', async () => {

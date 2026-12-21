@@ -149,6 +149,19 @@ export function runQACommand(argv: string[], cwd: string, signal?: AbortSignal, 
   return commandRunner(argv, { cwd, timeoutMs: defaultTimeoutMs, signal, network: false });
 }
 
+/** Run one check in a disposable copy of the commissioned candidate. A check may
+ * modify its workspace, so neither its changes nor its installed dependencies
+ * are shared with another check. */
+export async function runFreshVerificationCheck(candidateRoot: string, argv: string[], signal: AbortSignal,
+  onSetupEvidence: (evidence: VerificationEvidence[]) => void, onProgress: (message: string) => void,
+  onUnverifiedFiles: (files: string[], total: number) => void,
+  commandRunner: typeof runCommand = runCommand) {
+  return withVerificationWorkspace(candidateRoot, async (workspace) => {
+    await provisionVerificationDependencies(workspace, onSetupEvidence, onProgress, commandRunner, signal);
+    return runQACommand(argv, workspace, signal, commandRunner);
+  }, onUnverifiedFiles);
+}
+
 export type QAExecutor = { readonly model?: string; run(mission: Mission, candidate: QACandidate,
   previous: QAAssessment[], onProgress: (message: string) => void, onUsage: (usage: AgentUsage) => void,
   onVerification: (evidence: VerificationEvidence[]) => void, signal: AbortSignal): Promise<{
@@ -209,8 +222,6 @@ export class OpenAIQAExecutor implements QAExecutor {
   async run(mission: Mission, candidate: QACandidate, previous: QAAssessment[], onProgress: (message: string) => void,
     onUsage: (usage: AgentUsage) => void, onVerification: (evidence: VerificationEvidence[]) => void, signal: AbortSignal) {
     const root = resolve(candidate.worktreePath), verifications: VerificationEvidence[] = [];
-    let verificationRoot = '';
-    let snapshotUnverified = '';
     let resultValue: { readiness: 'ready' | 'ready_with_findings' | 'not_ready'; summary: string; findings: QAFinding[]; dispositions: QAFindingDisposition[] } | undefined;
     const readFile = tool({ name: 'read_candidate_file', description: 'Read UTF-8 source or project guidance from the specified candidate commit. No write access is available.',
       parameters: z.object({ path: z.string() }), execute: async ({ path }) => {
@@ -219,7 +230,21 @@ export class OpenAIQAExecutor implements QAExecutor {
     const verify = tool({ name: 'verify_candidate', description: 'Run and record an actual test/build/lint/typecheck against this candidate commit in a sandbox with network egress disabled. Network-dependent checks are unverified.',
       parameters: z.object({ argv: z.array(z.string().max(4096)).min(1).max(64) }), execute: async ({ argv }) => {
         assertVerificationArgv(argv);
-        const output = await runQACommand(argv, verificationRoot, signal);
+        let recordedSetupEvidence = 0;
+        const output = await runFreshVerificationCheck(root, argv, signal, (items) => {
+          verifications.push(...items.slice(recordedSetupEvidence));
+          recordedSetupEvidence = items.length;
+          onVerification([...verifications]);
+        }, onProgress, (files, total) => {
+          const listed = files.map((file) => relative(root, file));
+          const message = `${total} candidate file(s) exceeded the bounded snapshot limits and were omitted: ${listed.join(', ')}${total > files.length ? ` (and ${total - files.length} more)` : ''}`;
+          if (!verifications.some(({ command }) => command === 'QA candidate snapshot')) {
+            verifications.push({ command: 'QA candidate snapshot', exit_code: 1,
+              summary: `${message}. Contents are unverified; individual files are limited to ${MAX_QA_CANDIDATE_FILE_BYTES} bytes and the snapshot to ${MAX_QA_CANDIDATE_SNAPSHOT_BYTES} bytes.` });
+            onVerification([...verifications]);
+          }
+          onProgress(message);
+        });
         const evidence = verificationEvidence(argv, output); verifications.push(evidence); onVerification([...verifications]);
         onProgress(`Independent verification ${evidence.exit_code === 0 ? 'passed' : 'failed'}: ${evidence.command}`);
         return JSON.stringify(evidence);
@@ -252,23 +277,7 @@ Earlier QA findings requiring reassessment:\n${JSON.stringify(prior)}
 Do not treat engineering claims as QA evidence. A passing test does not by itself establish complete mission coverage. If a check cannot be run, explain why and treat it as unverified.` });
     const started = performance.now(), runner = new Runner({ tracingDisabled: true, modelSettings: { preserveRawUsage: true, parallelToolCalls: false } });
     let response;
-    response = await withVerificationWorkspace(root, async (workspace) => {
-      verificationRoot = workspace;
-      // QA runs in a clean copy of the commit; provision committed lockfiles first.
-      let recordedSetupEvidence = 0;
-      const setupEvidence = await provisionVerificationDependencies(verificationRoot, (items) => {
-        verifications.push(...items.slice(recordedSetupEvidence));
-        recordedSetupEvidence = items.length;
-        onVerification([...verifications]);
-      }, onProgress, runCommand, signal);
-      return runner.run(agent, `Independently assess commit ${candidate.commitSha}. Begin by inspecting repository instructions and build/test configuration, then inspect implementation against the mission and run suitable checks. Dependency setup evidence: ${JSON.stringify(setupEvidence)}. ${snapshotUnverified ? `Snapshot omissions: ${snapshotUnverified}. These files could not be independently inspected and must be reported as unverified.` : ''} A failed isolated setup is evidence that dependent checks are unverified, not a reason to stop this assessment; continue inspecting the source and report any checks that cannot run.`, { signal, maxTurns: this.maxTurns });
-    }, (files, total) => {
-      const listed = files.map((file) => relative(root, file));
-      snapshotUnverified = `${total} candidate file(s) exceeded the bounded snapshot limits and were omitted: ${listed.join(', ')}${total > files.length ? ` (and ${total - files.length} more)` : ''}`;
-      verifications.push({ command: 'QA candidate snapshot', exit_code: 1, summary: `${snapshotUnverified}. Contents are unverified; individual files are limited to ${MAX_QA_CANDIDATE_FILE_BYTES} bytes and the snapshot to ${MAX_QA_CANDIDATE_SNAPSHOT_BYTES} bytes.` });
-      onVerification([...verifications]);
-      onProgress(snapshotUnverified);
-    });
+    response = await runner.run(agent, `Independently assess commit ${candidate.commitSha}. Begin by inspecting repository instructions and build/test configuration, then inspect implementation against the mission and run suitable checks. Each verification check is provisioned and run in a fresh copy of the candidate, so mutations from one check cannot affect another. Dependency setup evidence is recorded alongside the check. Snapshot omissions are recorded as an independent readiness blocker and must be reported as unverified. A failed isolated setup is evidence that dependent checks are unverified, not a reason to stop this assessment; continue inspecting the source and report any checks that cannot run.`, { signal, maxTurns: this.maxTurns });
     const final = response.runContext.usage;
     const usage: AgentUsage = { requests: final.requests, input_tokens: final.inputTokens,
       cached_input_tokens: final.inputTokensDetails.reduce((n, d) => n + (typeof d.cachedTokens === 'number' ? d.cachedTokens : 0), 0), output_tokens: final.outputTokens,
