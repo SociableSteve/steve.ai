@@ -5,7 +5,7 @@ export type QAFindingDisposition = { finding_id: string; disposition: 'resolved'
 export type QAAssessment = { assessment_id: string; mission_id: string; target_commit: string; status: QAStatus;
   readiness: 'ready' | 'ready_with_findings' | 'not_ready' | null; summary: string; findings: QAFinding[];
   prior_finding_dispositions: QAFindingDisposition[]; progress: { at: string; message: string }[];
-  verification: { command: string; exit_code: number; summary: string }[]; usage: EngineeringUsage; model: string | null;
+  verification: { command: string; exit_code: number; summary: string; argv?: string[] }[]; usage: EngineeringUsage; model: string | null;
   error: string | null; created_at: string; updated_at: string; started_at: string | null; completed_at: string | null };
 export type EngineeringStatus = 'queued' | 'preparing' | 'implementing' | 'verifying' | 'publishing' | 'completed' | 'failed' | 'budget_exhausted';
 export type EngineeringUsage = {

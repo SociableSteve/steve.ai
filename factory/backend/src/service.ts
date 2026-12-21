@@ -4,6 +4,7 @@ import { conversationTitleFromContent, FALLBACK_CONVERSATION_TITLE, isCreationDa
 import { AgentExecutionError } from './agent.ts';
 import type { AgentExecutionContext, AgentExecutor, AgentUsage, ChatMessage } from './agent.ts';
 import type { EngineeringExecution, EngineeringUsage, Mission, MissionInput, MissionOperations, MissionRefinement, MissionStatus } from './missions.ts';
+import { assertVerificationArgv } from './engineering.ts';
 import type { EngineeringExecutor, EngineeringResult, EngineeringWorkspace, RepositoryOperations, VerificationEvidence } from './engineering.ts';
 import type { QAAssessment, QAFinding, QAFindingDisposition } from './missions.ts';
 import type { QAExecutor } from './qa.ts';
@@ -315,9 +316,34 @@ export class ConversationService implements MissionOperations {
         dispositionIds.some((finding_id) => !priorFindings.some(({ id }) => id === finding_id)))
         throw new Error('Reassessment must provide exactly one disposition for every prior QA finding based on independent evidence');
       if (signal.aborted) return;
-      this.updateQA(assessmentId, { status: 'completed', readiness: assessment.readiness, summary: assessment.summary,
-        findings: assessment.findings, prior_finding_dispositions: assessment.dispositions, completed_at: now(), error: null });
-      this.addQAProgress(assessmentId, `Independent QA completed: ${assessment.readiness}. This assurance result does not accept, merge, or deploy.`);
+      const recordedVerification = this.getQAAssessments(missionId).find(({ assessment_id }) => assessment_id === assessmentId)?.verification ?? [];
+      // Setup evidence (for example npm ci) is not a candidate check. A model
+      // response alone can never establish readiness: require at least one
+      // successfully recorded test/build/lint/typecheck, or explicitly persist
+      // an unverified, non-ready assessment when checks were unavailable.
+      const candidateChecks = recordedVerification.filter(({ argv }) => {
+        if (!argv) return false;
+        try {
+          assertVerificationArgv(argv);
+          return true;
+        } catch { return false; }
+      });
+      const verificationGap = candidateChecks.length === 0 || candidateChecks.some(({ exit_code }) => exit_code !== 0);
+      const findings = [...assessment.findings];
+      let readiness = assessment.readiness;
+      let summary = assessment.summary;
+      if (verificationGap) {
+        readiness = 'not_ready';
+        const evidence = candidateChecks.length === 0
+          ? 'No independent candidate test, build, lint, or typecheck result was recorded. Dependency setup and model claims do not verify the candidate.'
+          : `Independent candidate check(s) failed: ${candidateChecks.filter(({ exit_code }) => exit_code !== 0).map(({ command, exit_code }) => `${command} (exit ${exit_code})`).join('; ')}.`;
+        findings.push({ id: randomUUID(), severity: 'high', title: candidateChecks.length === 0
+          ? 'Independent verification evidence unavailable' : 'Independent verification check failed', evidence });
+        summary = `${summary} Independent verification is ${candidateChecks.length === 0 ? 'unverified because no candidate check was recorded' : 'not passing'}; delivery is not ready.`;
+      }
+      this.updateQA(assessmentId, { status: 'completed', readiness, summary,
+        findings, prior_finding_dispositions: assessment.dispositions, completed_at: now(), error: null });
+      this.addQAProgress(assessmentId, `Independent QA completed: ${readiness}${verificationGap ? ' (verification gap; not ready)' : ''}. This assurance result does not accept, merge, or deploy.`);
     } catch (error) {
       if (signal.aborted) return;
       const message = error instanceof Error ? error.message : String(error);

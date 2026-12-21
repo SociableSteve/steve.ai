@@ -55,7 +55,7 @@ function assessor(onCall: (mission: Mission, commit: string, history: QAAssessme
   return { model: 'qa-only-model', async run(mission, candidate, history, progress, onUsage, onVerification) {
     onCall(mission, candidate.commitSha, history);
     progress('Reviewed candidate against original mission'); onUsage(usage);
-    onVerification([{ command: 'npm test', exit_code: 0, summary: 'Tests passed' }]);
+    onVerification([{ argv: ['npm', 'test'], command: 'npm test', exit_code: 0, summary: 'Tests passed' }]);
     if (fail) throw new Error('verification infrastructure unavailable');
     const disposition = history.flatMap(({ findings }) => findings.map(({ id }) => ({ finding_id: id,
       disposition: 'resolved' as const, evidence: 'Rechecked the cited code at this candidate commit; the defect is absent.' })));
@@ -212,6 +212,59 @@ test('QA preparation or execution failures persist failure progress and partial 
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     assert.fail('Failed QA assessment did not become observable');
+  } finally { await service.close(); }
+});
+
+test('QA cannot record a ready assessment without independently verified candidate checks', async () => {
+  const executor: QAExecutor = { model: 'qa', async run(_mission, _candidate, _history, _progress, onUsage) {
+    onUsage(usage);
+    return { readiness: 'ready', summary: 'Candidate appears complete', findings: [], dispositions: [] };
+  } };
+  const { service, mission } = setup('qa-no-verification', executor);
+  try {
+    service.commissionQA(mission.id, firstCommit);
+    const [assessment] = await waitFor(service, mission.id, 1);
+    assert.equal(assessment.status, 'completed');
+    assert.equal(assessment.readiness, 'not_ready');
+    assert.deepEqual(assessment.verification, []);
+    assert.match(assessment.summary, /unverified because no candidate check was recorded/);
+    assert.equal(assessment.findings.length, 1);
+    assert.equal(assessment.findings[0].title, 'Independent verification evidence unavailable');
+    assert.match(assessment.findings[0].evidence, /No independent candidate test/);
+    assert.ok(assessment.progress.some(({ message }) => message.includes('verification gap; not ready')));
+  } finally { await service.close(); }
+});
+
+test('QA cannot claim readiness when the independently recorded candidate check failed', async () => {
+  const executor: QAExecutor = { model: 'qa', async run(_mission, _candidate, _history, _progress, onUsage, onVerification) {
+    onUsage(usage);
+    onVerification([{ argv: ['npm', 'test'], command: 'npm test', exit_code: 1, summary: 'Test suite failed' }]);
+    return { readiness: 'ready_with_findings', summary: 'Reviewed candidate', findings: [], dispositions: [] };
+  } };
+  const { service, mission } = setup('qa-failed-verification', executor);
+  try {
+    service.commissionQA(mission.id, firstCommit);
+    const [assessment] = await waitFor(service, mission.id, 1);
+    assert.equal(assessment.readiness, 'not_ready');
+    assert.deepEqual(assessment.verification.map(({ exit_code }) => exit_code), [1]);
+    assert.equal(assessment.findings[0].title, 'Independent verification check failed');
+    assert.match(assessment.findings[0].evidence, /npm test \(exit 1\)/);
+  } finally { await service.close(); }
+});
+
+test('QA dependency setup evidence alone does not establish candidate readiness', async () => {
+  const executor: QAExecutor = { model: 'qa', async run(_mission, _candidate, _history, _progress, onUsage, onVerification) {
+    onUsage(usage);
+    onVerification([{ argv: ['npm', 'ci', '--ignore-scripts'], command: 'npm ci --ignore-scripts', exit_code: 0, summary: 'Dependencies installed' }]);
+    return { readiness: 'ready', summary: 'Candidate inspected', findings: [], dispositions: [] };
+  } };
+  const { service, mission } = setup('qa-setup-only', executor);
+  try {
+    service.commissionQA(mission.id, firstCommit);
+    const [assessment] = await waitFor(service, mission.id, 1);
+    assert.equal(assessment.readiness, 'not_ready');
+    assert.equal(assessment.verification[0].exit_code, 0);
+    assert.equal(assessment.findings[0].title, 'Independent verification evidence unavailable');
   } finally { await service.close(); }
 });
 
