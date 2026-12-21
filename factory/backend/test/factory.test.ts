@@ -871,16 +871,22 @@ test('indexes message updates by turn and role for streamed deltas', () => {
   }
 });
 
-test('server handles SIGINT and SIGTERM through Fastify graceful shutdown', async () => {
-  for (const [signal, expectedCode] of [['SIGINT', 130], ['SIGTERM', 143]] as const) {
+test('server handles signals and configures the default or explicit QA model', async () => {
+  for (const [signal, expectedCode, configuredQAModel, expectedQAModel] of [
+    ['SIGINT', 130, undefined, 'Luna'],
+    ['SIGTERM', 143, 'qa-override-model', 'qa-override-model'],
+  ] as const) {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOST: '127.0.0.1',
+      PORT: '0',
+      FACTORY_DATABASE_PATH: join(tempDirectory, `signal-${signal}.sqlite`),
+    };
+    if (configuredQAModel) env.FACTORY_QA_MODEL = configuredQAModel;
+    else delete env.FACTORY_QA_MODEL;
     const child = spawn(process.execPath, ['--import', 'tsx', 'src/server.ts'], {
       cwd: new URL('..', import.meta.url),
-      env: {
-        ...process.env,
-        HOST: '127.0.0.1',
-        PORT: '0',
-        FACTORY_DATABASE_PATH: join(tempDirectory, `signal-${signal}.sqlite`),
-      },
+      env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -900,6 +906,7 @@ test('server handles SIGINT and SIGTERM through Fastify graceful shutdown', asyn
       });
     });
     await started;
+    assert.ok(stdout.includes(`qa_model=${expectedQAModel}`), `Unexpected QA model in server startup output: ${stdout}`);
     const closed = once(child, 'close');
     child.kill(signal);
     const exit = await Promise.race([

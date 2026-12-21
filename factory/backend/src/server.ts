@@ -8,7 +8,7 @@ import { OpenAIQAExecutor } from './qa.ts';
 
 const model = process.env.OPENAI_MODEL ?? 'gpt-4.1-mini';
 const engineeringModel = process.env.FACTORY_ENGINEERING_MODEL ?? 'gpt-4.1-mini';
-const qaModel = process.env.FACTORY_QA_MODEL ?? 'gpt-4.1-mini';
+const qaModel = process.env.FACTORY_QA_MODEL ?? 'Luna';
 const databasePath = resolve(process.env.FACTORY_DATABASE_PATH ?? './data/factory.sqlite');
 const port = Number(process.env.PORT ?? 3000);
 const host = process.env.HOST ?? '127.0.0.1';
