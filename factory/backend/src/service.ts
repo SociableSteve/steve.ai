@@ -223,19 +223,29 @@ export class ConversationService implements MissionOperations {
     const mission = this.getMission(id);
     if (mission.status !== 'ready') throw new HttpError(409, 'Only ready missions can be assessed');
     if (!/^[a-f0-9]{40,64}$/i.test(commitSha)) throw new HttpError(400, 'Candidate must be a full commit SHA');
-    const candidateExecution = this.database.connection.prepare(
-      "SELECT 1 FROM engineering_executions WHERE mission_id=? AND status='completed' AND lower(commit_sha)=lower(?) LIMIT 1",
-    ).get(id, commitSha);
-    if (!candidateExecution) throw new HttpError(409, 'QA candidate must be the commit from a completed engineering execution for this mission');
-    const history = this.getQAAssessments(id);
-    if (reassessment && history.length === 0) throw new HttpError(409, 'An initial QA assessment is required before reassessment');
-    if (!reassessment && history.length > 0) throw new HttpError(409, 'QA history exists; use reassessment to preserve it');
-    if (history.some(({ target_commit }) => target_commit.toLowerCase() === commitSha.toLowerCase()))
-      throw new HttpError(409, 'QA candidate commit has already been assessed for this mission');
     const assessmentId = randomUUID(), timestamp = now();
-    this.database.connection.prepare("INSERT INTO qa_assessments(assessment_id,mission_id,mission_json,target_commit,status,created_at,updated_at) VALUES (?,?,?,?,'queued',?,?)")
-      .run(assessmentId, id, JSON.stringify(mission), commitSha, timestamp, timestamp);
-    this.addQAProgress(assessmentId, reassessment ? 'Independent reassessment commissioned for a new candidate commit.' : 'Initial independent QA assessment commissioned.');
+    this.database.connection.exec('BEGIN IMMEDIATE');
+    try {
+      const candidateExecution = this.database.connection.prepare(
+        "SELECT 1 FROM engineering_executions WHERE mission_id=? AND status='completed' AND lower(commit_sha)=lower(?) LIMIT 1",
+      ).get(id, commitSha);
+      if (!candidateExecution) throw new HttpError(409, 'QA candidate must be the commit from a completed engineering execution for this mission');
+      const history = this.database.connection.prepare('SELECT target_commit FROM qa_assessments WHERE mission_id=?').all(id) as { target_commit: string }[];
+      if (reassessment && history.length === 0) throw new HttpError(409, 'An initial QA assessment is required before reassessment');
+      if (!reassessment && history.length > 0) throw new HttpError(409, 'QA history exists; use reassessment to preserve it');
+      if (history.some(({ target_commit }) => target_commit.toLowerCase() === commitSha.toLowerCase()))
+        throw new HttpError(409, 'QA candidate commit has already been assessed for this mission');
+      this.database.connection.prepare("INSERT INTO qa_assessments(assessment_id,mission_id,mission_json,is_initial,target_commit,status,created_at,updated_at) VALUES (?,?,?,?,?,'queued',?,?)")
+        .run(assessmentId, id, JSON.stringify(mission), reassessment ? 0 : 1, commitSha, timestamp, timestamp);
+      this.addQAProgress(assessmentId, reassessment ? 'Independent reassessment commissioned for a new candidate commit.' : 'Initial independent QA assessment commissioned.');
+      this.database.connection.exec('COMMIT');
+    } catch (error) {
+      this.database.connection.exec('ROLLBACK');
+      if (error instanceof HttpError) throw error;
+      if (error instanceof Error && /one_initial_qa_assessment|UNIQUE constraint/.test(error.message))
+        throw new HttpError(409, 'QA history exists; use reassessment to preserve it');
+      throw error;
+    }
     this.scheduleQAPump();
     return this.getQAAssessments(id).at(-1)!;
   }

@@ -74,8 +74,11 @@ export async function provisionVerificationDependencies(root: string, onVerifica
     if (!lock || !manifest) continue;
     if (!lock.isFile() || lock.isSymbolicLink() || !manifest.isFile() || manifest.isSymbolicLink())
       throw new Error(`Refusing dependency setup from non-regular package metadata at ${relativeRoot}`);
-    const setup = await commandRunner(['npm', 'ci'], { cwd: packageRoot, timeoutMs: 600_000, signal });
-    const evidence = verificationEvidence(['npm', 'ci'], setup);
+    // Candidate lifecycle hooks are untrusted code and must not run while
+    // preparing the source tree used to collect verification evidence.
+    const setupArgv = ['npm', 'ci', '--ignore-scripts'];
+    const setup = await commandRunner(setupArgv, { cwd: packageRoot, timeoutMs: 600_000, signal });
+    const evidence = verificationEvidence(setupArgv, setup);
     evidenceItems.push(evidence); onVerification([...evidenceItems]);
     onProgress(`Isolated dependencies ${evidence.exit_code === 0 ? 'installed' : 'failed'} at ${relativeRoot}: ${evidence.summary}`);
     if (setup.exitCode !== 0) throw new Error(`QA dependency setup failed at ${relativeRoot}: ${evidence.summary}`);

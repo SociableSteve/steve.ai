@@ -105,6 +105,27 @@ test('QA commissioning persists an independent assessment and reassessment witho
   } finally { await service.close(); }
 });
 
+test('initial QA assessment is transactionally unique and reassessments are not initial runs', async () => {
+  const { service, mission } = setup('qa-single-initial', assessor(() => {}));
+  try {
+    service.commissionQA(mission.id, firstCommit);
+    await waitFor(service, mission.id, 1);
+    assert.throws(() => service.commissionQA(mission.id, firstCommit), /QA history exists/);
+    const connection = (service as unknown as { database: { connection: {
+      prepare(sql: string): { get(...values: unknown[]): unknown; run(...values: unknown[]): unknown };
+    } } }).database.connection;
+    const initial = connection.prepare('SELECT is_initial FROM qa_assessments WHERE mission_id=?').get(mission.id) as { is_initial: number };
+    assert.equal(initial.is_initial, 1);
+    assert.throws(() => connection.prepare(`INSERT INTO qa_assessments(assessment_id,mission_id,mission_json,is_initial,target_commit,status,created_at,updated_at)
+      VALUES ('duplicate-initial',?,'{}',1,?,'queued',?,?)`).run(mission.id, nextCommit, new Date().toISOString(), new Date().toISOString()), /UNIQUE constraint/);
+    seedEngineeringCandidate(service, mission.id, nextCommit);
+    service.reassessQA(mission.id, nextCommit);
+    const assessments = await waitFor(service, mission.id, 2);
+    assert.equal(assessments.length, 2);
+    assert.equal((connection.prepare('SELECT is_initial FROM qa_assessments WHERE target_commit=?').get(nextCommit) as { is_initial: number }).is_initial, 0);
+  } finally { await service.close(); }
+});
+
 test('QA commissioning rejects valid-looking commits not completed by this mission engineering history', async () => {
   const { service, mission } = setup('qa-candidate-provenance', assessor(() => {}));
   try {
@@ -274,7 +295,7 @@ test('isolated QA dependencies are installed from committed lockfiles and failur
     return { exitCode: 0, stdout: 'dependencies installed', stderr: '' };
   };
   await provisionVerificationDependencies(root, (items) => evidence.push(items), (message) => progress.push(message), runner as never);
-  assert.deepEqual(calls.map(({ argv }) => argv), [['npm', 'ci'], ['npm', 'ci']]);
+  assert.deepEqual(calls.map(({ argv }) => argv), [['npm', 'ci', '--ignore-scripts'], ['npm', 'ci', '--ignore-scripts']]);
   assert.deepEqual(calls.map(({ cwd }) => cwd), [root, backend]);
   assert.deepEqual(evidence.at(-1)?.map(({ exit_code }) => exit_code), [0, 0]);
   assert.equal(progress.length, 2);
