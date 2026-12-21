@@ -206,6 +206,7 @@ export class ConversationService implements MissionOperations {
         target_commit: row.target_commit as string, status: row.status as QAAssessment['status'],
         readiness: row.readiness as QAAssessment['readiness'], summary: row.summary as string,
         findings: JSON.parse(row.findings_json as string) as QAFinding[],
+        criterion_evidence: JSON.parse(row.criteria_evidence_json as string) as QAAssessment['criterion_evidence'],
         prior_finding_dispositions: JSON.parse(row.dispositions_json as string) as QAFindingDisposition[],
         progress: JSON.parse(row.progress_json as string) as QAAssessment['progress'],
         verification: JSON.parse(row.verification_json as string) as QAAssessment['verification'],
@@ -259,9 +260,10 @@ export class ConversationService implements MissionOperations {
     const row = this.database.connection.prepare('SELECT * FROM qa_assessments WHERE assessment_id=?').get(id) as Record<string, unknown> | undefined;
     if (!row || this.databaseClosed) return;
     const next = { ...row, ...changes, updated_at: now() };
-    this.database.connection.prepare('UPDATE qa_assessments SET target_commit=?,status=?,readiness=?,summary=?,findings_json=?,dispositions_json=?,progress_json=?,verification_json=?,usage_json=?,model=?,error=?,updated_at=?,started_at=?,completed_at=? WHERE assessment_id=?')
+    this.database.connection.prepare('UPDATE qa_assessments SET target_commit=?,status=?,readiness=?,summary=?,findings_json=?,criteria_evidence_json=?,dispositions_json=?,progress_json=?,verification_json=?,usage_json=?,model=?,error=?,updated_at=?,started_at=?,completed_at=? WHERE assessment_id=?')
       .run(next.target_commit as string, next.status as string, next.readiness as string | null, next.summary as string,
-        JSON.stringify(next.findings ?? JSON.parse(row.findings_json as string)), JSON.stringify(next.prior_finding_dispositions ?? JSON.parse(row.dispositions_json as string)),
+        JSON.stringify(next.findings ?? JSON.parse(row.findings_json as string)), JSON.stringify(next.criterion_evidence ?? JSON.parse(row.criteria_evidence_json as string)),
+        JSON.stringify(next.prior_finding_dispositions ?? JSON.parse(row.dispositions_json as string)),
         JSON.stringify(next.progress ?? JSON.parse(row.progress_json as string)), JSON.stringify(next.verification ?? JSON.parse(row.verification_json as string)),
         JSON.stringify(next.usage ?? JSON.parse(row.usage_json as string)), next.model as string | null, next.error as string | null,
         next.updated_at as string, next.started_at as string | null, next.completed_at as string | null, id);
@@ -306,6 +308,8 @@ export class ConversationService implements MissionOperations {
     try {
       this.addQAProgress(assessmentId, `Preparing isolated candidate checkout for ${initial.target_commit}.`);
       candidate = await repository.prepareCandidate!(assessmentId, initial.target_commit as string, signal);
+      // Shutdown may persist failure while preparation awaits I/O; do not revive it.
+      if (signal.aborted) return;
       if (candidate.commitSha.toLowerCase() !== (initial.target_commit as string).toLowerCase()) throw new Error('Prepared candidate commit does not match commissioned commit');
       const history = this.getQAAssessments(missionId).filter(({ assessment_id, status }) => assessment_id !== assessmentId && status === 'completed');
       this.updateQA(assessmentId, { status: 'assessing', target_commit: candidate.commitSha });
@@ -321,6 +325,11 @@ export class ConversationService implements MissionOperations {
         throw new Error('Reassessment must provide exactly one disposition for every prior QA finding based on independent evidence');
       if (signal.aborted) return;
       const recordedVerification = this.getQAAssessments(missionId).find(({ assessment_id }) => assessment_id === assessmentId)?.verification ?? [];
+      const requiredCriteria = [...new Set([mission.objective, ...mission.requirements, ...mission.acceptance_criteria].filter(Boolean))];
+      const criterionIds = assessment.criterion_evidence.map(({ criterion }) => criterion);
+      const criterionGap = new Set(criterionIds).size !== criterionIds.length ||
+        requiredCriteria.some((criterion) => !assessment.criterion_evidence.some((item) => item.criterion === criterion && item.evidence.trim())) ||
+        criterionIds.some((criterion) => !requiredCriteria.includes(criterion));
       // Setup evidence (for example npm ci) is not a candidate check. A model
       // response alone can never establish readiness: require at least one
       // successfully recorded test/build/lint/typecheck, or explicitly persist
@@ -359,8 +368,15 @@ export class ConversationService implements MissionOperations {
           ? 'Independent dependency provisioning failed, so dependent checks are unverified' : candidateChecks.length === 0
             ? 'Independent verification is unverified because no candidate check was recorded' : 'Independent verification is not passing'}; delivery is not ready.`;
       }
+      if (criterionGap) {
+        readiness = 'not_ready';
+        const missing = requiredCriteria.filter((criterion) => !assessment.criterion_evidence.some((item) => item.criterion === criterion && item.evidence.trim()));
+        findings.push({ id: randomUUID(), severity: 'info', title: 'Mission criteria lack independent evidence',
+          evidence: `Readiness requires relevant evidence for the original objective, requirements, and acceptance criteria. Missing or duplicated evidence: ${missing.join('; ') || 'criterion entries did not match the commissioned mission.'}` });
+        summary = `${summary} Mission criteria were not fully mapped to independent evidence; delivery is not ready.`;
+      }
       this.updateQA(assessmentId, { status: 'completed', readiness, summary,
-        findings, prior_finding_dispositions: assessment.dispositions, completed_at: now(), error: null });
+        findings, criterion_evidence: assessment.criterion_evidence, prior_finding_dispositions: assessment.dispositions, completed_at: now(), error: null });
       this.addQAProgress(assessmentId, `Independent QA completed: ${readiness}${verificationGap ? ' (verification gap; not ready)' : ''}. This assurance result does not accept, merge, or deploy.`);
     } catch (error) {
       if (signal.aborted) return;

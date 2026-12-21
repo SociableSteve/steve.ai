@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import './styles.css';
+import { hasActiveOrCompletedAssessmentForCommit } from './qa-status';
 
 type Mission = {
   engineering_execution?: EngineeringExecution | null;
@@ -48,6 +49,7 @@ type QAAssessment = {
   assessment_id: string; target_commit: string; status: 'queued' | 'preparing' | 'assessing' | 'completed' | 'failed';
   readiness: 'ready' | 'ready_with_findings' | 'not_ready' | null; summary: string;
   findings: { id: string; severity: string; title: string; evidence: string }[];
+  criterion_evidence: { criterion: string; evidence: string }[];
   prior_finding_dispositions: { finding_id: string; disposition: string; evidence: string }[];
   progress: { at: string; message: string }[]; verification: { command: string; exit_code: number; summary: string }[];
   usage: Usage & { requests: number; usage_status: 'complete' | 'partial' }; model: string | null; error: string | null;
@@ -1408,6 +1410,7 @@ function MissionWorkspace({
                 <dl className="engineering-meta"><div><dt>Model</dt><dd>{assessment.model ?? 'pending'}</dd></div>
                   <div><dt>Usage</dt><dd>{number(assessment.usage.total_tokens)} tokens · {assessment.usage.usage_status}</dd></div></dl>
                 {assessment.findings.map((finding) => <p key={finding.id}><strong>{finding.severity}: {finding.title}</strong><br />{finding.evidence}</p>)}
+                {assessment.criterion_evidence.map((item) => <p key={item.criterion}><strong>Mission criterion: {item.criterion}</strong><br />{item.evidence}</p>)}
                 {assessment.prior_finding_dispositions.map((item) => <p key={item.finding_id}>Prior finding {item.disposition}: {item.evidence}</p>)}
                 {assessment.verification.map((item, index) => <p key={`${item.command}-${index}`}>{item.exit_code === 0 ? 'Verified' : 'Failed'} · <code>{item.command}</code>: {item.summary}</p>)}
                 {assessment.progress.map(({ at, message }, index) => <p key={`${at}-${index}`}>{new Date(at).toLocaleString()} · {message}</p>)}
@@ -1415,7 +1418,8 @@ function MissionWorkspace({
               {selected.engineering_execution?.commit_sha && selected.engineering_execution.status === 'completed' && !selected.archived && (() => {
                 const history = selected.qa_assessments ?? [];
                 const reassessment = history.length > 0;
-                const sameCandidate = history.at(-1)?.target_commit === selected.engineering_execution?.commit_sha;
+                const candidateCommit = selected.engineering_execution?.commit_sha?.toLowerCase() ?? '';
+                const sameCandidate = hasActiveOrCompletedAssessmentForCommit(history, candidateCommit);
                 return <button className="mission-refresh" type="button" disabled={commissioningQA || sameCandidate}
                   onClick={async () => { setCommissioningQA(true); try {
                     await onCommissionQA(selected.id, selected.engineering_execution!.commit_sha!, reassessment);

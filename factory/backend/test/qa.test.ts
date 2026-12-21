@@ -16,6 +16,10 @@ import type { RepositoryOperations } from '../src/engineering.ts';
 const usage: AgentUsage = { requests: 1, input_tokens: 20, cached_input_tokens: 0, output_tokens: 8,
   reasoning_tokens: 2, total_tokens: 28, elapsed_ms: 10, usage_status: 'complete' };
 const firstCommit = 'a'.repeat(40), nextCommit = 'b'.repeat(40);
+function criterionEvidence(mission: Mission) {
+  return [...new Set([mission.objective, ...mission.requirements, ...mission.acceptance_criteria].filter(Boolean))]
+    .map((criterion) => ({ criterion, evidence: `Inspected candidate implementation and verification evidence relevant to: ${criterion}` }));
+}
 let directory = '';
 function seedEngineeringCandidate(service: ConversationService, missionId: string, commitSha: string) {
   const database = (service as unknown as { database: { connection: { prepare(sql: string): { run(...values: unknown[]): unknown } } } }).database;
@@ -27,13 +31,13 @@ function seedEngineeringCandidate(service: ConversationService, missionId: strin
 before(async () => { directory = await mkdtemp(join(tmpdir(), 'factory-qa-')); });
 after(async () => { await rm(directory, { recursive: true, force: true }); });
 
-function setup(name: string, executor: QAExecutor) {
+function setup(name: string, executor: QAExecutor, repositoryOverride?: RepositoryOperations) {
   const candidates: string[] = [];
   const repository = { async prepareCandidate(id: string, commitSha: string) {
     candidates.push(commitSha); return { worktreePath: join(directory, id), commitSha };
   }, async removeCandidate() {} } as unknown as RepositoryOperations;
   const service = new ConversationService({ databasePath: join(directory, `${name}.sqlite`), model: 'owner',
-    executor: { async run() { return usage; } }, engineeringRepository: repository, qaExecutor: executor });
+    executor: { async run() { return usage; } }, engineeringRepository: repositoryOverride ?? repository, qaExecutor: executor });
   const conversation = service.createConversation();
   const mission = service.createMission(conversation.id, { title: 'Assessment mission', objective: 'Inspect delivery',
     requirements: ['Preserve history'], acceptance_criteria: ['Evidence is recorded'], status: 'ready' });
@@ -61,7 +65,8 @@ function assessor(onCall: (mission: Mission, commit: string, history: QAAssessme
       disposition: 'resolved' as const, evidence: 'Rechecked the cited code at this candidate commit; the defect is absent.' })));
     return { readiness: 'ready_with_findings' as const, summary: 'Coverage reviewed independently',
       findings: [{ id: `finding-${candidate.commitSha[0]}`, severity: 'high' as const, title: 'Evidence gap',
-        evidence: 'The required history behavior lacks an integration assertion.', requirement: 'Preserve history' }], dispositions: disposition };
+        evidence: 'The required history behavior lacks an integration assertion.', requirement: 'Preserve history' }],
+      criterion_evidence: criterionEvidence(mission), dispositions: disposition };
   } };
 }
 
@@ -172,7 +177,7 @@ test('a queued reassessment for a busy mission does not block another mission', 
     onUsage(usage);
     if (candidate.commitSha === nextCommit) { reassessmentStarted(); await blocked; }
     if (candidate.commitSha === 'd'.repeat(40)) otherMissionStarted();
-    return { readiness: 'ready', summary: 'Independently assessed', findings: [], dispositions: history.flatMap(({ findings }) =>
+    return { readiness: 'ready', summary: 'Independently assessed', findings: [], criterion_evidence: criterionEvidence(_mission), dispositions: history.flatMap(({ findings }) =>
       findings.map(({ id }) => ({ finding_id: id, disposition: 'outstanding' as const, evidence: 'Rechecked and still present.' }))) };
   } };
   const { service, mission } = setup('qa-scheduler', executor);
@@ -208,7 +213,7 @@ test('failed same-commit QA can be independently recommissioned without losing p
       throw new Error('temporary QA interruption');
     }
     onVerification([{ argv: ['npm', 'test'], command: 'npm test', exit_code: 0, summary: 'Independent tests passed on retry' }]);
-    return { readiness: 'ready', summary: 'Recovered assessment independently verified', findings: [], dispositions: [] };
+    return { readiness: 'ready', summary: 'Recovered assessment independently verified', findings: [], criterion_evidence: criterionEvidence(_mission), dispositions: [] };
   } };
   const { service, mission } = setup('qa-same-commit-recovery', executor);
   try {
@@ -256,7 +261,7 @@ test('a persisted interrupted QA attempt is recovered and can be retried on the 
   const executor: QAExecutor = { model: 'qa-restart', async run(_mission, _candidate, _history, _progress, onUsage, onVerification) {
     onUsage(usage);
     onVerification([{ argv: ['npm', 'test'], command: 'npm test', exit_code: 0, summary: 'Recovered assessment passed' }]);
-    return { readiness: 'ready', summary: 'Fresh independent post-restart assessment', findings: [], dispositions: [] };
+    return { readiness: 'ready', summary: 'Fresh independent post-restart assessment', findings: [], criterion_evidence: criterionEvidence(_mission), dispositions: [] };
   } };
   const repository = { async prepareCandidate(id: string, commitSha: string) {
     return { worktreePath: join(directory, id), commitSha };
@@ -288,7 +293,7 @@ test('duplicate active QA assessments for the same candidate commit are rejected
     onUsage(usage);
     onVerification([{ argv: ['npm', 'test'], command: 'npm test', exit_code: 0, summary: 'Tests passed' }]);
     await blocked;
-    return { readiness: 'ready', summary: 'Assessed', findings: [], dispositions: [] };
+    return { readiness: 'ready', summary: 'Assessed', findings: [], criterion_evidence: criterionEvidence(_mission), dispositions: [] };
   } };
   const { service, mission } = setup('qa-duplicate-active', executor);
   try {
@@ -319,10 +324,40 @@ test('QA preparation or execution failures persist failure progress and partial 
   } finally { await service.close(); }
 });
 
+test('shutdown during candidate preparation cannot revive a failed assessment or start the assessor', async () => {
+  let release!: () => void;
+  let signalPreparing!: () => void;
+  const preparing = new Promise<void>((resolve) => { signalPreparing = resolve; });
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  let executorCalls = 0, removals = 0;
+  const repository = { async prepareCandidate(id: string, commitSha: string) {
+    signalPreparing(); await pending; return { worktreePath: join(directory, id), commitSha };
+  }, async removeCandidate() { removals++; } } as unknown as RepositoryOperations;
+  const executor: QAExecutor = { async run(_mission) {
+    executorCalls++;
+    return { readiness: 'ready', summary: 'should not run', findings: [], criterion_evidence: criterionEvidence(_mission), dispositions: [] };
+  } };
+  const { service, mission } = setup('qa-shutdown-preparation-race', executor, repository);
+  service.commissionQA(mission.id, firstCommit);
+  try {
+    await preparing;
+    const closing = service.close();
+    assert.equal(service.getQAAssessments(mission.id)[0].status, 'failed');
+    release();
+    await closing;
+    assert.equal(executorCalls, 0);
+    assert.equal(removals, 1, 'candidate cleanup waits for preparation to finish');
+    const reopened = new ConversationService({ databasePath: join(directory, 'qa-shutdown-preparation-race.sqlite'), model: 'owner',
+      executor: { async run() { return usage; } } });
+    try { assert.equal(reopened.getQAAssessments(mission.id)[0].status, 'failed'); }
+    finally { await reopened.close(); }
+  } finally { release(); await service.close(); }
+});
+
 test('QA cannot record a ready assessment without independently verified candidate checks', async () => {
   const executor: QAExecutor = { model: 'qa', async run(_mission, _candidate, _history, _progress, onUsage) {
     onUsage(usage);
-    return { readiness: 'ready', summary: 'Candidate appears complete', findings: [], dispositions: [] };
+    return { readiness: 'ready', summary: 'Candidate appears complete', findings: [], criterion_evidence: criterionEvidence(_mission), dispositions: [] };
   } };
   const { service, mission } = setup('qa-no-verification', executor);
   try {
@@ -343,7 +378,7 @@ test('QA cannot claim readiness when the independently recorded candidate check 
   const executor: QAExecutor = { model: 'qa', async run(_mission, _candidate, _history, _progress, onUsage, onVerification) {
     onUsage(usage);
     onVerification([{ argv: ['npm', 'test'], command: 'npm test', exit_code: 1, summary: 'Test suite failed' }]);
-    return { readiness: 'ready_with_findings', summary: 'Reviewed candidate', findings: [], dispositions: [] };
+    return { readiness: 'ready_with_findings', summary: 'Reviewed candidate', findings: [], criterion_evidence: criterionEvidence(_mission), dispositions: [] };
   } };
   const { service, mission } = setup('qa-failed-verification', executor);
   try {
@@ -356,6 +391,26 @@ test('QA cannot claim readiness when the independently recorded candidate check 
   } finally { await service.close(); }
 });
 
+test('an unrelated passing verification command cannot substitute for mission-linked evidence', async () => {
+  const executor: QAExecutor = { async run(_mission, _candidate, _history, _progress, onUsage, onVerification) {
+    onUsage(usage);
+    onVerification([{ argv: ['npm', 'test:unrelated-fixture'], command: 'npm test:unrelated-fixture', exit_code: 0,
+      summary: 'Unrelated fixture passed' }]);
+    return { readiness: 'ready', summary: 'An unrelated command passed', findings: [], criterion_evidence: [], dispositions: [] };
+  } };
+  const { service, mission } = setup('qa-unrelated-pass', executor);
+  try {
+    service.commissionQA(mission.id, firstCommit);
+    const [assessment] = await waitFor(service, mission.id, 1);
+    assert.equal(assessment.verification[0].exit_code, 0);
+    assert.equal(assessment.readiness, 'not_ready');
+    assert.equal(assessment.findings[0].title, 'Mission criteria lack independent evidence');
+    assert.match(assessment.findings[0].evidence, /Inspect delivery/);
+    assert.match(assessment.findings[0].evidence, /Preserve history/);
+    assert.deepEqual(assessment.criterion_evidence, []);
+  } finally { await service.close(); }
+});
+
 test('a truncated QA snapshot blocks readiness even when a candidate check passes', async () => {
   const executor: QAExecutor = { model: 'qa', async run(_mission, _candidate, _history, _progress, onUsage, onVerification) {
     onUsage(usage);
@@ -363,7 +418,7 @@ test('a truncated QA snapshot blocks readiness even when a candidate check passe
       { command: 'QA candidate snapshot', exit_code: 1, summary: 'large.ts was omitted from the bounded candidate snapshot' },
       { argv: ['npm', 'test'], command: 'npm test', exit_code: 0, summary: 'Tests passed on the partial snapshot' },
     ]);
-    return { readiness: 'ready', summary: 'Candidate checks passed', findings: [], dispositions: [] };
+    return { readiness: 'ready', summary: 'Candidate checks passed', findings: [], criterion_evidence: criterionEvidence(_mission), dispositions: [] };
   } };
   const { service, mission } = setup('qa-incomplete-snapshot', executor);
   try {
@@ -385,7 +440,7 @@ test('failed isolated dependency setup blocks readiness despite a later passing 
         summary: 'network unavailable while provisioning dependencies' },
       { argv: ['npm', 'test'], command: 'npm test', exit_code: 0, summary: 'The command exited successfully without installed dependencies' },
     ]);
-    return { readiness: 'ready', summary: 'Candidate reviewed', findings: [], dispositions: [] };
+    return { readiness: 'ready', summary: 'Candidate reviewed', findings: [], criterion_evidence: criterionEvidence(_mission), dispositions: [] };
   } };
   const { service, mission } = setup('qa-failed-dependency-setup', executor);
   try {
@@ -405,7 +460,7 @@ test('QA dependency setup evidence alone does not establish candidate readiness'
   const executor: QAExecutor = { model: 'qa', async run(_mission, _candidate, _history, _progress, onUsage, onVerification) {
     onUsage(usage);
     onVerification([{ argv: ['npm', 'ci', '--ignore-scripts'], command: 'npm ci --ignore-scripts', exit_code: 0, summary: 'Dependencies installed' }]);
-    return { readiness: 'ready', summary: 'Candidate inspected', findings: [], dispositions: [] };
+    return { readiness: 'ready', summary: 'Candidate inspected', findings: [], criterion_evidence: criterionEvidence(_mission), dispositions: [] };
   } };
   const { service, mission } = setup('qa-setup-only', executor);
   try {
@@ -421,7 +476,7 @@ test('only a new independent assessment can disposition previous findings', asyn
   const duplicateDisposition: QAExecutor = { model: 'qa', async run(_mission, _candidate, history, _progress, onUsage) {
     onUsage(usage);
     const findingId = history[0].findings[0].id;
-    return { readiness: 'not_ready', summary: 'Conflicting disposition records', findings: [], dispositions: [
+    return { readiness: 'not_ready', summary: 'Conflicting disposition records', findings: [], criterion_evidence: criterionEvidence(_mission), dispositions: [
       { finding_id: findingId, disposition: 'resolved', evidence: 'Evidence A' },
       { finding_id: findingId, disposition: 'outstanding', evidence: 'Evidence B' },
     ] };
@@ -549,6 +604,29 @@ test('QA verification commands share one cumulative timeout budget across attemp
   assert.equal(invocations, 2, 'commands after the shared budget is exhausted must not execute');
 });
 
+test('dependency setup can populate a private cache while candidate checks remain offline and read-only', async () => {
+  const candidate = join(directory, 'qa-cache-candidate');
+  await mkdir(candidate, { recursive: true });
+  await writeFile(join(candidate, 'package.json'), JSON.stringify({ name: 'cache-fixture', version: '1.0.0' }));
+  await writeFile(join(candidate, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: {} }));
+  const cache = await mkdtemp(join(directory, 'qa-cache-'));
+  const calls: { argv: string[]; network?: boolean; npmCachePath?: string; npmCacheReadOnly?: boolean }[] = [];
+  const runner = async (argv: string[], options: { network?: boolean; npmCachePath?: string; npmCacheReadOnly?: boolean }) => {
+    calls.push({ argv, ...options });
+    return { exitCode: 0, stdout: '', stderr: '' };
+  };
+  try {
+    await runFreshVerificationCheck(candidate, ['npm', 'test'], new AbortController().signal, () => {}, () => {}, () => {}, runner as never, cache);
+    assert.deepEqual(calls.map(({ network, npmCachePath, npmCacheReadOnly }) => ({ network, npmCachePath, npmCacheReadOnly })), [
+      { network: true, npmCachePath: cache, npmCacheReadOnly: false },
+      { network: false, npmCachePath: cache, npmCacheReadOnly: true },
+    ]);
+  } finally {
+    await rm(candidate, { recursive: true, force: true });
+    await rm(cache, { recursive: true, force: true });
+  }
+});
+
 test('candidate verification commands explicitly disable network egress', async () => {
   let options: { cwd: string; timeoutMs: number; network?: boolean } | undefined;
   const runner = async (_argv: string[], received: { cwd: string; timeoutMs: number; network?: boolean }) => {
@@ -556,7 +634,8 @@ test('candidate verification commands explicitly disable network egress', async 
     return { exitCode: 0, stdout: '', stderr: '' };
   };
   await runQACommand(['npm', 'test'], '/candidate', undefined, runner as never);
-  assert.deepEqual(options, { cwd: '/candidate', timeoutMs: 120_000, signal: undefined, network: false });
+  assert.deepEqual(options, { cwd: '/candidate', timeoutMs: 120_000, signal: undefined, network: false,
+    npmCachePath: undefined, npmCacheReadOnly: false });
 });
 
 test('isolated QA dependencies are installed from committed lockfiles and failures are recorded', async () => {
@@ -577,7 +656,7 @@ test('isolated QA dependencies are installed from committed lockfiles and failur
   await provisionVerificationDependencies(root, (items) => evidence.push(items), (message) => progress.push(message), runner as never);
   assert.deepEqual(calls.map(({ argv }) => argv), [['npm', 'ci', '--ignore-scripts'], ['npm', 'ci', '--ignore-scripts']]);
   assert.deepEqual(calls.map(({ cwd }) => cwd), [root, backend]);
-  assert.deepEqual(calls.map(({ network }) => network), [false, false]);
+  assert.deepEqual(calls.map(({ network }) => network), [true, true], 'only the isolated dependency setup phase can use egress');
   assert.deepEqual(evidence.at(-1)?.map(({ exit_code }) => exit_code), [0, 0]);
   assert.equal(progress.length, 2);
   const setupEvidence: { command: string; exit_code: number; summary: string }[][] = [];

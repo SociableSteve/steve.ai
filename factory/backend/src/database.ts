@@ -236,6 +236,7 @@ export class FactoryDatabase {
         mission_json TEXT NOT NULL DEFAULT '{}', is_initial INTEGER NOT NULL DEFAULT 0 CHECK(is_initial IN (0,1)),
         target_commit TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('queued','preparing','assessing','completed','failed')),
         readiness TEXT, summary TEXT NOT NULL DEFAULT '', findings_json TEXT NOT NULL DEFAULT '[]',
+        criteria_evidence_json TEXT NOT NULL DEFAULT '[]',
         dispositions_json TEXT NOT NULL DEFAULT '[]', progress_json TEXT NOT NULL DEFAULT '[]',
         verification_json TEXT NOT NULL DEFAULT '[]', usage_json TEXT NOT NULL DEFAULT '{}', model TEXT, error TEXT,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL, started_at TEXT, completed_at TEXT
@@ -250,6 +251,11 @@ export class FactoryDatabase {
     }
     try {
       this.connection.exec('ALTER TABLE qa_assessments ADD COLUMN is_initial INTEGER NOT NULL DEFAULT 0 CHECK(is_initial IN (0,1))');
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes('duplicate column name')) throw error;
+    }
+    try {
+      this.connection.exec("ALTER TABLE qa_assessments ADD COLUMN criteria_evidence_json TEXT NOT NULL DEFAULT '[]'");
     } catch (error) {
       if (!(error instanceof Error) || !error.message.includes('duplicate column name')) throw error;
     }

@@ -10,7 +10,7 @@ import { defaultTimeoutMs, runCommand } from './command.ts';
 import { assertVerificationArgv, verificationEvidence } from './engineering.ts';
 import type { VerificationEvidence } from './engineering.ts';
 import type { AgentUsage } from './agent.ts';
-import type { Mission, QAAssessment, QAFinding, QAFindingDisposition } from './missions.ts';
+import type { Mission, QAAssessment, QACriterionEvidence, QAFinding, QAFindingDisposition } from './missions.ts';
 
 export type QACandidate = { worktreePath: string; commitSha: string };
 
@@ -123,7 +123,8 @@ export async function withVerificationWorkspace<T>(candidateRoot: string, execut
 }
 
 export async function provisionVerificationDependencies(root: string, onVerification: (evidence: VerificationEvidence[]) => void,
-  onProgress: (message: string) => void, commandRunner: typeof runCommand = runCommand, signal?: AbortSignal) {
+  onProgress: (message: string) => void, commandRunner: typeof runCommand = runCommand, signal?: AbortSignal,
+  npmCachePath?: string) {
   const evidenceItems: VerificationEvidence[] = [];
   const canonicalRoot = await realpath(root);
   for (const relativeRoot of ['.', 'factory/backend', 'factory/frontend']) {
@@ -152,7 +153,10 @@ export async function provisionVerificationDependencies(root: string, onVerifica
     const setupArgv = ['npm', 'ci', '--ignore-scripts'];
     let setup: Awaited<ReturnType<typeof runCommand>>;
     try {
-      setup = await commandRunner(setupArgv, { cwd: packageRoot, timeoutMs: 600_000, signal, network: false });
+      // Lockfile/integrity-checked dependency acquisition is isolated from
+      // candidate checks; candidate lifecycle scripts are disabled.
+      setup = await commandRunner(setupArgv, { cwd: packageRoot, timeoutMs: 600_000, signal, network: true,
+        npmCachePath, npmCacheReadOnly: false });
     } catch (error) {
       // Installation is only a prerequisite for some checks, not for an
       // independent source assessment. Preserve cancellation, but report
@@ -195,8 +199,10 @@ export function createBudgetedQACommandRunner(commandRunner: typeof runCommand =
 }
 
 /** Candidate-controlled checks must not be able to contact external services. */
-export function runQACommand(argv: string[], cwd: string, signal?: AbortSignal, commandRunner: typeof runCommand = runCommand) {
-  return commandRunner(argv, { cwd, timeoutMs: defaultTimeoutMs, signal, network: false });
+export function runQACommand(argv: string[], cwd: string, signal?: AbortSignal, commandRunner: typeof runCommand = runCommand,
+  npmCachePath?: string) {
+  return commandRunner(argv, { cwd, timeoutMs: defaultTimeoutMs, signal, network: false,
+    npmCachePath, npmCacheReadOnly: Boolean(npmCachePath) });
 }
 
 /** Run one check in a disposable copy of the commissioned candidate. A check may
@@ -205,10 +211,10 @@ export function runQACommand(argv: string[], cwd: string, signal?: AbortSignal, 
 export async function runFreshVerificationCheck(candidateRoot: string, argv: string[], signal: AbortSignal,
   onSetupEvidence: (evidence: VerificationEvidence[]) => void, onProgress: (message: string) => void,
   onUnverifiedFiles: (files: string[], total: number, reason?: string) => void,
-  commandRunner: typeof runCommand = runCommand) {
+  commandRunner: typeof runCommand = runCommand, npmCachePath?: string) {
   return withVerificationWorkspace(candidateRoot, async (workspace) => {
-    await provisionVerificationDependencies(workspace, onSetupEvidence, onProgress, commandRunner, signal);
-    return runQACommand(argv, workspace, signal, commandRunner);
+    await provisionVerificationDependencies(workspace, onSetupEvidence, onProgress, commandRunner, signal, npmCachePath);
+    return runQACommand(argv, workspace, signal, commandRunner, npmCachePath);
   }, onUnverifiedFiles);
 }
 
@@ -216,7 +222,7 @@ export type QAExecutor = { readonly model?: string; run(mission: Mission, candid
   previous: QAAssessment[], onProgress: (message: string) => void, onUsage: (usage: AgentUsage) => void,
   onVerification: (evidence: VerificationEvidence[]) => void, signal: AbortSignal): Promise<{
     readiness: 'ready' | 'ready_with_findings' | 'not_ready'; summary: string; findings: QAFinding[];
-    dispositions: QAFindingDisposition[];
+    dispositions: QAFindingDisposition[]; criterion_evidence: QACriterionEvidence[];
   }> };
 
 function safePath(root: string, input: string) {
@@ -272,9 +278,11 @@ export class OpenAIQAExecutor implements QAExecutor {
   async run(mission: Mission, candidate: QACandidate, previous: QAAssessment[], onProgress: (message: string) => void,
     onUsage: (usage: AgentUsage) => void, onVerification: (evidence: VerificationEvidence[]) => void, signal: AbortSignal) {
     const root = resolve(candidate.worktreePath), verifications: VerificationEvidence[] = [];
+    const npmCachePath = await mkdtemp(join(tmpdir(), 'factory-qa-npm-cache-'));
     const commandRunner = createBudgetedQACommandRunner();
     const consumeVerificationAttempt = createQAVerificationAttemptBudget();
-    let resultValue: { readiness: 'ready' | 'ready_with_findings' | 'not_ready'; summary: string; findings: QAFinding[]; dispositions: QAFindingDisposition[] } | undefined;
+    let resultValue: { readiness: 'ready' | 'ready_with_findings' | 'not_ready'; summary: string; findings: QAFinding[];
+      dispositions: QAFindingDisposition[]; criterion_evidence: QACriterionEvidence[] } | undefined;
     const readFile = tool({ name: 'read_candidate_file', description: 'Read UTF-8 source or project guidance from the specified candidate commit. No write access is available.',
       parameters: z.object({ path: z.string() }), execute: async ({ path }) => {
         return readCandidateFile(root, path);
@@ -303,7 +311,7 @@ export class OpenAIQAExecutor implements QAExecutor {
             onVerification([...verifications]);
           }
           onProgress(message);
-        }, commandRunner);
+        }, commandRunner, npmCachePath);
         const evidence = verificationEvidence(argv, output); verifications.push(evidence); onVerification([...verifications]);
         onProgress(`Independent verification ${evidence.exit_code === 0 ? 'passed' : 'failed'}: ${evidence.command}`);
         return JSON.stringify(evidence);
@@ -313,18 +321,20 @@ export class OpenAIQAExecutor implements QAExecutor {
     const record = tool({ name: 'record_qa_assessment', description: 'Persist your completed independent readiness assessment and evidence-based findings. This only records QA; it cannot modify engineering, accept, merge, or deploy.',
       parameters: z.object({ readiness: z.enum(['ready', 'ready_with_findings', 'not_ready']), summary: z.string().min(1).max(4000),
         findings: z.array(z.object({ severity: z.enum(['critical','high','medium','low','info']), title: z.string().min(1), evidence: z.string().min(1), requirement: z.string().optional() })),
-        dispositions: z.array(z.object({ finding_id: z.string(), disposition: z.enum(['resolved','outstanding','superseded']), evidence: z.string().min(1) })) }),
+        dispositions: z.array(z.object({ finding_id: z.string(), disposition: z.enum(['resolved','outstanding','superseded']), evidence: z.string().min(1) })),
+        criterion_evidence: z.array(z.object({ criterion: z.string().min(1), evidence: z.string().min(1) })) }),
       execute: async (value) => {
         if (value.dispositions.some(({ finding_id }) => !previous.some(({ findings }) => findings.some((finding) => finding.id === finding_id))))
           throw new Error('Disposition must refer to a finding from an earlier independent assessment');
         resultValue = { readiness: value.readiness, summary: value.summary,
-          findings: value.findings.map((finding) => ({ ...finding, id: randomUUID() })), dispositions: value.dispositions };
+          findings: value.findings.map((finding) => ({ ...finding, id: randomUUID() })), dispositions: value.dispositions,
+          criterion_evidence: value.criterion_evidence };
         return 'QA assessment recorded';
       } });
     const prior = previous.flatMap((assessment) => assessment.findings.map((finding) => ({ assessment_id: assessment.assessment_id,
       target_commit: assessment.target_commit, ...finding })));
     const agent = new Agent({ name: 'Independent Quality Assurance Agent', model: this.model, tools: [readFile, verify, progress, record],
-      instructions: `You are an independent Quality Assurance assessor, not an engineering agent. You receive a fresh context and inspect only the supplied immutable candidate commit. You have read-only file access and verification commands; do not edit files, perform engineering remediation, mark findings resolved without evaluating the new candidate, merge, deploy, or accept the mission. Assess every original requirement and acceptance criterion, and appropriate engineering quality. Distinguish direct verified evidence (including command exit codes) from claims or unverified aspects. Run relevant project checks where feasible, recording each check. Checks and dependency setup run with network egress disabled; if a check depends on network or cannot run without fetching dependencies, treat it as unverified and explain why rather than attempting network access. Findings must be specific and supported by evidence; severity must be calibrated. Readiness means assurance only, never authorization to merge/deploy/accept. Record the assessment exactly once using record_qa_assessment. For every earlier finding below, explicitly report resolved, outstanding, or superseded based on inspected evidence; resolved requires evidence the defect is fixed, superseded requires evidence the concern is no longer applicable. Do not omit prior findings.
+      instructions: `You are an independent Quality Assurance assessor, not an engineering agent. You receive a fresh context and inspect only the supplied immutable candidate commit. You have read-only file access and verification commands; do not edit files, perform engineering remediation, mark findings resolved without evaluating the new candidate, merge, deploy, or accept the mission. Assess every original requirement and acceptance criterion, and appropriate engineering quality. Distinguish direct verified evidence (including command exit codes) from claims or unverified aspects. Run relevant project checks where feasible, recording each check. Dependency installation is a separate, sandboxed lockfile-verified setup phase with scripts disabled and a private per-assessment npm cache; candidate checks run with network egress disabled. Findings must be specific and supported by evidence; severity must be calibrated. Readiness means assurance only, never authorization to merge/deploy/accept. In criterion_evidence, provide exactly one evidence-based explanation for the objective and every requirement and acceptance criterion, citing relevant inspected files or verification results; an unrelated passing command is not evidence for a criterion. Record the assessment exactly once using record_qa_assessment. For every earlier finding below, explicitly report resolved, outstanding, or superseded based on inspected evidence; resolved requires evidence the defect is fixed, superseded requires evidence the concern is no longer applicable. Do not omit prior findings.
 
 Original mission title: ${mission.title}
 Objective: ${mission.objective}
@@ -336,7 +346,11 @@ Earlier QA findings requiring reassessment:\n${JSON.stringify(prior)}
 Do not treat engineering claims as QA evidence. A passing test does not by itself establish complete mission coverage. If a check cannot be run, explain why and treat it as unverified.` });
     const started = performance.now(), runner = new Runner({ tracingDisabled: true, modelSettings: { preserveRawUsage: true, parallelToolCalls: false } });
     let response;
-    response = await runner.run(agent, `Independently assess commit ${candidate.commitSha}. Begin by inspecting repository instructions and build/test configuration, then inspect implementation against the mission and run suitable checks. Each verification check is provisioned and run in a fresh copy of the candidate, so mutations from one check cannot affect another. Dependency setup evidence is recorded alongside the check, and all verification subprocesses share one bounded per-assessment time budget, and the number of independent checks is capped. Snapshot omissions are recorded as an independent readiness blocker and must be reported as unverified. A failed isolated setup is evidence that dependent checks are unverified, not a reason to stop this assessment; continue inspecting the source and report any checks that cannot run.`, { signal, maxTurns: this.maxTurns });
+    try {
+      response = await runner.run(agent, `Independently assess commit ${candidate.commitSha}. Begin by inspecting repository instructions and build/test configuration, then inspect implementation against the mission and run suitable checks. Each verification check is provisioned and run in a fresh copy of the candidate, so mutations from one check cannot affect another. Dependency setup uses a private cache populated in an isolated setup phase with candidate lifecycle scripts disabled; candidate checks run in a fresh offline sandbox. All verification subprocesses share one bounded per-assessment time budget, and the number of independent checks is capped. Snapshot omissions are recorded as an independent readiness blocker and must be reported as unverified. A failed isolated setup is evidence that dependent checks are unverified, not a reason to stop this assessment; continue inspecting the source and report any checks that cannot run.`, { signal, maxTurns: this.maxTurns });
+    } finally {
+      await rm(npmCachePath, { recursive: true, force: true });
+    }
     const final = response.runContext.usage;
     const usage: AgentUsage = { requests: final.requests, input_tokens: final.inputTokens,
       cached_input_tokens: final.inputTokensDetails.reduce((n, d) => n + (typeof d.cachedTokens === 'number' ? d.cachedTokens : 0), 0), output_tokens: final.outputTokens,
