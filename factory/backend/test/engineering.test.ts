@@ -207,7 +207,7 @@ test('Product Owner deterministically commissions only actionable missions witho
   try {
     const draft = readyMission(service, 'Draft');
     service.refineMission(draft.id, { status: 'draft' });
-    const tools = createProductOwnerTools(service, draft.conversation_id);
+    const tools = createProductOwnerTools(service, draft.conversation_id, 'engineering-test-turn');
     const commission = tools.find(({ name }) => name === 'commission_mission')!;
     assert.equal(await commission.invoke({} as never, JSON.stringify({ mission_id: draft.id })), 'An error occurred while running the tool.');
     assert.equal(service.getEngineeringExecution(draft.id), null);
@@ -450,7 +450,7 @@ test('Product Owner can repeatedly recover failed PR remediation without losing 
     const initial = await waitFor(service, mission.id, ['completed']);
     assert.equal(initial.pull_request_number, 42);
 
-    const tools = createProductOwnerTools(service, mission.conversation_id);
+    const tools = createProductOwnerTools(service, mission.conversation_id, 'engineering-commission-turn');
     const remediate = tools.find(({ name }) => name === 'remediate_mission')!;
     const invoke = () => remediate.invoke({} as never, JSON.stringify({ mission_id: mission.id }));
     const firstRetry = await invoke() as unknown as { execution_id: string; status: string };

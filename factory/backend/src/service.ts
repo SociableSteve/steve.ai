@@ -945,7 +945,7 @@ export class ConversationService implements MissionOperations {
         "SELECT role, content FROM messages WHERE conversation_id=? AND turn_id=? AND role='user' ORDER BY rowid",
       ).all(conversationId, turnId) as ChatMessage[];
 
-      const context: AgentExecutionContext = { conversationId, missions: this };
+      const context: AgentExecutionContext = { conversationId, userTurnId: turnId, userMessage: current.find(({ role }) => role === 'user')?.content ?? '', missions: this };
       const usage = await this.executor.run([...history, ...current], (delta) => {
         if (!delta || signal.aborted || this.databaseClosed) return;
         const state = this.database.connection.prepare('SELECT status FROM turns WHERE id=?').get(turnId) as { status: TurnStatus } | undefined;

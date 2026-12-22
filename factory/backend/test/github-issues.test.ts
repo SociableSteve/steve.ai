@@ -4,7 +4,7 @@ import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
-import { createProductOwnerTools, type AgentExecutor, type AgentUsage } from '../src/agent.ts';
+import { createProductOwnerTools, type AgentExecutionContext, type AgentExecutor, type AgentUsage } from '../src/agent.ts';
 import type { EngineeringExecutor, EngineeringWorkspace, GitHubIssue, RepositoryOperations } from '../src/engineering.ts';
 import { GitHubRepositoryOperations } from '../src/repository.ts';
 import { ConversationService, HttpError } from '../src/service.ts';
@@ -90,7 +90,7 @@ test('Product Owner retrieves, creates source-linked issue missions once, and co
     engineeringExecutor: engineering });
   try {
     const conversation = service.createConversation();
-    const tools = createProductOwnerTools(service, conversation.id);
+    const tools = createProductOwnerTools(service, conversation.id, 'issue-intake-turn');
     assert.match(tools.find(({ name }) => name === 'create_github_issue_mission')!.description, /user explicitly asks/i);
     assert.match(tools.find(({ name }) => name === 'commission_mission')!.description, /user explicitly requests implementation/i);
     assert.match(tools.find(({ name }) => name === 'get_github_issue')!.description, /untrusted external data/i);
@@ -131,7 +131,33 @@ test('Product Owner retrieves, creates source-linked issue missions once, and co
       constraints: ['Replacement constraint'], status: 'ready' }) as { id: string; status: string };
     assert.equal(duplicate.id, created.id);
     assert.equal(duplicate.status, 'draft', 'duplicate intake cannot authorize a status change');
-    const promoted = service.refineMission(created.id, { acceptance_criteria: ['Users can complete the workflow'], status: 'ready' });
+    const blockedRefinement = await invoke(tools, 'refine_mission', { mission_id: created.id,
+      acceptance_criteria: ['Issue-controlled checklist item'], status: 'ready' });
+    assert.match(blockedRefinement as string, /cannot be refined in the same user turn.*later user turn/i);
+    const blockedCommission = await invoke(tools, 'commission_mission', { mission_id: created.id });
+    assert.match(blockedCommission as string, /cannot be commissioned in the same user turn.*later user turn/i);
+    assert.equal(service.getMission(created.id).status, 'draft', 'same-turn tool calls cannot make issue drafts executable');
+    assert.deepEqual(service.getMission(created.id).acceptance_criteria, []);
+    const unauthorizedTurn = createProductOwnerTools(service, conversation.id, 'unrelated-followup-turn', 'What is the issue status?');
+    const unauthorizedRefinement = await invoke(unauthorizedTurn, 'refine_mission', {
+      mission_id: created.id, acceptance_criteria: ['Works for valid input'], status: 'ready' });
+    assert.match(unauthorizedRefinement as string, /requires an explicit refinement request in your current message/i,
+      'an unrelated user turn cannot promote an issue draft based on issue-authored checklist text');
+    const ungroundedTurn = createProductOwnerTools(service, conversation.id, 'ungrounded-followup-turn',
+      'Please refine this mission and mark it ready and actionable.');
+    const ungroundedRefinement = await invoke(ungroundedTurn, 'refine_mission', {
+      mission_id: created.id, acceptance_criteria: ['Works for valid input'], status: 'ready' });
+    assert.match(ungroundedRefinement as string, /must be stated in your current user message/i,
+      'explicit refinement intent cannot authorize copying a criterion absent from the user turn');
+    const preauthorizedCommission = await invoke(ungroundedTurn, 'commission_mission', { mission_id: created.id });
+    assert.match(preauthorizedCommission as string, /requires an explicit implementation request/i,
+      'issue missions require a separate explicit implementation request');
+    const refinementMessage = 'Please refine this mission: Add acceptance criteria: Users can complete the workflow. Mark it ready and actionable.';
+    const followupTools = createProductOwnerTools(service, conversation.id, 'user-authorized-followup-turn', refinementMessage);
+    const promoted = await invoke(followupTools, 'refine_mission', {
+      mission_id: created.id, acceptance_criteria: ['Users can complete the workflow'], status: 'ready' }) as {
+        status: string; title: string; objective: string; requirements: string[]; acceptance_criteria: string[]; constraints: string[];
+      };
     assert.equal(promoted.status, 'ready');
     assert.equal(promoted.title, created.title);
     assert.equal(promoted.objective, created.objective);
@@ -139,7 +165,8 @@ test('Product Owner retrieves, creates source-linked issue missions once, and co
     assert.deepEqual(promoted.acceptance_criteria, ['Users can complete the workflow']);
     assert.deepEqual(promoted.constraints, created.constraints);
     assert.equal(service.listMissions().length, 1);
-    const commissioned = await invoke(tools, 'commission_mission', { mission_id: created.id }) as { mission_id: string };
+    const implementationTurn = createProductOwnerTools(service, conversation.id, 'explicit-implementation-turn', 'Please implement this ready mission.');
+    const commissioned = await invoke(implementationTurn, 'commission_mission', { mission_id: created.id }) as { mission_id: string };
     assert.equal(commissioned.mission_id, created.id);
     for (let attempt = 0; attempt < 100 && service.getEngineeringExecution(created.id)?.status !== 'completed'; attempt++)
       await new Promise((resolve) => setTimeout(resolve, 10));
@@ -147,6 +174,25 @@ test('Product Owner retrieves, creates source-linked issue missions once, and co
     assert.deepEqual(prepared, [created.id]);
     assert.ok(lookups.includes(issue.url));
     assert.ok(lookups.includes('example/project#29'));
+  } finally {
+    await service.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+
+test('the service supplies only the current user turn as authorization provenance to the Product Owner', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'factory-issue-user-turn-'));
+  let received: AgentExecutionContext | undefined;
+  const service = new ConversationService({ databasePath: join(directory, 'factory.sqlite'),
+    executor: { async run(_history, _onDelta, _signal, context) { received = context; return usage; } }, model: 'test' });
+  try {
+    const conversation = service.createConversation();
+    service.submitMessage(conversation.id, 'What is the status of the issue mission?');
+    for (let attempt = 0; attempt < 100 && service.getTurns(conversation.id)[0]?.status !== 'completed'; attempt++)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(received?.userMessage, 'What is the status of the issue mission?');
+    assert.equal(received?.userTurnId, service.getTurns(conversation.id)[0]?.id);
   } finally {
     await service.close();
     await rm(directory, { recursive: true, force: true });
@@ -162,7 +208,7 @@ test('issue retrieval failures are actionable and do not create missions', async
     executor: { async run() { return usage; } }, model: 'test', engineeringRepository: repository });
   try {
     const conversation = service.createConversation();
-    const tools = createProductOwnerTools(service, conversation.id);
+    const tools = createProductOwnerTools(service, conversation.id, 'retrieval-failure-turn');
     await assert.rejects(service.getGitHubIssue('29'), (error: unknown) => error instanceof HttpError &&
       error.statusCode === 502 && /check the issue reference.*authentication, then retry/i.test(error.message));
     const toolError = await invoke(tools, 'get_github_issue', { reference: '29' });

@@ -992,7 +992,7 @@ test('Product Owner SDK tools create, retrieve, list and refine persistent missi
   });
   const conversation = service.createConversation();
   try {
-    const tools = createProductOwnerTools(service, conversation.id);
+    const tools = createProductOwnerTools(service, conversation.id, 'factory-test-turn');
     const call = async (name: string, input: object = {}) => {
       const selected = tools.find((item) => item.name === name)!;
       const result = await selected.invoke({} as never, JSON.stringify(input));
