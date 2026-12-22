@@ -40,6 +40,8 @@
   const request = document.querySelector('#request');
   const outcome = document.querySelector('#outcome');
   const articles = new Map();
+  // These are the terminal statuses defined by the mission lifecycle.
+  const terminalStatuses = new Set(['blocked', 'delivered', 'satisfied', 'answered', 'interrupted']);
   function add(parent, tag, text) {
     const node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;
@@ -91,11 +93,14 @@
     view.title.textContent = mission.brief?.objective ?? mission.messages[0].text;
     view.status.textContent = [mission.status,
       mission.deployment ? 'Deployment ' + mission.deployment.state : ''].filter(Boolean).join(' · ');
-    view.outcome.textContent = mission.answer ?? mission.outcome?.summary ?? mission.events
-      .findLast(event => event.message === 'Reported delivery outcome')?.evidence?.summary ??
-      mission.events.findLast(event => event.message === 'Delivery merged. Deployment outcome recorded separately.')?.message ?? '';
+    const outcomeEvent = mission.events.findLast(event => event.message === 'Reported delivery outcome');
+    const deliveryEvent = mission.events.findLast(event => event.message === 'Delivery merged. Deployment outcome recorded separately.');
+    const recordedResult = outcomeEvent?.evidence?.summary ?? outcomeEvent?.evidence?.outcome?.summary ??
+      outcomeEvent?.evidence?.result?.summary ?? outcomeEvent?.evidence?.outcome ?? outcomeEvent?.evidence?.result;
+    view.outcome.textContent = mission.answer ?? mission.outcome?.summary ??
+      (typeof recordedResult === 'string' ? recordedResult : null) ?? deliveryEvent?.message ?? 'No outcome reported.';
     if (view.details.dataset.initialized !== 'true') {
-      view.details.open = !['delivered', 'satisfied', 'answered'].includes(mission.status);
+      view.details.open = !terminalStatuses.has(mission.status);
       view.details.dataset.initialized = 'true';
     }
     renderResources(view.resources, mission.events);
