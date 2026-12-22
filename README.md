@@ -11,7 +11,6 @@ Pick a GitHub repository with an existing PR workflow and squash merges enabled.
 ```sh
 export FACTORY_REPOSITORY=owner/test-repo
 export FACTORY_CHECKS=test
-export FACTORY_MODEL=gpt-5-mini
 # Supply OPENAI_API_KEY to this process.
 npm start
 ```
@@ -20,7 +19,7 @@ Open [the factory UI](http://127.0.0.1:3000). Describe the outcome in natural la
 
 - `FACTORY_BASE` defaults to `main`. Set `FACTORY_CHECKS` to the comma-separated GitHub check names that must report success before merge.
 - `FACTORY_DATA` defaults to `.factory-v2`. It holds SQLite mission history and the mission checkouts.
-- `FACTORY_PO_MODEL`, `FACTORY_MO_MODEL`, `FACTORY_ENGINEERING_MODEL` and `FACTORY_QA_MODEL` optionally override the default model. Use models that support JSON output and, for Engineering and QA, tool calls.
+- `FACTORY_MODEL` defaults to `gpt-6-luna`. `FACTORY_PO_MODEL`, `FACTORY_MO_MODEL`, `FACTORY_ENGINEERING_MODEL` and `FACTORY_QA_MODEL` optionally override the default model. Use models that support JSON output and, for Engineering and QA, tool calls.
 - `FACTORY_AGENT_TURNS` and `FACTORY_COMPLETION_TOKENS` bound tool-enabled model turns and completion tokens per turn.
 - `FACTORY_DEPLOYMENT_ENVIRONMENT` optionally names a GitHub deployment environment to observe for the merge commit. An unconfigured or unconfirmed deployment is reported separately from the merge.
 - `PORT` defaults to `3000`. The UI listens on loopback for the local operator.

@@ -55,17 +55,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const env = process.env;
   const repository = env.FACTORY_REPOSITORY;
   const base = env.FACTORY_BASE || 'main';
+  const model = env.FACTORY_MODEL || 'gpt-6-luna';
   const checks = (env.FACTORY_CHECKS || '').split(',').map(item => item.trim()).filter(Boolean);
   const maxTurns = Number(env.FACTORY_AGENT_TURNS ?? 20);
   const maxCompletionTokens = Number(env.FACTORY_COMPLETION_TOKENS ?? 4000);
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository ?? '') || repository.split('/').some(part =>
     ['.', '..'].includes(part)) || !/^[\w][\w./-]*$/.test(base) || !checks.length ||
-    !env.OPENAI_API_KEY || !env.FACTORY_MODEL ||
+    !env.OPENAI_API_KEY ||
     ![maxTurns, maxCompletionTokens].every(value => Number.isSafeInteger(value) && value > 0)) {
-    throw new Error('Set FACTORY_REPOSITORY (owner/repo), FACTORY_CHECKS (comma-separated names), FACTORY_MODEL and OPENAI_API_KEY. Agent limits must be positive integers.');
+    throw new Error('Set FACTORY_REPOSITORY (owner/repo), FACTORY_CHECKS (comma-separated names) and OPENAI_API_KEY. Agent limits must be positive integers.');
   }
   const agent = createAgents({
-    apiKey: env.OPENAI_API_KEY, model: env.FACTORY_MODEL, maxTurns, maxCompletionTokens,
+    apiKey: env.OPENAI_API_KEY, model, maxTurns, maxCompletionTokens,
     models: {
       'Product Owner': env.FACTORY_PO_MODEL, 'Mission Owner': env.FACTORY_MO_MODEL,
       Engineering: env.FACTORY_ENGINEERING_MODEL, QA: env.FACTORY_QA_MODEL
