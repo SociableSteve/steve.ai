@@ -18,7 +18,7 @@ async function waitFor(factory, id, statuses) {
   assert.fail(JSON.stringify(factory.list()));
 }
 
-async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false } = {}) {
+async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false, interruptEngineering = false, extraAssessments = 0, maxModelCalls, maxRunMs, slowBriefing = false, lostMergeResponse = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
   const remote = join(root, 'remote');
@@ -33,10 +33,13 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
   const qaDirectories = [];
   const data = join(root, 'factory');
   const repository = 'owner/test';
-  const factory = createFactory({
-    data, repository, base: 'main',
-    agent: async (role, instructions, input, { directory, readOnly, record }) => {
+  let mergedCandidate;
+  const options = {
+    data, repository, base: 'main', maxModelCalls, maxRunMs,
+    agent: async (role, instructions, input, { directory, readOnly, record, beforeModel, signal }) => {
+      beforeModel();
       calls.push(role);
+      if (slowBriefing) await delay(10_000, undefined, { signal });
       record('Model response', { usage: { total_tokens: 10 } });
       if (role === 'Product Owner' && input.commit) {
         assert.equal(readOnly, true);
@@ -57,6 +60,13 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
       }
       if (role === 'Product Owner') return { accepted: true, reason: 'Pod evidence supports the brief.' };
       if (role === 'Mission Owner' && input.previousAction) {
+        if (input.previousAction === 'resume' && input.recovery.unfinished) {
+          return { action: 'assurance', summary: 'Check the saved work.' };
+        }
+        if (input.previousAction === 'resume') return { action: 'ready', summary: 'Continue verified delivery.' };
+        if (qaDirectories.length <= extraAssessments) {
+          return { action: 'assurance', summary: 'Check the next outstanding scenario.' };
+        }
         if (input.previousAction === 'product') {
           assert.match(input.productGuidance, /rounding boundary/);
           return { action: 'assurance', summary: 'Verify the rounding boundary.' };
@@ -72,6 +82,14 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
       }
       if (role === 'Mission Owner') return { engineering: 'Update the answer', assurance: 'Read the answer from the candidate' };
       if (role === 'Engineering') {
+        if (interruptEngineering) {
+          if (!input.recovery) {
+            await writeFile(join(directory, 'answer.txt'), '43\n');
+            await writeFile(join(directory, 'preserved.txt'), 'Work before interruption\n');
+            throw new Error('Engineering interrupted');
+          }
+          assert.equal(await readFile(join(directory, 'preserved.txt'), 'utf8'), 'Work before interruption\n');
+        }
         if (input.previousAssurance) {
           assert.equal(await git(directory, 'rev-parse', 'HEAD'), input.previousAssurance.candidate);
           assert.equal(await readFile(join(directory, 'answer.txt'), 'utf8'), defective ? '0\n' : '43\n');
@@ -97,11 +115,18 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
     },
     remote: {
       remote,
+      async lookup() {
+        return {
+          state: mergedCandidate ? 'MERGED' : 'OPEN',
+          headRefOid: mergedCandidate?.candidate, headRefName: mergedCandidate?.branch,
+          baseRefName: 'main', mergeCommit: { oid: mergedCandidate?.candidate }
+        };
+      },
       async publish({ branch, candidate, assurance }) {
         calls.push('Publish');
         assert.equal(assurance.candidate, candidate);
         assert.equal(await git(remote, 'rev-parse', branch), candidate);
-        return { number: 1, url: 'https://github.com/owner/test/pull/1' };
+        return { number: 1, url: 'https://github.com/owner/test/pull/1', branch };
       },
       async waitForChecks(number, branch, candidate) {
         calls.push('CI');
@@ -114,12 +139,20 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
         calls.push('Merge');
         if (stale) throw new Error('Candidate SHA no longer matches PR head');
         await git(remote, 'update-ref', 'refs/heads/main', candidate, initial);
+        if (lostMergeResponse) {
+          const branch = await git(remote, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/factory');
+          mergedCandidate = { branch, candidate };
+          throw new Error('Lost merge response after GitHub merged');
+        }
         return candidate;
       },
       async deployment() { return { state: 'not-configured' }; }
     }
-  });
-  const server = web(factory).listen(0, '127.0.0.1');
+  };
+  let factory = createFactory(options);
+  const server = web({
+    list: () => factory.list(), submit: (...args) => factory.submit(...args), resume: id => factory.resume(id)
+  }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   const url = `http://127.0.0.1:${server.address().port}`;
   t.after(async () => {
@@ -127,7 +160,12 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
     factory.close();
     await rm(root, { recursive: true, force: true });
   });
-  return { factory, calls, git, remote, initial, url };
+  function restart() {
+    factory.close();
+    factory = createFactory(options);
+    return factory;
+  }
+  return { factory, calls, git, remote, initial, url, restart };
 }
 
 async function submit(url, text = 'Please set the answer.') {
@@ -268,4 +306,71 @@ test('material browser coverage gaps prevent publication even if QA reports a pa
   assert.deepEqual(mission.assurance.gaps, ['Could not verify form submission in Chromium']);
   assert.match(mission.events.at(-1).message, /Could not verify form submission in Chromium/);
   assert.ok(!calls.includes('Publish'));
+});
+
+async function resume(url, id) {
+  const response = await fetch(`${url}/api/missions`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, resume: true })
+  });
+  assert.equal(response.status, 202);
+  assert.equal((await response.json()).id, id);
+}
+
+test('a blocked mission resumes after restart with uncommitted work and usage preserved', async (t) => {
+  const { factory, calls, git, remote, url, restart } = await fixture(t, { interruptEngineering: true });
+  const id = await submit(url);
+  const blocked = await waitFor(factory, id, ['blocked']);
+  assert.match(blocked.blocker.reason, /Engineering interrupted/);
+  const reopened = restart();
+  await resume(url, id);
+  const mission = await waitFor(reopened, id, ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  assert.deepEqual(mission.events.slice(0, blocked.events.length), blocked.events);
+  assert.equal(await git(remote, 'show', 'main:preserved.txt'), 'Work before interruption');
+  assert.equal(calls.filter(role => role === 'Engineering').length, 2);
+  assert.equal(mission.assurance.candidate, mission.candidate);
+});
+
+test('delivery can go beyond three attempts when the model call budget allows it', async (t) => {
+  const { factory, calls, url } = await fixture(t, { extraAssessments: 4 });
+  const mission = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  assert.equal(calls.filter(role => role === 'QA').length, 5);
+  assert.equal(calls.filter(role => role === 'Engineering').length, 1);
+});
+
+test('model call exhaustion blocks safely and resume starts a new budget with fresh QA', async (t) => {
+  const { factory, calls, url } = await fixture(t, { maxModelCalls: 5 });
+  const id = await submit(url);
+  const blocked = await waitFor(factory, id, ['blocked']);
+  assert.match(blocked.blocker.reason, /model call limit/);
+  assert.equal(calls.length, 5);
+  assert.ok(!calls.includes('Publish'));
+  await resume(url, id);
+  const mission = await waitFor(factory, id, ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  assert.equal(mission.candidate, blocked.candidate);
+  assert.equal(calls.filter(role => role === 'QA').length, 2);
+  assert.equal(calls.filter(role => role === 'Engineering').length, 1);
+});
+
+test('resume reconciles an already merged PR without publishing or merging again', async (t) => {
+  const { factory, calls, url } = await fixture(t, { lostMergeResponse: true });
+  const id = await submit(url);
+  const blocked = await waitFor(factory, id, ['blocked']);
+  assert.match(blocked.blocker.reason, /Lost merge response/);
+  await resume(url, id);
+  const mission = await waitFor(factory, id, ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  assert.equal(mission.mergeCommit, blocked.candidate);
+  assert.equal(calls.filter(role => role === 'Publish').length, 1);
+  assert.equal(calls.filter(role => role === 'Merge').length, 1);
+});
+
+test('the run deadline cancels agent work and records a resource blocker', async (t) => {
+  const { factory, calls, url } = await fixture(t, { maxRunMs: 50, slowBriefing: true });
+  const mission = await waitFor(factory, await submit(url), ['blocked']);
+  assert.match(mission.blocker.reason, /execution time limit/);
+  assert.deepEqual(calls, ['Product Owner']);
 });

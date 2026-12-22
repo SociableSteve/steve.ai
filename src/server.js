@@ -43,8 +43,8 @@ export function web(factory) {
         }
         chunks.push(chunk);
       }
-      const { text, id } = JSON.parse(Buffer.concat(chunks));
-      json(202, { id: factory.submit(text, id) });
+      const { text, id, resume } = JSON.parse(Buffer.concat(chunks));
+      json(202, { id: resume === true ? factory.resume(id) : factory.submit(text, id) });
     } catch (error) {
       json(400, { error: error.message });
     }
@@ -57,6 +57,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const base = env.FACTORY_BASE || 'main';
   const model = env.FACTORY_MODEL || 'gpt-6-luna';
   const checks = (env.FACTORY_CHECKS || '').split(',').map(item => item.trim()).filter(Boolean);
+  const maxModelCalls = Number(env.FACTORY_MISSION_MODEL_CALLS ?? 100);
+  const maxRunMs = Number(env.FACTORY_MISSION_RUN_SECONDS ?? 1800) * 1000;
   const maxTurns = Number(env.FACTORY_AGENT_TURNS ?? 20);
   const maxCompletionTokens = Number(env.FACTORY_COMPLETION_TOKENS ?? 4000);
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository ?? '') || repository.split('/').some(part =>
@@ -73,7 +75,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     }
   });
   const remote = github({ repository, base, checks, deploymentEnvironment: env.FACTORY_DEPLOYMENT_ENVIRONMENT });
-  const factory = createFactory({ data: resolve(env.FACTORY_DATA || '.factory-v2'), repository, base, agent, remote });
+  const factory = createFactory({ data: resolve(env.FACTORY_DATA || '.factory-v2'), repository, base, agent, remote, maxModelCalls, maxRunMs });
   const port = Number(env.PORT || 3000);
   web(factory).listen(port, '127.0.0.1', () => console.log(`steve.ai at http://127.0.0.1:${port}`));
 }
