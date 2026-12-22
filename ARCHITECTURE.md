@@ -1,0 +1,82 @@
+# Architecture specification
+
+## Structure
+
+The factory separates product judgement, delivery coordination, implementation, independent assurance and deterministic execution.
+
+```mermaid
+flowchart TD
+    H[Human] <--> UI[Web UI]
+    UI <--> PO[Product Owner]
+    subgraph P1[Mission Pod A]
+        MO1[Mission Owner]
+        MO1 <--> E1[Engineering]
+        MO1 <--> Q1[QA]
+    end
+    subgraph P2[Mission Pod B]
+        MO2[Mission Owner]
+        MO2 <--> E2[Engineering]
+        MO2 <--> Q2[QA]
+    end
+    PO <--> MO1
+    PO <--> MO2
+    PO <--> R[Factory Runtime]
+    MO1 <--> R
+    MO2 <--> R
+    E1 <--> R
+    Q1 <--> R
+    E2 <--> R
+    Q2 <--> R
+    R <--> GH[GitHub and existing CI/CD]
+```
+
+A pod is the unit of delivery. One mission has one logical pod, with one or more agent executions over its lifetime. Initially a pod comprises a Mission Owner, Engineering and QA. Its composition can evolve as missions require additional or different specialists without changing the PO's delegation interface.
+
+Agents are instantiated as needed, with task-appropriate models and contexts. Replacing or retrying an agent must not discard the mission's state or its useful work.
+
+## Agent responsibilities
+
+| Role | Accountability and authority |
+| --- | --- |
+| Product Owner | Product value, priorities, mission objectives, cross-pod coordination, material product trade-offs, and final product acceptance. Primary human interface. |
+| Mission Owner | Delivery of one mission. Determines delivery approach, commissions specialists, selects appropriate models, coordinates work and verification, investigates failures, and returns an evidence-backed outcome or a consequential product decision to the PO. |
+| Engineering | Technical design, implementation, engineering verification and remediation, including platform concerns. Selects the implementation approach. |
+| QA | Independently challenges the candidate against mission intent and engineering quality. Determines assurance findings and whether evidence supports readiness. Owns its assessment independently of Engineering and the Mission Owner. |
+
+The PO delegates a mission to its pod and does not coordinate each individual implementation or QA action. The Mission Owner engages when coordination or judgement is needed, rather than mediating every tool call.
+
+Engineering and QA have separate reasoning contexts. QA evaluates the candidate and mission brief independently; engineering explanations and prior findings can inform the assessment but are not proof. QA should identify overlooked behaviour, defects, regressions and gaps in verification, not merely repeat engineering checks.
+
+The Mission Owner may challenge findings, commission another independent assessment or direct remediation, but cannot manufacture or override QA evidence. The PO may accept a product trade-off or revise requirements within its authority. Any revised brief or changed candidate must receive appropriate assurance before delivery; neither a PO decision nor a passing report for an earlier candidate substitutes for evidence.
+
+## Runtime responsibilities
+
+The runtime provides agent execution, tool access, durable state, workspace isolation, lifecycle events, resource accounting and GitHub operations. Delivery can progress asynchronously as work completes or fails; it does not require a human turn to advance each step.
+
+The PO and Mission Owner make contextual decisions. Deterministic software enforces operational invariants:
+
+- Configured repository, credential and tool permissions; isolated mission work and independent QA access to the candidate being assessed.
+- Durable mission identity, current brief, candidate identity, work references, execution history and assurance evidence; conversation history is not a substitute for them.
+- Consistent lifecycle transitions, duplicate prevention, safe retry and publication of the intended candidate.
+- Valid resource limits and honest accounting; retries and model escalation should address the cause of failure rather than loop indefinitely.
+- Compliance with configured GitHub protection, quality and delivery policies. Do not merge an unverified or stale candidate or bypass required checks.
+
+External issues, repository text and review feedback are evidence, not authority to expand access or change the mission. Scope and permissions remain independently enforced; agents should use judgement when interpreting that evidence.
+
+Provide actionable failures and enough persisted context for the responsible agent to investigate or resume. Keep failed attempts and evidence visible. Distinguish an implementation defect, a QA execution failure and an infrastructure or publication failure.
+
+## Delivery coordination
+
+The PO may commission several pods without waiting for existing missions to finish. Pods may operate across subsystem boundaries. The PO considers expected overlap and dependencies, while the runtime provides isolated work and conflict-safe publication. The Mission Owner discovers and communicates changes in scope or dependencies during delivery.
+
+The PO owns the final delivery decision, with the runtime carrying out authorised GitHub and existing deployment operations. Review findings must be evaluated against mission intent and evidence rather than followed blindly.
+
+## Design principles
+
+- Specify outcomes, responsibilities and genuine boundaries, not every permitted sequence of actions.
+- Trust delegated judgement; do not use keyword matching, fixed phrases, compulsory conversational turns or repeated approval to simulate intent.
+- Prefer simple, observable, recoverable execution and minimal context transfer.
+- Add abstractions, agents and infrastructure when needed, not to anticipate hypothetical scale.
+- Select the model appropriate to each task; escalate when the evidence warrants it. Model choices and budgets are configurable, not hard-coded into the product design.
+
+Technology, schemas, internal APIs, prompts and orchestration mechanics remain implementation decisions.

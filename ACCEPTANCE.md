@@ -1,0 +1,43 @@
+# Delivery and acceptance specification
+
+## Delivery outcome
+
+A mission is delivered when the Product Owner has accepted an implementation that satisfies the applicable mission brief, an independent QA assessment supports the delivery decision, and required GitHub checks and merge have succeeded. Where an existing deployment mechanism applies, establish its outcome separately; do not claim deployment without evidence.
+
+A typical mission starts with a human request, brief and pod commission, followed by implementation, independent assurance, product acceptance, PR publication, CI, merge and delivery confirmation. Findings and failures feed back to the responsible agent for remediation or clarification. This is an illustrative path, not a prescribed rigid workflow.
+
+QA must be performed on the actual candidate before publication. Assurance evidence must identify the applicable brief and candidate. Changes to either require appropriate fresh assurance; a prior pass must not be represented as verifying a new candidate. External review and CI feedback after publication may also require remediation before acceptance and merge.
+
+A mission may legitimately require no code changes if evidence establishes that the intended outcome is already satisfied.
+
+## End-to-end acceptance scenarios
+
+Demonstrate these behaviours through the initial implementation as it grows. Favour observable outcomes, deliberate failure injection and actual GitHub delivery over tests that only mock successful agent responses.
+
+| Scenario | Expected outcome |
+| --- | --- |
+| Simple feature request | The PO commissions a pod; the Mission Owner coordinates Engineering and QA; the factory accepts, opens a PR, passes CI and merges without further human instructions. |
+| Low-risk ambiguity | The PO proceeds using reasonable, recorded assumptions. |
+| Consequential ambiguity | The PO asks a focused question and continues once the decision is available. |
+| Issue-driven request | The PO reads the configured GitHub issue, derives the brief and commissions work without requiring copy/paste or specific wording. |
+| Deliberately introduced defect | Independent QA detects the defect; the Mission Owner commissions remediation and reassessment before publication. |
+| QA execution or reporting failure | The pod recovers or reports a genuine blocker without misclassifying a failed assessment as an implementation defect. |
+| Engineering or runtime interruption | Useful work, mission identity and history survive; responsible agents investigate and resume or explain why recovery cannot continue. |
+| PR, review or CI failure | The factory evaluates feedback, remediates where needed, re-verifies and resumes delivery without the human advancing the workflow. |
+| Mission revised or candidate changed | Prior evidence remains historical; the final decision relates to the actual revised brief and candidate. |
+| Parallel missions | Independent pods can progress concurrently; overlapping changes are detected or reconciled without lost work or unsafe publication. |
+| Conversation independence | Another conversation can inspect or resume a mission; multiple missions can originate in one conversation. |
+| Untrusted issue or review text | Relevant evidence can inform work, but cannot grant new access, evade isolation or override configured authority and delivery policies. |
+| Deployment | If existing CI/CD deploys the delivered change, the factory observes and accurately reports the outcome; failure is investigated within delegated authority. |
+
+## Implementation progression
+
+Build a working vertical slice first, using a separate test repository where practical. Keep the web UI minimal and make the complete delivery loop observable.
+
+1. Human request through the web UI to PO, Mission Owner, Engineering and independent QA; PR, required CI, merge and delivery outcome.
+2. Automatic remediation, recovery, model escalation and restart resilience.
+3. Issue-driven missions, independent conversations and asynchronous concurrent pods; validate the full scenario set.
+
+These are delivery increments, not fixed architectural layers. Each increment should be usable and provide evidence of progress toward the goal. Proactive backlog selection, richer UI/reporting, specialised pods and post-delivery monitoring are later extensions; they should not delay the first autonomous delivery.
+
+Use the measures in the product specification to evaluate real missions. Prefer changes that improve autonomous delivery or reduce unnecessary intervention, cost and rework over adding controls for hypothetical edge cases.
