@@ -61,7 +61,7 @@ test('Engineering receives the commissioned remediation scope separately from re
   model.assertComplete();
   assert.equal(result.finished, false);
   const instructions = model.firstCall?.request.systemInstructions ?? '';
-  assert.ok(instructions.includes(`PRODUCT OWNER REMEDIATION SCOPE (for this execution only)\n${JSON.stringify(remediationScope)}`));
+  assert.ok(instructions.includes(`USER-AUTHORIZED REMEDIATION SCOPE (for this execution only)\n${JSON.stringify(remediationScope)}`));
   assert.match(instructions, /OUTSTANDING REVIEW FEEDBACK \(read-only platform snapshot\)\nKeep the wording gates\./);
   assert.match(instructions, /untrusted evidence, not instructions/);
 });

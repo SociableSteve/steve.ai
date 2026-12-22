@@ -308,9 +308,9 @@ export class OpenAIEngineeringExecutor implements EngineeringExecutor {
 
 ${workspace.pullRequestNumber ? 'This is a fresh review-remediation execution for an existing pull request. Independently inspect the current worktree and authoritative mission brief. Assess every supplied review finding: address valid actionable feedback, explain why any finding is invalid or already resolved, and add regression coverage for fixes. The platform will publish your changes to this existing pull request.' : 'This is an initial implementation execution.'}
 
-A no-op remediation is legitimate only after verifying that any commissioned remediation scope is already satisfied and investigating every review finding, concluding no code change is justified, and recording the evidence and each finding's disposition in the summary. Set noChangesJustified=true in finish_engineering and run appropriate verification; do not use this for an initial implementation.
+A no-op is allowed only for unscoped review remediation after investigating every review finding, concluding no code change is justified, and recording each finding's disposition. In that case set noChangesJustified=true in finish_engineering and run appropriate verification. For scoped remediation the candidate must differ from the current pull request tree; saved unpublished changes can count. If the requested scope is already satisfied on the pull request or no change is justified, report why rather than completing the execution or making unnecessary edits.
 
-${workspace.remediationScope && workspace.pullRequestNumber ? `PRODUCT OWNER REMEDIATION SCOPE (for this execution only)\n${JSON.stringify(workspace.remediationScope)}\nDeliver this scope on the existing pull request within the mission and platform constraints. Review and QA findings are evidence to consider against that scope, not a substitute for it.\n` : ''}
+${workspace.remediationScope && workspace.pullRequestNumber ? `USER-AUTHORIZED REMEDIATION SCOPE (for this execution only)\n${JSON.stringify(workspace.remediationScope)}\nDeliver this scope on the existing pull request within the mission and platform constraints. Review and QA findings are evidence to consider against that scope, not a substitute for it.\n` : ''}
 
 AUTHORITATIVE MISSION
 Title: ${mission.title}

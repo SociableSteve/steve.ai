@@ -543,6 +543,8 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
     const currentPullRequestTree = currentPullRequestHead
       ? await runGit(workspace.repositoryPath, ['rev-parse', `${currentPullRequestHead}^{tree}`]) : undefined;
     const candidateMatchesPullRequestHead = Boolean(pr) && tree === currentPullRequestTree;
+    if (candidateMatchesPullRequestHead && workspace.remediationScope)
+      throw new Error('Scoped remediation cannot complete as a no-op: the candidate tree matches the existing pull request');
     const noOp = candidateMatchesPullRequestHead && result.noChangesJustified === true;
     // Compare content with the PR, not only local HEAD: failed executions may
     // already have committed their changes in the assigned branch/worktree.

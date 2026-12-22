@@ -118,11 +118,15 @@ the mission UUID and originating conversation unchanged. Each Product Owner run
 receives only the selected conversation's persisted user/assistant messages; tool
 call state and mission content are not appended to future conversation context.
 
-For a targeted PR remediation, the Product Owner passes a bounded summary of
-the user's requested work to Engineering. This execution-scoped brief does not
-change the mission; a retry of a failed or interrupted execution carries the
-brief forward unless the Product Owner supplies a new one. Review and QA
-findings remain separate evidence, not authority to change the scope.
+To authorize a new targeted remediation brief, send `/remediate <mission ID>`
+on the first line of a Product Owner message, followed by the scope on later
+lines. The tool checks the mission ID and uses only the bounded text from that
+message. Issue, review, and QA findings cannot supply or alter the brief.
+The brief is stored with the execution, not the mission. A retry of a failed
+or interrupted execution carries it forward unless the user authorizes a new
+one. Ordinary review remediation can still finish as a no-op; targeted
+remediation requires a candidate tree that differs from the existing PR.
+Already-implemented but unpublished changes may satisfy that check.
 
 
 
