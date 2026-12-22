@@ -18,7 +18,7 @@ async function waitFor(factory, id, statuses) {
   assert.fail(JSON.stringify(factory.list()));
 }
 
-async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false, interruptEngineering = false, extraAssessments = 0, maxModelCalls, maxRunMs, slowBriefing = false, lostMergeResponse = false } = {}) {
+async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false, interruptEngineering = false, extraAssessments = 0, maxModelCalls, maxRunMs, slowBriefing = false, lostMergeResponse = false, expectConflict = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
   const remote = join(root, 'remote');
@@ -34,6 +34,7 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
   const data = join(root, 'factory');
   const repository = 'owner/test';
   let mergedCandidate;
+  let target = initial;
   const options = {
     data, repository, base: 'main', maxModelCalls, maxRunMs,
     agent: async (role, instructions, input, { directory, readOnly, record, beforeModel, signal }) => {
@@ -89,6 +90,12 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
             throw new Error('Engineering interrupted');
           }
           assert.equal(await readFile(join(directory, 'preserved.txt'), 'utf8'), 'Work before interruption\n');
+          if (expectConflict) {
+            assert.deepEqual(input.recovery.conflicts, ['answer.txt']);
+            assert.match(await readFile(join(directory, 'answer.txt'), 'utf8'), /<<<<<<< HEAD/);
+            assert.equal(await git(directory, 'show', ':2:answer.txt'), '43');
+            assert.equal(await git(directory, 'show', ':3:answer.txt'), '44');
+          }
         }
         if (input.previousAssurance) {
           assert.equal(await git(directory, 'rev-parse', 'HEAD'), input.previousAssurance.candidate);
@@ -108,6 +115,11 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
       assert.equal(await git(directory, 'rev-parse', 'HEAD'), input.candidate);
       assert.equal(await git(directory, 'remote'), '');
       assert.equal(input.implementation, undefined);
+      assert.equal(input.original, target);
+      if (target !== initial) {
+        await git(directory, 'merge-base', '--is-ancestor', target, input.candidate);
+        assert.equal(await readFile(join(directory, 'target.txt'), 'utf8'), 'Updated target\n');
+      }
       const answer = (await readFile(join(directory, 'answer.txt'), 'utf8')).trim();
       return { passed: answer === (unchanged ? '42' : '43'), findings: `Saw ${answer}`, verification: 'Read answer.txt',
         gaps: browserGap ? ['Could not verify form submission in Chromium'] : []
@@ -138,7 +150,7 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
       async merge(number, candidate) {
         calls.push('Merge');
         if (stale) throw new Error('Candidate SHA no longer matches PR head');
-        await git(remote, 'update-ref', 'refs/heads/main', candidate, initial);
+        await git(remote, 'update-ref', 'refs/heads/main', candidate, target);
         if (lostMergeResponse) {
           const branch = await git(remote, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/factory');
           mergedCandidate = { branch, candidate };
@@ -165,7 +177,16 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
     factory = createFactory(options);
     return factory;
   }
-  return { factory, calls, git, remote, initial, url, restart };
+  async function advanceTarget({ conflict = false } = {}) {
+    await writeFile(join(seed, 'target.txt'), 'Updated target\n');
+    if (conflict) await writeFile(join(seed, 'answer.txt'), '44\n');
+    await git(seed, 'add', '--all');
+    await git(seed, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'Advance target');
+    await git(seed, 'push', remote, 'main');
+    target = await git(remote, 'rev-parse', 'main');
+    return target;
+  }
+  return { factory, calls, git, remote, initial, url, restart, advanceTarget };
 }
 
 async function submit(url, text = 'Please set the answer.') {
@@ -373,4 +394,42 @@ test('the run deadline cancels agent work and records a resource blocker', async
   const mission = await waitFor(factory, await submit(url), ['blocked']);
   assert.match(mission.blocker.reason, /execution time limit/);
   assert.deepEqual(calls, ['Product Owner']);
+});
+
+test('resume incorporates an advanced target and independently verifies the combined candidate', async (t) => {
+  const { factory, calls, git, remote, url, advanceTarget } = await fixture(t, { maxModelCalls: 5 });
+  const id = await submit(url);
+  const blocked = await waitFor(factory, id, ['blocked']);
+  assert.ok(blocked.assurance.passed);
+  const latest = await advanceTarget();
+  await resume(url, id);
+  const mission = await waitFor(factory, id, ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  assert.notEqual(mission.candidate, blocked.candidate);
+  assert.equal(mission.integratedBase, latest);
+  assert.equal(await git(remote, 'show', 'main:answer.txt'), '43');
+  assert.equal(await git(remote, 'show', 'main:target.txt'), 'Updated target');
+  assert.equal(mission.assurance.candidate, mission.candidate);
+  await git(remote, 'merge-base', '--is-ancestor', blocked.candidate, mission.candidate);
+  assert.equal(calls.filter(role => role === 'Engineering').length, 1);
+  assert.equal(calls.filter(role => role === 'QA').length, 2);
+});
+
+test('resume checkpoints unfinished work and gives target conflicts to Engineering before QA', async (t) => {
+  const { factory, calls, git, remote, url, advanceTarget } = await fixture(t, {
+    interruptEngineering: true, expectConflict: true
+  });
+  const id = await submit(url);
+  await waitFor(factory, id, ['blocked']);
+  const latest = await advanceTarget({ conflict: true });
+  await resume(url, id);
+  const mission = await waitFor(factory, id, ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  assert.equal(mission.integratedBase, latest);
+  assert.equal(await git(remote, 'show', 'main:preserved.txt'), 'Work before interruption');
+  assert.equal(await git(remote, 'show', 'main:target.txt'), 'Updated target');
+  assert.equal(mission.assurance.candidate, mission.candidate);
+  assert.deepEqual(calls.slice(-7), ['Engineering', 'QA', 'Mission Owner', 'Product Owner', 'Publish', 'CI', 'Merge']);
+  assert.deepEqual(mission.events.find(event => event.message === 'Target integration needs conflict resolution').evidence.paths,
+    ['answer.txt']);
 });

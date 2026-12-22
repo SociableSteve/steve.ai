@@ -187,7 +187,39 @@ Describe the delivery approach and what QA should challenge. Return {engineering
           return;
         }
       }
-      const { original, plan } = mission;
+      const { plan } = mission;
+      const currentBase = () => mission.integratedBase ?? mission.original;
+      const mergeInProgress = () => existsSync(join(engineering, '.git', 'MERGE_HEAD'));
+      const conflictPaths = async () => (await git(engineering, 'diff', '--name-only', '--diff-filter=U', '-z'))
+        .split('\0').filter(Boolean);
+      const commitOptions = ['-c', 'user.name=steve.ai', '-c', 'user.email=factory@users.noreply.github.com',
+        '-c', 'commit.gpgSign=false'];
+      let targetTip;
+      async function integrateTarget() {
+        if (mergeInProgress()) {
+          const paths = await conflictPaths();
+          return paths.length ? paths : mission.events.findLast(event =>
+            event.message === 'Target integration needs conflict resolution')?.evidence.paths ?? [];
+        }
+        const head = await git(engineering, 'rev-parse', 'HEAD');
+        if (await git(engineering, 'merge-base', head, targetTip) !== targetTip) {
+          try {
+            await git(engineering, ...commitOptions, 'merge', '--no-edit', '--', targetTip);
+          } catch (error) {
+            const paths = await conflictPaths();
+            if (!mergeInProgress() || !paths.length) throw error;
+            record(mission, 'Runtime', 'Target integration needs conflict resolution', { target: targetTip, paths });
+            return paths;
+          }
+        }
+        if (targetTip !== currentBase()) {
+          mission.integratedBase = targetTip;
+          record(mission, 'Runtime', 'Integrated current target branch', {
+            base, target: targetTip, head: await git(engineering, 'rev-parse', 'HEAD')
+          });
+        }
+        return [];
+      }
       let implementation = mission.events.findLast(event => event.message === 'Candidate captured')?.evidence;
       let assessmentFailure = mission.events.findLast(event =>
         event.message === 'Independent assessment failed to complete' ||
@@ -208,8 +240,8 @@ Choose "engineering" for outstanding implementation or engineering checks, "assu
 independent assessment on the same candidate, or "product" for consequential product guidance.
 Choose "ready" only when the brief is satisfied and the current candidate has a passing
 independent assessment. Choose "blocked" when no useful action remains within delegated authority.
-On resume, use the preserved work and blocker to choose the next useful action. An unfinished
-checkout must be reviewed by Engineering before it can become a candidate.
+On resume, use the preserved work and blocker to choose the next useful action. An unfinished checkout or
+target integration conflict must be reviewed by Engineering before it can become a candidate.
 Return {action, summary} with the reason and concrete guidance for any follow-up.`, {
           brief, implementation, assurance: mission.assurance, assessmentFailure, productGuidance,
           previousAction, history, recovery, resources: {
@@ -231,10 +263,33 @@ Return {action, summary} with the reason and concrete guidance for any follow-up
       let outcome = { action: 'engineering', summary: plan.engineering };
       let recovery;
       if (resumed) {
-        const head = await git(engineering, 'rev-parse', 'HEAD');
+        const savedHead = await git(engineering, 'rev-parse', 'HEAD');
         const dirty = Boolean(await git(engineering, 'status', '--porcelain'));
-        const unfinished = dirty || !mission.candidate || mission.candidate !== head;
-        recovery = { previousBlocker, candidate: head, unfinished };
+        const hadPendingWork = dirty || !mission.candidate || mission.candidate !== savedHead || mergeInProgress();
+        await git(engineering, 'fetch', '--no-tags', '--', remote.remote, `refs/heads/${base}`);
+        targetTip = await git(engineering, 'rev-parse', 'FETCH_HEAD');
+        if (await git(engineering, 'merge-base', currentBase(), targetTip) !== currentBase()) {
+          throw new Error('Target branch history changed non-fast-forward. The preserved checkout needs investigation.');
+        }
+        if (dirty && targetTip !== currentBase() && !mergeInProgress()) {
+          await git(engineering, 'add', '--all');
+          if (await git(engineering, 'diff', '--cached', '--name-only')) {
+            await git(engineering, ...commitOptions, 'commit', '-m', 'Checkpoint interrupted mission work');
+            record(mission, 'Runtime', 'Checkpointed unfinished work before target integration', {
+              candidate: await git(engineering, 'rev-parse', 'HEAD')
+            });
+          }
+        }
+        const conflicts = await integrateTarget();
+        const candidate = await git(engineering, 'rev-parse', 'HEAD');
+        const unfinished = hadPendingWork || mergeInProgress();
+        if (!unfinished && candidate !== mission.candidate) {
+          mission.candidate = candidate;
+          delete mission.assurance;
+          delete mission.acceptance;
+          save(mission);
+        }
+        recovery = { previousBlocker, candidate, unfinished, target: targetTip, conflicts };
         outcome = await decide('resume', recovery);
         if (unfinished && ['ready', 'assurance'].includes(outcome.action)) {
           outcome = { action: 'engineering', summary: `Review and capture the preserved work before QA. ${outcome.summary}` };
@@ -268,7 +323,10 @@ Return {action, summary} with the reason and concrete guidance for any follow-up
             { attempt, guidance, previousAssurance });
           implementation = await ask('Engineering', `Work on the brief in /work and run appropriate checks.
 For follow-up work, inspect the existing candidate and address the guidance. Change files only
-when needed. Decide how best to verify the changes. Report any important behavior you could
+when needed. If target integration has conflicts, inspect the paths in recovery and use Git
+diff and index stages to understand both sides. Edit or remove the conflicted files to
+preserve the intent of the mission and the target changes. The runtime stages and commits
+the resolution. Decide how best to verify the changes. Report any important behavior you could
 not verify and why. Return {summary, verification, gaps}. The first two are strings and gaps
 is an array of strings about material unverified behavior. Use an empty array when there are no such gaps.`, {
             brief, guidance, previousAssurance, previousImplementation: implementation, recovery
@@ -277,9 +335,19 @@ is an array of strings about material unverified behavior. Use an empty array wh
             throw new Error('Engineering returned an incomplete implementation report');
           }
           await git(engineering, 'add', '--all');
-          if (await git(engineering, 'diff', '--cached', '--name-only')) {
-            await git(engineering, '-c', 'user.name=steve.ai', '-c', 'user.email=factory@users.noreply.github.com',
-              '-c', 'commit.gpgSign=false', 'commit', '-m', brief.objective);
+          const resolving = mergeInProgress();
+          if (resolving) await git(engineering, 'diff', '--cached', '--check');
+          if (resolving || await git(engineering, 'diff', '--cached', '--name-only')) {
+            await git(engineering, ...commitOptions, 'commit', '-m',
+              resolving ? `Resolve ${base} integration conflicts` : brief.objective);
+          }
+          if (targetTip) {
+            const conflicts = await integrateTarget();
+            if (mergeInProgress()) {
+              recovery = { previousBlocker, unfinished: true, target: targetTip, conflicts };
+              outcome = { action: 'engineering', summary: 'Resolve the remaining target integration conflicts.' };
+              continue;
+            }
           }
           mission.candidate = await git(engineering, 'rev-parse', 'HEAD');
           delete mission.assurance;
@@ -318,7 +386,7 @@ Return {passed, findings, verification, gaps}. Use a boolean and two strings, fo
 of strings identifying material behavior you could not verify and why. Use an empty array when
 there are no material gaps. A lack of observed defects does not establish readiness. Only pass
 when the evidence supports readiness, including coverage of material behavior.`, {
-              brief, original, candidate: mission.candidate, guidance: focus
+              brief, original: currentBase(), candidate: mission.candidate, guidance: focus
             }, qa);
             if (typeof assessment?.passed !== 'boolean' || !nonempty(assessment.findings) ||
                 !nonempty(assessment.verification) || !strings(assessment.gaps) ||
@@ -354,9 +422,15 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
       record(mission, 'Product Owner', 'Accepted the candidate', mission.acceptance);
 
       requireEvidence();
-      if (mission.candidate === original) {
+      async function requireCurrentBase() {
         const latest = await git(engineering, 'ls-remote', '--exit-code', remote.remote, `refs/heads/${base}`);
-        if (latest.split(/\s/)[0] !== original) throw new Error('Base moved after the no-change assessment');
+        if (latest.split(/\s/)[0] !== currentBase()) {
+          throw new Error('Target branch advanced after verification. Resume to integrate the latest changes.');
+        }
+      }
+      await requireCurrentBase();
+      if (await git(engineering, 'rev-parse', `${mission.candidate}^{tree}`) ===
+          await git(engineering, 'rev-parse', `${currentBase()}^{tree}`)) {
         phase(mission, 'satisfied', 'Runtime', 'Verified that the configured base already satisfies the brief');
         return;
       }
@@ -369,6 +443,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
       record(mission, 'Runtime', 'GitHub CI passed', checks);
       requireEvidence();
       checkTime();
+      await requireCurrentBase();
       mission.mergePending = true;
       phase(mission, 'merge', 'Runtime', 'Merging the verified PR');
       mission.mergeCommit = await remote.merge(mission.pr.number, mission.candidate);
