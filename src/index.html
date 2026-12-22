@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>steve.ai</title>
+<style>
+  :root { color-scheme: light dark; font: 16px system-ui; }
+  body { max-width: 52rem; margin: 3rem auto; padding: 0 1rem; }
+  h1 { font-size: 2.4rem; letter-spacing: -.07em; }
+  form, article { padding: 1.2rem; border: 1px solid GrayText; border-radius: .6rem; margin-bottom: 1rem; }
+  label, textarea { display: block; }
+  textarea { box-sizing: border-box; width: 100%; margin: .65rem 0; padding: .6rem; font: inherit; }
+  button { cursor: pointer; font: inherit; padding: .45rem .9rem; }
+  button:disabled { cursor: wait; }
+  time { color: GrayText; }
+  summary { cursor: pointer; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85rem; }
+  li { margin: .55rem 0; overflow-wrap: anywhere; }
+  a { color: LinkText; }
+</style>
+<main>
+  <h1>steve.ai</h1>
+  <form id="request">
+    <label for="outcome">What should the product do?</label>
+    <textarea id="outcome" rows="4" maxlength="20000" required></textarea>
+    <button>Send to Product Owner</button>
+  </form>
+  <p id="error" role="status"></p>
+  <h2>Missions</h2>
+  <div id="missions"></div>
+</main>
+<script>
+  const missions = document.querySelector('#missions');
+  const error = document.querySelector('#error');
+  const request = document.querySelector('#request');
+  const outcome = document.querySelector('#outcome');
+  const articles = new Map();
+  function add(parent, tag, text) {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    parent.append(node);
+    return node;
+  }
+  async function send(text, id) {
+    const response = await fetch('/api/missions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, id })
+    });
+    if (!response.ok) throw new Error((await response.json()).error);
+  }
+  function bind(form, input, id) {
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const button = form.querySelector('button');
+      button.disabled = true;
+      error.textContent = '';
+      try {
+        await send(input.value, id);
+        input.value = '';
+        await refresh();
+      } catch (failure) {
+        error.textContent = failure.message;
+      } finally {
+        button.disabled = false;
+      }
+    });
+  }
+  bind(request, outcome);
+  function render(mission) {
+    let view = articles.get(mission.id);
+    if (view && view.eventsShown > mission.events.length) return;
+    if (!view) {
+      const article = document.createElement('article');
+      missions.prepend(article);
+      view = {
+        title: add(article, 'h3'), status: add(article, 'p'),
+        link: add(article, 'a'), replies: add(article, 'div'),
+        events: add(article, 'ol'), eventsShown: 0
+      };
+      articles.set(mission.id, view);
+    }
+    view.title.textContent = mission.brief?.objective ?? mission.messages[0].text;
+    const tokens = mission.events.reduce((sum, event) => sum + (event.evidence?.usage?.total_tokens ?? 0), 0);
+    view.status.textContent = [mission.status, tokens ? tokens.toLocaleString() + ' model tokens' : '',
+      mission.deployment ? 'Deployment ' + mission.deployment.state : ''].filter(Boolean).join(' · ');
+    if (mission.pr?.url?.startsWith('https://github.com/')) {
+      view.link.href = mission.pr.url;
+      view.link.textContent = 'Pull request #' + mission.pr.number;
+    }
+    if (mission.status === 'clarification' && !view.replies.firstChild) {
+      const form = add(view.replies, 'form');
+      const input = add(form, 'textarea');
+      input.required = true;
+      input.setAttribute('aria-label', 'Reply to Product Owner');
+      add(form, 'button', 'Reply');
+      bind(form, input, mission.id);
+    } else if (mission.status !== 'clarification') {
+      view.replies.replaceChildren();
+    }
+    for (const event of mission.events.slice(view.eventsShown)) {
+      const item = add(view.events, 'li');
+      add(item, 'time', new Date(event.at).toLocaleTimeString() + ' ');
+      item.append(event.role + ' · ' + event.message);
+      if (event.evidence !== undefined) {
+        const details = add(item, 'details');
+        add(details, 'summary', 'Evidence');
+        add(details, 'pre', JSON.stringify(event.evidence, null, 2));
+      }
+    }
+    view.eventsShown = mission.events.length;
+  }
+  async function refresh() {
+    const response = await fetch('/api/missions');
+    if (!response.ok) throw new Error('Could not load missions');
+    const state = await response.json();
+    state.reverse().forEach(render);
+  }
+  async function poll() {
+    try {
+      await refresh();
+    } catch (failure) {
+      error.textContent = failure.message;
+    } finally {
+      setTimeout(poll, 1500);
+    }
+  }
+  poll();
+</script>
+</html>

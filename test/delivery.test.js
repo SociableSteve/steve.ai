@@ -1,0 +1,136 @@
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createFactory } from '../src/factory.js';
+import { web } from '../src/server.js';
+import { run } from '../src/process.js';
+
+async function waitFor(factory, id, statuses) {
+  for (let n = 0; n < 250; n++) {
+    const mission = factory.list().find(item => item.id === id);
+    if (mission && statuses.includes(mission.status)) return mission;
+    await delay(20);
+  }
+  assert.fail(JSON.stringify(factory.list()));
+}
+
+async function fixture(t, { defective = false, stale = false, unchanged = false } = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
+  const seed = join(root, 'seed');
+  const remote = join(root, 'remote');
+  const git = (directory, ...args) => run('git', ['-C', directory, '-c', 'commit.gpgSign=false', ...args]);
+  await git(root, 'init', '-b', 'main', seed);
+  await writeFile(join(seed, 'answer.txt'), '42\n');
+  await git(seed, 'add', '.');
+  await git(seed, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'Baseline');
+  await git(root, 'clone', '--bare', seed, remote);
+  const initial = await git(remote, 'rev-parse', 'main');
+  const calls = [];
+  const data = join(root, 'factory');
+  const repository = 'owner/test';
+  const factory = createFactory({
+    data, repository, base: 'main',
+    agent: async (role, instructions, input, { directory, record }) => {
+      calls.push(role);
+      record('Model response', { usage: { total_tokens: 10 } });
+      if (role === 'Product Owner' && input.messages) return {
+        objective: 'Set the answer', requirements: ['Set the requested answer'],
+        acceptance: ['Read the expected number from answer.txt'], constraints: [], assumptions: []
+      };
+      if (role === 'Product Owner') return { accepted: true, reason: 'Pod evidence supports the brief.' };
+      if (role === 'Mission Owner' && input.assurance) return { ready: true, summary: 'Pod recommends delivery.' };
+      if (role === 'Mission Owner') return { engineering: 'Update the answer', assurance: 'Read the answer from the candidate' };
+      if (role === 'Engineering') {
+        if (!unchanged) await writeFile(join(directory, 'answer.txt'), defective ? '0\n' : '43\n');
+        return { summary: 'Set the answer', verification: 'Read the new value' };
+      }
+      assert.equal(role, 'QA');
+      assert.equal(await git(directory, 'rev-parse', 'HEAD'), input.candidate);
+      assert.equal(await git(directory, 'remote'), '');
+      assert.equal(input.implementation, undefined);
+      const answer = (await readFile(join(directory, 'answer.txt'), 'utf8')).trim();
+      return { passed: answer === (unchanged ? '42' : '43'), findings: `Saw ${answer}`, verification: 'Read answer.txt' };
+    },
+    remote: {
+      remote,
+      async publish({ branch, candidate, assurance }) {
+        calls.push('Publish');
+        assert.equal(assurance.candidate, candidate);
+        assert.equal(await git(remote, 'rev-parse', branch), candidate);
+        return { number: 1, url: 'https://github.com/owner/test/pull/1' };
+      },
+      async waitForChecks(number, branch, candidate) {
+        calls.push('CI');
+        const content = await git(remote, 'show', `${branch}:answer.txt`);
+        assert.equal(content, '43');
+        assert.equal(await git(remote, 'rev-parse', branch), candidate);
+        return [{ name: 'test', state: 'SUCCESS' }];
+      },
+      async merge(number, candidate) {
+        calls.push('Merge');
+        if (stale) throw new Error('Candidate SHA no longer matches PR head');
+        await git(remote, 'update-ref', 'refs/heads/main', candidate, initial);
+        return candidate;
+      },
+      async deployment() { return { state: 'not-configured' }; }
+    }
+  });
+  const server = web(factory).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const url = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    factory.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  return { factory, calls, git, remote, initial, url };
+}
+
+async function submit(url) {
+  const response = await fetch(`${url}/api/missions`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'Please set the answer.' })
+  });
+  assert.equal(response.status, 202);
+  return (await response.json()).id;
+}
+
+test('web request progresses through independent assurance, CI, and merge', async (t) => {
+  const { factory, calls, git, remote, url } = await fixture(t);
+  assert.match(await (await fetch(url)).text(), /Send to Product Owner/);
+  const id = await submit(url);
+  const mission = await waitFor(factory, id, ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  assert.deepEqual(calls, ['Product Owner', 'Mission Owner', 'Engineering', 'QA', 'Mission Owner',
+    'Product Owner', 'Publish', 'CI', 'Merge']);
+  assert.equal(mission.assurance.briefId, mission.briefId);
+  assert.equal(await git(remote, 'rev-parse', 'main'), mission.mergeCommit);
+  assert.equal(mission.deployment.state, 'not-configured');
+});
+
+test('a QA finding prevents publication even when the Mission Owner recommends delivery', async (t) => {
+  const { factory, calls, git, remote, initial, url } = await fixture(t, { defective: true });
+  const mission = await waitFor(factory, await submit(url), ['blocked']);
+  assert.deepEqual(calls, ['Product Owner', 'Mission Owner', 'Engineering', 'QA', 'Mission Owner']);
+  assert.equal(mission.assurance.passed, false);
+  assert.equal(await git(remote, 'rev-parse', 'main'), initial);
+});
+
+test('a rejected SHA-conditional merge leaves the mission blocked', async (t) => {
+  const { factory, git, remote, initial, url } = await fixture(t, { stale: true });
+  const mission = await waitFor(factory, await submit(url), ['blocked']);
+  assert.match(mission.events.at(-1).message, /SHA no longer matches/);
+  assert.equal(await git(remote, 'rev-parse', 'main'), initial);
+});
+
+test('a verified unchanged base satisfies the mission without a PR', async (t) => {
+  const { factory, calls, initial, url } = await fixture(t, { unchanged: true });
+  const mission = await waitFor(factory, await submit(url), ['satisfied']);
+  assert.equal(mission.candidate, initial);
+  assert.equal(mission.assurance.candidate, initial);
+  assert.ok(!calls.includes('Publish'));
+});

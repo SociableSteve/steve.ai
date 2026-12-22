@@ -1,15 +1,40 @@
 # steve.ai
 
-An autonomous software factory, currently being rebuilt from a clean slate.
+steve.ai turns a product request into a mission and delivers it through Engineering, independent QA and GitHub. The original implementation is available on the [v1 branch](https://github.com/SociableSteve/steve.ai/tree/v1).
 
-The original implementation and its history are preserved on the [`v1` branch](https://github.com/SociableSteve/steve.ai/tree/v1). Existing issues remain available as reference material for the rebuild.
+## Run V2
 
-No V2 application code exists yet. CI currently checks repository hygiene; application tests will be added with the implementation.
+Use Node.js 26 or newer on Linux, with Git, GitHub CLI and Bubblewrap (`bwrap`). Bubblewrap requires a host that permits unprivileged user namespaces. Use one process per data directory.
 
-## V2 specifications
+Pick a GitHub repository with an existing PR workflow and squash merges enabled. Give the runtime identity permission to clone, push mission branches, open PRs and merge through the repository's usual protections. Authenticate `gh` with that identity. Use a repository identity subject to the rules you want enforced, including checks and reviews.
 
-- [Product specification](PRODUCT.md)
-- [Architecture specification](ARCHITECTURE.md)
-- [Delivery and acceptance specification](ACCEPTANCE.md)
+```sh
+export FACTORY_REPOSITORY=owner/test-repo
+export FACTORY_CHECKS=test
+export FACTORY_MODEL=gpt-5-mini
+# Supply OPENAI_API_KEY to this process.
+npm start
+```
 
-These lightweight documents define the agreed outcomes, responsibilities and boundaries. They are living specifications, not a prescription of implementation details.
+Open [the factory UI](http://127.0.0.1:3000). Describe the outcome in natural language. Follow the mission on the page, including any clarification, the brief, the candidate SHA, verification, acceptance, token usage, GitHub CI and merge. A mission that verifies existing behaviour can finish without a PR.
+
+- `FACTORY_BASE` defaults to `main`. Set `FACTORY_CHECKS` to the comma-separated GitHub check names that must report success before merge.
+- `FACTORY_DATA` defaults to `.factory-v2`. It holds SQLite mission history and the mission checkouts.
+- `FACTORY_PO_MODEL`, `FACTORY_MO_MODEL`, `FACTORY_ENGINEERING_MODEL` and `FACTORY_QA_MODEL` optionally override the default model. Use models that support JSON output and, for Engineering and QA, tool calls.
+- `FACTORY_AGENT_TURNS` and `FACTORY_COMPLETION_TOKENS` bound tool-enabled model turns and completion tokens per turn.
+- `FACTORY_DEPLOYMENT_ENVIRONMENT` optionally names a GitHub deployment environment to observe for the merge commit. An unconfigured or unconfirmed deployment is reported separately from the merge.
+- `PORT` defaults to `3000`. The UI listens on loopback for the local operator.
+
+Engineering and QA each get an isolated checkout. Their shell has the standard host Linux tools and the Node runtime, with no host home directory, network or runtime credentials. Start with a target whose local verification is possible with those tools. Existing repository CI runs through GitHub with its own environment.
+
+The first increment runs one pod at a time and records blockers with the phase and evidence. On restart, in-flight missions are marked interrupted and their workspaces are retained. Automatic remediation and resume, issue intake, independent conversations and concurrent pods are subsequent increments.
+
+## Verify
+
+Run `npm test`. The integration tests exercise the local HTTP entry point, real Git checkouts and refs, independent QA decisions, and the publish/CI/merge interface. They include a QA rejection, a SHA-conditional merge rejection and an independently verified no-change outcome.
+
+## Specifications
+
+- [Product](PRODUCT.md)
+- [Architecture](ARCHITECTURE.md)
+- [Delivery and acceptance](ACCEPTANCE.md)
