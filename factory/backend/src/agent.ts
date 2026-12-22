@@ -41,9 +41,9 @@ function hasExplicitIssueMissionRequest(message: string) {
   // Creating a brief is low risk, but it still must be grounded in the current
   // user's request. Never infer this permission from issue text or tool output.
   const action = '(?:create|turn|convert|make|implement|build|develop)';
-  const direct = new RegExp(String.raw`^\s*(?:please\s+)?${action}\b[\s\S]{0,160}(?:\b(?:github\s+)?issue\b[\s\S]{0,100}\b(?:mission|brief)\b|\b(?:mission|brief)\b[\s\S]{0,100}\b(?:github\s+)?issue\b)`, 'i');
-  const firstPerson = new RegExp(String.raw`^\s*(?:I want you to|I authorize you to|you may)\s+(?:now\s+)?${action}\b[\s\S]{0,160}\b(?:issue|mission)\b`, 'i');
-  const implementIssue = new RegExp(String.raw`^\s*(?:please\s+)?(?:implement|build|develop)\b[\s\S]{0,100}\b(?:github\s+)?issue\b`, 'i');
+  const direct = new RegExp(String.raw`^\s*(?:please\s+)?${action}\b[\s\S]{0,160}(?:\b(?:github\s+)?issues?\b[\s\S]{0,100}\b(?:missions?|briefs?)\b|\b(?:missions?|briefs?)\b[\s\S]{0,100}\b(?:github\s+)?issues?\b)`, 'i');
+  const firstPerson = new RegExp(String.raw`^\s*(?:I want you to|I authorize you to|you may)\s+(?:now\s+)?${action}\b[\s\S]{0,160}\b(?:issues?|missions?)\b`, 'i');
+  const implementIssue = new RegExp(String.raw`^\s*(?:please\s+)?(?:implement|build|develop)\b[\s\S]{0,100}\b(?:github\s+)?issues?\b`, 'i');
   return direct.test(message) || firstPerson.test(message) || implementIssue.test(message);
 }
 
@@ -70,7 +70,7 @@ function parseIssueReference(reference: string, inMessage = false): IssueReferen
 
   const url = input.match(/https:\/\/github\.com\/([\w-]+\/[\w.-]+)\/issues\/(\d+)(?:[?#][^\s]*)?/i);
   const qualified = input.match(/\b([\w-]+\/[\w.-]+)#(\d+)\b/);
-  const issue = input.match(/\b(?:github\s+)?issue\s+#?(\d+)\b/i);
+  const issue = input.match(/\b(?:github\s+)?issues?\s+#?(\d+)\b/i);
   const match = url ?? qualified ?? issue;
   if (!match) return undefined;
   const number = Number(match[url || qualified ? 2 : 1]);
@@ -81,9 +81,23 @@ function parseIssueReference(reference: string, inMessage = false): IssueReferen
 }
 
 function issueReferenceMatchesUserRequest(message: string, reference: string) {
-  const authorized = parseIssueReference(message, true);
   const requested = parseIssueReference(reference);
-  return Boolean(authorized && requested && authorized.number === requested.number &&
+  if (!requested) return false;
+  const authorizedReferences: IssueReference[] = [];
+  const delegatedClauses = message.split(/;|\b(?:but|however|except)\b/i)
+    .filter((clause) => hasExplicitIssueMissionRequest(clause));
+  const addReference = (value: string) => {
+    const parsed = parseIssueReference(value.replace(/^#/, ''), true);
+    if (parsed && !authorizedReferences.some(({ number, repository }) =>
+      number === parsed.number && repository === parsed.repository)) authorizedReferences.push(parsed);
+  };
+  for (const clause of delegatedClauses) {
+    for (const match of clause.matchAll(/https:\/\/github\.com\/[\w-]+\/[\w.-]+\/issues\/\d+(?:[?#][^\s]*)?/gi)) addReference(match[0]);
+    for (const match of clause.matchAll(/\b[\w-]+\/[\w.-]+#\d+\b/g)) addReference(match[0]);
+    for (const match of clause.matchAll(/\b(?:github\s+)?issues?\s+#?\d+\b/gi)) addReference(match[0]);
+    for (const match of clause.matchAll(/#\d+\b/g)) addReference(match[0]);
+  }
+  return authorizedReferences.some((authorized) => authorized.number === requested.number &&
     (!authorized.repository || authorized.repository === requested.repository));
 }
 
