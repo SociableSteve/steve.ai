@@ -73,7 +73,6 @@
   bind(request, outcome);
   function render(mission) {
     let view = articles.get(mission.id);
-    if (view && view.eventsShown > mission.events.length) return;
     if (!view) {
       const article = document.createElement('article');
       missions.prepend(article);
