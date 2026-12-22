@@ -95,7 +95,8 @@
       view.link.href = mission.pr.url;
       view.link.textContent = 'Pull request #' + mission.pr.number;
     }
-    if (mission.status === 'clarification' && !view.replies.firstChild) {
+    if (mission.status === 'clarification' && !view.replies.querySelector('form')) {
+      view.replies.replaceChildren();
       const form = add(view.replies, 'form');
       const input = add(form, 'textarea');
       input.required = true;
