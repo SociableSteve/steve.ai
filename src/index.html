@@ -15,6 +15,10 @@
   time { color: GrayText; }
   .answer { white-space: pre-wrap; overflow-wrap: anywhere; }
   summary { cursor: pointer; }
+  .resources { margin: 1rem 0; }
+  .resources table { border-collapse: collapse; width: 100%; }
+  .resources th, .resources td { text-align: left; padding: .4rem; border-bottom: 1px solid GrayText; }
+  .resources td:not(:first-child), .resources th:not(:first-child) { text-align: right; }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85rem; }
   li { margin: .55rem 0; overflow-wrap: anywhere; }
   a { color: LinkText; }
@@ -75,7 +79,7 @@
       missions.prepend(article);
       view = {
         title: add(article, 'h3'), status: add(article, 'p'),
-        answer: add(article, 'p'), link: add(article, 'a'), replies: add(article, 'div'),
+        answer: add(article, 'p'), link: add(article, 'a'), resources: add(article, 'section'), replies: add(article, 'div'),
         events: add(article, 'ol'), eventsShown: 0
       };
       view.answer.className = 'answer';
@@ -83,9 +87,9 @@
       articles.set(mission.id, view);
     }
     view.title.textContent = mission.brief?.objective ?? mission.messages[0].text;
-    const tokens = mission.events.reduce((sum, event) => sum + (event.evidence?.usage?.total_tokens ?? 0), 0);
-    view.status.textContent = [mission.status, tokens ? tokens.toLocaleString() + ' model tokens' : '',
+    view.status.textContent = [mission.status,
       mission.deployment ? 'Deployment ' + mission.deployment.state : ''].filter(Boolean).join(' · ');
+    renderResources(view.resources, mission.events);
     if (view.answer.textContent !== (mission.answer ?? '')) view.answer.textContent = mission.answer ?? '';
     view.answer.hidden = !mission.answer;
     if (mission.pr?.url?.startsWith('https://github.com/')) {
@@ -113,6 +117,47 @@
       }
     }
     view.eventsShown = mission.events.length;
+  }
+  const resourceFields = [
+    ['Prompt tokens', 'prompt_tokens'], ['Completion tokens', 'completion_tokens'], ['Total tokens', 'total_tokens']
+  ];
+  function renderResources(section, events) {
+    section.className = 'resources';
+    section.replaceChildren();
+    add(section, 'h4', 'Model resource usage');
+    const rows = events.filter(event => event.message === 'Model response' && event.evidence?.usage &&
+      typeof event.evidence.usage === 'object');
+    const table = add(section, 'table');
+    const head = add(table, 'thead');
+    const header = add(head, 'tr');
+    ['Agent role', 'Executions', ...resourceFields.map(([label]) => label)].forEach(label => add(header, 'th', label));
+    const body = add(table, 'tbody');
+    const groups = new Map();
+    for (const event of rows) {
+      if (!groups.has(event.role)) groups.set(event.role, []);
+      groups.get(event.role).push(event.evidence.usage);
+    }
+    const valid = (usage, key) => Number.isFinite(usage[key]) && usage[key] >= 0;
+    const sum = usages => resourceFields.map(([, key]) => {
+      if (!usages.length || usages.some(usage => !valid(usage, key))) return null;
+      return usages.reduce((total, usage) => total + usage[key], 0);
+    });
+    function addRow(label, count, values) {
+      const row = add(body, 'tr');
+      add(row, 'th', label);
+      add(row, 'td', count);
+      values.forEach(value => add(row, 'td', value === null ? 'Unavailable' : value.toLocaleString()));
+    }
+    addRow('Mission total', rows.length ? String(rows.length) : 'Unavailable', sum(rows.map(event => event.evidence.usage)));
+    if (!rows.length) {
+      add(section, 'p', 'No model usage data is available for this mission.');
+      return;
+    }
+    for (const [role, usages] of groups) {
+      addRow(role, `${usages.length} execution${usages.length === 1 ? '' : 's'}`, sum(usages));
+      usages.forEach((usage, index) => addRow(`↳ Execution ${index + 1}`, '1', sum([usage])));
+    }
+    add(section, 'p', 'Usage is reported in model tokens. Missing or partial metrics are shown as unavailable.');
   }
   async function refresh() {
     const response = await fetch('/api/missions');
