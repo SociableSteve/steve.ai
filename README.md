@@ -26,7 +26,7 @@ Open [the factory UI](http://127.0.0.1:3000). Ask about the configured repositor
 
 Engineering and QA each get an isolated checkout. Their shell has the standard host Linux tools and the Node runtime, with no host home directory, network or runtime credentials. Start with a target whose local verification is possible with those tools. Existing repository CI runs through GitHub with its own environment.
 
-The factory runs one pod at a time. If independent QA rejects a candidate, the Mission Owner directs one remediation attempt and the runtime commissions fresh QA for the revised candidate. Unresolved blockers are recorded with the phase and evidence. On restart, in-flight missions are marked interrupted and their workspaces are retained. Automatic resume, issue intake, independent conversations and concurrent pods are subsequent increments.
+The factory runs one pod at a time. The Mission Owner can commission further Engineering, request fresh independent QA on the same candidate, or seek product guidance when evidence or work is outstanding. The runtime records each decision and assessment and allows up to three delivery attempts. Publication requires a passing independent assessment for the final candidate. Unresolved blockers are recorded with the phase and evidence. On restart, in-flight missions are marked interrupted and their workspaces are retained. Automatic resume, issue intake, independent conversations and concurrent pods are subsequent increments.
 
 ## Verify
 
