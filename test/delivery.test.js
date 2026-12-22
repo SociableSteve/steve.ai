@@ -18,7 +18,7 @@ async function waitFor(factory, id, statuses) {
   assert.fail(JSON.stringify(factory.list()));
 }
 
-async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false } = {}) {
+async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
   const remote = join(root, 'remote');
@@ -30,6 +30,7 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
   await git(root, 'clone', '--bare', seed, remote);
   const initial = await git(remote, 'rev-parse', 'main');
   const calls = [];
+  const qaDirectories = [];
   const data = join(root, 'factory');
   const repository = 'owner/test';
   const factory = createFactory({
@@ -51,14 +52,30 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
         objective: 'Set the answer', requirements: ['Set the requested answer'],
         acceptance: ['Read the expected number from answer.txt'], constraints: [], assumptions: []
       };
+      if (role === 'Product Owner' && input.guidance) {
+        return { guidance: 'Keep the same brief and verify the rounding boundary independently.' };
+      }
       if (role === 'Product Owner') return { accepted: true, reason: 'Pod evidence supports the brief.' };
-      if (role === 'Mission Owner' && input.assurance) return { ready: true, summary: 'Pod recommends delivery.' };
+      if (role === 'Mission Owner' && input.previousAction) {
+        if (input.previousAction === 'product') {
+          assert.match(input.productGuidance, /rounding boundary/);
+          return { action: 'assurance', summary: 'Verify the rounding boundary.' };
+        }
+        if (input.history.length === 0 && followUp) {
+          assert.equal(input.assurance?.passed, failingQaAttempt === 1 ? undefined : true);
+          return { action: followUp, summary: 'Check the outstanding edge case.' };
+        }
+        if (repair && !input.assurance.passed) {
+          return { action: 'engineering', summary: 'Correct the value found by QA.' };
+        }
+        return { action: 'ready', summary: 'Pod recommends delivery.' };
+      }
       if (role === 'Mission Owner') return { engineering: 'Update the answer', assurance: 'Read the answer from the candidate' };
       if (role === 'Engineering') {
         if (input.previousAssurance) {
-          assert.equal(input.previousAssurance.passed, false);
           assert.equal(await git(directory, 'rev-parse', 'HEAD'), input.previousAssurance.candidate);
-          assert.equal(await readFile(join(directory, 'answer.txt'), 'utf8'), '0\n');
+          assert.equal(await readFile(join(directory, 'answer.txt'), 'utf8'), defective ? '0\n' : '43\n');
+          if (followUp === 'engineering') await writeFile(join(directory, 'coverage.txt'), 'Edge case covered\n');
         }
         if (!unchanged) {
           const stillDefective = defective && !(repair && input.previousAssurance);
@@ -67,6 +84,9 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
         return { summary: 'Set the answer', verification: 'Read the new value' };
       }
       assert.equal(role, 'QA');
+      assert.ok(!qaDirectories.includes(directory));
+      qaDirectories.push(directory);
+      if (qaDirectories.length === failingQaAttempt) throw new Error('QA process timed out');
       assert.equal(await git(directory, 'rev-parse', 'HEAD'), input.candidate);
       assert.equal(await git(directory, 'remote'), '');
       assert.equal(input.implementation, undefined);
@@ -133,8 +153,8 @@ test('web request progresses through independent assurance, CI, and merge', asyn
 test('a QA finding prevents publication even when the Mission Owner recommends delivery', async (t) => {
   const { factory, calls, git, remote, initial, url } = await fixture(t, { defective: true });
   const mission = await waitFor(factory, await submit(url), ['blocked']);
-  assert.deepEqual(calls, ['Product Owner', 'Mission Owner', 'Engineering', 'QA', 'Mission Owner', 'Engineering']);
-  assert.match(mission.events.at(-1).message, /left the rejected candidate unchanged/);
+  assert.deepEqual(calls, ['Product Owner', 'Mission Owner', 'Engineering', 'QA', 'Mission Owner']);
+  assert.match(mission.events.at(-1).message, /requires a passing independent assessment/);
   assert.equal(mission.assurance.passed, false);
   assert.equal(await git(remote, 'rev-parse', 'main'), initial);
 });
@@ -180,4 +200,59 @@ test('a QA rejection triggers Engineering remediation and fresh QA before public
   assert.notEqual(assessments[0].candidate, assessments[1].candidate);
   assert.equal(assessments[1].candidate, await git(remote, 'rev-parse', 'main'));
   assert.equal(mission.acceptance.candidate, assessments[1].candidate);
+});
+
+test('Mission Owner requests additional independent QA on the same candidate after a pass', async (t) => {
+  const { factory, calls, url } = await fixture(t, { followUp: 'assurance' });
+  const mission = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  assert.equal(calls.filter(role => role === 'Engineering').length, 1);
+  const reports = mission.events.filter(event => event.message === 'Independent assessment recorded');
+  assert.equal(reports.length, 2);
+  assert.equal(reports[0].evidence.candidate, reports[1].evidence.candidate);
+  assert.match(mission.events.filter(event => event.message === 'Commissioned independent QA')[1].evidence.guidance,
+    /outstanding edge case/);
+});
+
+test('Mission Owner commissions outstanding Engineering work after QA passes', async (t) => {
+  const { factory, git, remote, url } = await fixture(t, { followUp: 'engineering' });
+  const mission = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  assert.equal(await git(remote, 'show', 'main:coverage.txt'), 'Edge case covered');
+  const reports = mission.events.filter(event => event.message === 'Independent assessment recorded');
+  assert.deepEqual(reports.map(report => report.evidence.passed), [true, true]);
+  assert.notEqual(reports[0].evidence.candidate, reports[1].evidence.candidate);
+  assert.equal(mission.acceptance.candidate, reports[1].evidence.candidate);
+});
+
+test('Mission Owner can obtain product guidance before deciding on a verification follow-up', async (t) => {
+  const { factory, calls, url } = await fixture(t, { followUp: 'product' });
+  const mission = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  assert.equal(calls.filter(role => role === 'Engineering').length, 1);
+  assert.equal(calls.filter(role => role === 'QA').length, 2);
+  assert.match(mission.events.find(event => event.message === 'Recorded product guidance').evidence.guidance,
+    /rounding boundary/);
+});
+
+test('a QA execution failure is recorded separately and can trigger a fresh assessment', async (t) => {
+  const { factory, calls, url } = await fixture(t, { followUp: 'assurance', failingQaAttempt: 1 });
+  const mission = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  assert.equal(calls.filter(role => role === 'Engineering').length, 1);
+  assert.equal(calls.filter(role => role === 'QA').length, 2);
+  assert.match(mission.events.find(event => event.message === 'Independent assessment failed to complete').evidence.reason,
+    /timed out/);
+});
+
+test('an earlier QA pass cannot authorize delivery after reassessment fails', async (t) => {
+  const { factory, calls, git, remote, initial, url } = await fixture(t, {
+    followUp: 'assurance', failingQaAttempt: 2
+  });
+  const mission = await waitFor(factory, await submit(url), ['blocked', 'delivered']);
+  assert.equal(mission.status, 'blocked');
+  assert.equal(mission.assurance, undefined);
+  assert.ok(mission.events.some(event => event.message === 'Independent assessment recorded' && event.evidence.passed));
+  assert.ok(!calls.includes('Publish'));
+  assert.equal(await git(remote, 'rev-parse', 'main'), initial);
 });
