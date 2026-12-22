@@ -75,12 +75,15 @@
     let view = articles.get(mission.id);
     if (!view) {
       const article = document.createElement('article');
+      const header = add(article, 'header');
+      const details = add(article, 'details');
       missions.prepend(article);
       view = {
-        title: add(article, 'h3'), status: add(article, 'p'),
-        answer: add(article, 'p'), link: add(article, 'a'), resources: add(article, 'section'), replies: add(article, 'div'),
-        events: add(article, 'ol'), eventsShown: 0
+        title: add(header, 'h3'), status: add(header, 'p'), outcome: add(header, 'p'),
+        details, answer: add(details, 'p'), link: add(details, 'a'), resources: add(details, 'section'), replies: add(details, 'div'),
+        events: add(details, 'ol'), eventsShown: 0
       };
+      add(details, 'summary', 'Execution history and evidence');
       view.answer.className = 'answer';
       view.answer.setAttribute('aria-live', 'polite');
       articles.set(mission.id, view);
@@ -88,6 +91,13 @@
     view.title.textContent = mission.brief?.objective ?? mission.messages[0].text;
     view.status.textContent = [mission.status,
       mission.deployment ? 'Deployment ' + mission.deployment.state : ''].filter(Boolean).join(' · ');
+    view.outcome.textContent = mission.answer ?? mission.outcome?.summary ?? mission.events
+      .findLast(event => event.message === 'Reported delivery outcome')?.evidence?.summary ??
+      mission.events.findLast(event => event.message === 'Delivery merged. Deployment outcome recorded separately.')?.message ?? '';
+    if (view.details.dataset.initialized !== 'true') {
+      view.details.open = !['delivered', 'satisfied', 'answered'].includes(mission.status);
+      view.details.dataset.initialized = 'true';
+    }
     renderResources(view.resources, mission.events);
     if (view.answer.textContent !== (mission.answer ?? '')) view.answer.textContent = mission.answer ?? '';
     view.answer.hidden = !mission.answer;
