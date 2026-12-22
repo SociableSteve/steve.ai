@@ -5,7 +5,7 @@ import type { EngineeringExecution, Mission } from './missions.ts';
 import type { EngineeringResult, EngineeringWorkspace, RepositoryOperations } from './engineering.ts';
 import type { GitHubIssue } from './engineering.ts';
 import { runCommand } from './command.ts';
-import { assertVerificationArgv, verificationEvidence } from './engineering.ts';
+import { assertVerificationArgv, requireScopeDisposition, verificationEvidence } from './engineering.ts';
 
 const processGroups = process.platform !== 'win32';
 const repositoryCommandTimeoutMs = 120_000;
@@ -544,6 +544,7 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
       ? await runGit(workspace.repositoryPath, ['rev-parse', `${currentPullRequestHead}^{tree}`]) : undefined;
     const candidateMatchesPullRequestHead = Boolean(pr) && tree === currentPullRequestTree;
     const noOp = candidateMatchesPullRequestHead && result.noChangesJustified === true;
+    const scopeDisposition = noOp && workspace.remediationScope ? requireScopeDisposition(result) : undefined;
     // Compare content with the PR, not only local HEAD: failed executions may
     // already have committed their changes in the assigned branch/worktree.
     if (!noOp && (candidateMatchesPullRequestHead || (noTreeChanges && !pr)))
@@ -574,13 +575,18 @@ export class GitHubRepositoryOperations implements RepositoryOperations {
       }
       for (const argv of checks) {
         const checked = await this.commandRunner(argv, { cwd: checkout, timeoutMs: repositoryCommandTimeoutMs, signal });
-        const item = { ...verificationEvidence(argv, checked), commit_sha: commitSha };
+        const item: EngineeringResult['verification'][number] = { ...verificationEvidence(argv, checked), commit_sha: commitSha };
         if (item.exit_code === 0) {
           try { await verifyUnchanged(); }
           catch (error) {
             item.exit_code = 1;
             item.summary = error instanceof Error ? error.message : String(error);
           }
+        }
+        if (item.exit_code === 0 && scopeDisposition) {
+          const explanations = scopeDisposition.evidence.filter((entry) => JSON.stringify(entry.argv) === JSON.stringify(argv))
+            .map(({ explanation }) => explanation);
+          if (explanations.length) item.scope_disposition = { status: scopeDisposition.status, explanations };
         }
         finalEvidence.push(item);
         onUpdate({ verification: [...finalEvidence] });

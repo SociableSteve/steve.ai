@@ -435,35 +435,49 @@ test('Product Owner can repeatedly recover failed PR remediation without losing 
     },
   };
   let run = 0;
-  const executor: EngineeringExecutor = { async run(_mission, _workspace, _progress, onUsage, onVerification) {
+  const scope = 'Replace the wording gate, preserving deterministic mission and repository safeguards.';
+  const observedScopes: (string | undefined)[] = [];
+  const executor: EngineeringExecutor = { async run(_mission, workspace, _progress, onUsage, onVerification) {
     run++;
+    observedScopes.push(workspace.remediationScope);
     onUsage({ ...completeUsage, total_tokens: 10 });
     onVerification(passed);
     if (run === 3) throw new Error('simulated interrupted retry');
     return { summary: run === 1 ? 'Initial implementation' : 'Reviewed the existing implementation; no further edits were needed.',
       verification: passed, finished: true, noChangesJustified: run !== 1 };
   } };
-  const service = makeService('repeated-remediation-recovery.sqlite', executor, repository);
+  let service = makeService('repeated-remediation-recovery.sqlite', executor, repository);
   try {
     const mission = readyMission(service, 'Repeated remediation recovery');
     service.commissionMission(mission.id);
     const initial = await waitFor(service, mission.id, ['completed']);
     assert.equal(initial.pull_request_number, 42);
 
-    const tools = createProductOwnerTools(service, mission.conversation_id, 'engineering-commission-turn');
-    const remediate = tools.find(({ name }) => name === 'remediate_mission')!;
-    const invoke = () => remediate.invoke({} as never, JSON.stringify({ mission_id: mission.id }));
-    const firstRetry = await invoke() as unknown as { execution_id: string; status: string };
+    const invoke = (userMessage: string, scope: string | null, missionId = mission.id) =>
+      createProductOwnerTools(service, mission.conversation_id, 'engineering-commission-turn', userMessage)
+        .find(({ name }) => name === 'remediate_mission')!.invoke({} as never, JSON.stringify({ mission_id: missionId, scope }));
+    assert.throws(() => service.remediateMission(mission.id, ' '.repeat(3)), /Remediation scope must be/);
+    assert.throws(() => service.remediateMission(mission.id, 'x'.repeat(8_001)), /Remediation scope must be/);
+    const naturalRequest = 'Can we get the concerns on PR #42 sorted out without weakening any safeguards?';
+    const draft = service.createMission(mission.conversation_id, { title: 'Draft', objective: 'Not yet actionable' });
+    const readyWithoutPr = readyMission(service, 'Uncommissioned');
+    assert.match(String(await invoke(naturalRequest, scope, draft.id)), /Only ready missions/);
+    assert.match(String(await invoke(naturalRequest, scope, readyWithoutPr.id)), /existing pull request/);
+    assert.match(String(await invoke(naturalRequest, scope, '00000000-0000-4000-8000-000000000001')), /Mission not found/);
+    assert.deepEqual(service.getEngineeringExecutions(mission.id), [initial]);
+    const firstRetry = await invoke(naturalRequest, scope) as unknown as { execution_id: string; status: string };
     assert.equal(firstRetry.status, 'queued');
     const noOpRejected = await waitFor(service, mission.id, ['failed']);
     assert.match(noOpRejected.error ?? '', /unchanged candidate tree/);
 
-    const secondRetry = await invoke() as unknown as { execution_id: string; status: string };
+    await service.close();
+    service = makeService('repeated-remediation-recovery.sqlite', executor, repository);
+    const secondRetry = await invoke('Retry the remediation.', null) as unknown as { execution_id: string; status: string };
     assert.equal(secondRetry.status, 'queued');
     const interrupted = await waitFor(service, mission.id, ['failed']);
     assert.match(interrupted.error ?? '', /simulated interrupted retry/);
 
-    const thirdRetry = await invoke() as unknown as { execution_id: string; status: string };
+    const thirdRetry = await invoke('Retry the remediation.', null) as unknown as { execution_id: string; status: string };
     assert.equal(thirdRetry.status, 'queued');
     const recovered = await waitFor(service, mission.id, ['completed']);
     assert.equal(recovered.pull_request_number, 42);
@@ -483,6 +497,8 @@ test('Product Owner can repeatedly recover failed PR remediation without losing 
     assert.equal(new Set(refreshed.engineering_executions.map(({ branch }) => branch)).size, 1);
     assert.equal(new Set(refreshed.engineering_executions.map(({ worktree_path }) => worktree_path)).size, 1);
     assert.equal(publishAttempts, 3);
+    assert.deepEqual(observedScopes, [undefined, scope, scope, scope]);
+    assert.equal(refreshed.objective, mission.objective, 'execution scope must not rewrite the mission brief');
   } finally { await service.close(); }
 });
 
@@ -820,6 +836,9 @@ exit 2
       await writeFile(join(recoveredConflict.worktreePath, 'implementation.txt'), 'human and mission work reconciled\n');
       // Mission edits outside the conflict paths must survive rebase --continue.
       await writeFile(join(recoveredConflict.worktreePath, 'README.md'), 'Mission work retained during conflict recovery\n');
+      await writeFile(join(recoveredConflict.worktreePath, 'test', 'reconciled.test.js'),
+        "import test from 'node:test'; import assert from 'node:assert/strict'; import { readFileSync } from 'node:fs'; " +
+        "test('retains both contributions', () => assert.equal(readFileSync('implementation.txt', 'utf8'), 'human and mission work reconciled\\n'));\n");
       const rebaseUpdates: Record<string, unknown>[] = [];
       const recoveredRebase = await operations.publish(firstMission, recoveredConflict,
         { summary: 'Resolved the updated PR branch conflict.', verification: passed, finished: true },
@@ -842,6 +861,30 @@ exit 2
       const noOpEvidence = noOpUpdates.filter((item) => item.verification).at(-1)?.verification as VerificationEvidence[];
       assert.equal(noOpEvidence[0].commit_sha, noOp.commitSha);
       assert.equal(localGit(['ls-remote', remote, `refs/heads/${first.branch}`]).split('\t')[0], noOp.commitSha);
+      const scoped = { ...recoveredConflict, remediationScope: 'Retain both human and mission contributions in implementation.txt.' };
+      const argv = ['node', '--test', 'test/reconciled.test.js'];
+      const claim = { summary: 'The candidate retains both contributions.',
+        verification: [{ argv, command: argv.join(' '), exit_code: 0, summary: 'Passed' }], finished: true, noChangesJustified: true };
+      const explanation = 'The test asserts that implementation.txt retains the reconciled contributions.';
+      const scopeDisposition = { status: 'already_satisfied' as const, evidence: [{ argv, explanation }] };
+      await assert.rejects(operations.publish(firstMission, scoped, claim), /requires an already_satisfied scope disposition/);
+      await assert.rejects(operations.publish(firstMission, scoped, { ...claim,
+        scopeDisposition: { ...scopeDisposition, evidence: [{ argv, explanation: '  ' }] } }), /requires an already_satisfied scope disposition/);
+      await assert.rejects(operations.publish(firstMission, scoped, { ...claim, scopeDisposition, verification: passed }),
+        /must reference a recorded passing verification command/);
+      const badArgv = ['node', '--test', 'test/nonexistent.test.js'];
+      await assert.rejects(operations.publish(firstMission, scoped, { ...claim,
+        verification: [{ argv: badArgv, command: badArgv.join(' '), exit_code: 0, summary: 'Claimed pass' }],
+        scopeDisposition: { ...scopeDisposition, evidence: [{ argv: badArgv, explanation }] } }), /Verification failed on the publication snapshot/);
+      const scopedUpdates: Partial<import('../src/missions.ts').EngineeringExecution>[] = [];
+      const scopedNoOp = await operations.publish(firstMission, scoped, { ...claim, scopeDisposition }, (update) => scopedUpdates.push(update));
+      assert.equal(scopedNoOp.noChanges, true);
+      assert.equal(scopedNoOp.commitSha, noOp.commitSha);
+      const verifiedScope = scopedUpdates.filter((update) => update.verification?.length).at(-1)?.verification?.[0];
+      assert.equal(verifiedScope?.commit_sha, noOp.commitSha);
+      assert.deepEqual(verifiedScope?.argv, argv);
+      assert.deepEqual(verifiedScope?.scope_disposition, { status: 'already_satisfied', explanations: [explanation] });
+      assert.equal(localGit(['ls-remote', remote, `refs/heads/${first.branch}`]).split('\t')[0], noOp.commitSha);
       await assert.rejects(operations.publish(firstMission, recoveredConflict,
         { summary: 'An unsubstantiated no-op.', verification: passed, finished: true }), /produced no changes/i);
       await writeFile(join(recoveredConflict.worktreePath, 'saved-remediation.txt'), 'already implemented but unpublished\n');
@@ -861,7 +904,7 @@ exit 2
       localGit(['-c', 'user.name=Factory Test', '-c', 'user.email=factory-test@example.com',
         'commit', '-m', 'Save interrupted remediation']);
       const savedCandidate = localGit(['rev-parse', 'HEAD']);
-      const recoveredCommitted = await operations.publish(firstMission, recoveredConflict,
+      const recoveredCommitted = await operations.publish(firstMission, scoped,
         { summary: 'Verify and publish the saved local remediation.', verification: passed, finished: true, noChangesJustified: true });
       assert.equal(recoveredCommitted.commitSha, savedCandidate);
       assert.equal(recoveredCommitted.noChanges, false);

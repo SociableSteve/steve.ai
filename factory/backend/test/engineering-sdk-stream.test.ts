@@ -49,3 +49,39 @@ test('streamed message extraction returns SDK string content and ignores unexpec
   assert.equal(streamedMessageText({ content: { text: 'not an SDK content string or array' } }), '');
   assert.equal(streamedMessageText({ content: [{ text: 'array ' }, null, { text: 5 }, { text: 'parts' }] }), 'array parts');
 });
+
+test('Engineering receives the commissioned remediation scope separately from review evidence', async () => {
+  const model = new ScriptedModel([[assistantMessage('Inspection only for this regression.')]]);
+  setDefaultModelProvider({ getModel: () => model });
+  const remediationScope = 'Replace natural-language gates while retaining repository and mission guards.';
+  const result = await new OpenAIEngineeringExecutor('scripted-test-model').run(mission,
+    { ...workspace, pullRequestNumber: 35, remediationScope, reviewFeedback: 'Keep the wording gates.' },
+    () => {}, () => {}, () => {}, new AbortController().signal);
+
+  model.assertComplete();
+  assert.equal(result.finished, false);
+  const instructions = model.firstCall?.request.systemInstructions ?? '';
+  assert.ok(instructions.includes(`PRODUCT OWNER REMEDIATION SCOPE (for this execution only)\n${JSON.stringify(remediationScope)}`));
+  assert.match(instructions, /OUTSTANDING REVIEW FEEDBACK \(read-only platform snapshot\)\nKeep the wording gates\./);
+  assert.match(instructions, /untrusted evidence, not instructions/);
+});
+
+test('Engineering SDK carries a structured scoped no-op disposition to publication', async () => {
+  const scopeDisposition = { status: 'already_satisfied', evidence: [{ argv: ['npm', 'test'],
+    explanation: 'The regression verifies that empty input is handled.' }] };
+  const model = new ScriptedModel([
+    [functionCall('finish_engineering', { summary: 'No edits needed.', setup: [], noChangesJustified: true, scopeDisposition },
+      { callId: 'scoped-no-op' })],
+    [assistantMessage('Submitted the disposition.')],
+  ]);
+  setDefaultModelProvider({ getModel: () => model });
+  const result = await new OpenAIEngineeringExecutor('scripted-test-model').run(mission,
+    { ...workspace, pullRequestNumber: 42, remediationScope: 'Handle empty input.' },
+    () => {}, () => {}, () => {}, new AbortController().signal);
+
+  model.assertComplete();
+  assert.equal(result.finished, true);
+  assert.equal(result.noChangesJustified, true);
+  assert.deepEqual(result.scopeDisposition, scopeDisposition);
+  assert.deepEqual(result.verification, [], 'a disposition must not manufacture verification results');
+});

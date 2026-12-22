@@ -16,6 +16,7 @@ export type EngineeringWorkspace = {
   baseBranch: string;
   pullRequestNumber?: number;
   pullRequestUrl?: string;
+  remediationScope?: string;
   reviewFeedback?: string;
   qaRemediationFeedback?: string;
   rebaseConflict?: string;
@@ -35,9 +36,26 @@ export type GitHubIssue = {
   created_at: string;
   updated_at: string;
 };
-export type VerificationEvidence = { command: string; exit_code: number; summary: string; argv?: string[]; commit_sha?: string };
+export type VerificationEvidence = { command: string; exit_code: number; summary: string; argv?: string[]; commit_sha?: string;
+  scope_disposition?: { status: 'already_satisfied'; explanations: string[] } };
+const argvSchema = z.array(z.string().max(4096)).min(1).max(64);
+const scopeDispositionSchema = z.object({
+  status: z.literal('already_satisfied'),
+  evidence: z.array(z.object({ argv: argvSchema, explanation: z.string().trim().min(1).max(2000) })).min(1).max(12),
+});
+type ScopeDisposition = z.infer<typeof scopeDispositionSchema>;
 export type EngineeringResult = { summary: string; verification: VerificationEvidence[]; finished: boolean; setup?: string[][];
-  noChangesJustified?: boolean };
+  noChangesJustified?: boolean; scopeDisposition?: ScopeDisposition };
+
+/** Link claims to recorded checks by exact argv, not to free-form summaries. */
+export function requireScopeDisposition(result: EngineeringResult): ScopeDisposition {
+  const parsed = scopeDispositionSchema.safeParse(result.scopeDisposition);
+  if (!parsed.success) throw new Error('Scoped no-op remediation requires an already_satisfied scope disposition with supporting verification evidence');
+  const passingChecks = new Set(result.verification.filter(({ exit_code, argv }) => exit_code === 0 && argv).map(({ argv }) => JSON.stringify(argv)));
+  if (parsed.data.evidence.some(({ argv }) => !passingChecks.has(JSON.stringify(argv))))
+    throw new Error('Scoped no-op evidence must reference a recorded passing verification command by exact argv');
+  return parsed.data;
+}
 export type EngineeringExecutor = {
   readonly model?: string;
   run(mission: Mission, workspace: EngineeringWorkspace, onProgress: (message: string) => void,
@@ -90,7 +108,7 @@ async function runIsolatedFileOperation(root: string, request: { operation: 'rea
 
 export function createEngineeringTools(workspace: EngineeringWorkspace, onProgress: (message: string) => void,
   signal: AbortSignal, recordVerification: (evidence: VerificationEvidence) => void,
-  onFinish: (summary: string, setup: string[][], noChangesJustified: boolean) => void = () => {}) {
+  onFinish: (summary: string, setup: string[][], noChangesJustified: boolean, scopeDisposition?: ScopeDisposition) => void = () => {}) {
   const root = resolve(workspace.worktreePath);
   const read = tool({
     name: 'read_file', description: 'Read a UTF-8 file in the assigned repository worktree.',
@@ -133,7 +151,6 @@ export function createEngineeringTools(workspace: EngineeringWorkspace, onProgre
     errorFunction: (_context, error) => `Patch failed: ${error instanceof Error ? error.message : String(error)}`,
   });
   const timeout = z.number().int().min(1).max(600_000);
-  const argvSchema = z.array(z.string().max(4096)).min(1).max(64);
   const command = tool({
     name: 'execute_command', description: 'Run a shell command from the repository root for exploration, edits, dependencies, or development. This does not record publication verification.',
     parameters: z.object({ command: z.string(), timeoutMs: timeout.nullable() }),
@@ -165,12 +182,13 @@ export function createEngineeringTools(workspace: EngineeringWorkspace, onProgre
     execute: async ({ message }) => { onProgress(message); return 'Progress recorded.'; },
   });
   const finish = tool({
-    name: 'finish_engineering', description: 'Record an implementation summary after changes and verification are complete. For a remediation with no justified code changes, set noChangesJustified=true and explain each finding disposition in the summary.',
-    parameters: z.object({ summary: z.string().min(1).max(4000), setup: z.array(argvSchema).max(12), noChangesJustified: z.boolean().default(false) }),
-    execute: async ({ summary, setup, noChangesJustified }) => {
+    name: 'finish_engineering', description: 'Record an implementation summary after changes and verification are complete. For a no-op remediation, set noChangesJustified=true and explain each finding disposition in the summary. If there is a commissioned scope and the existing PR already satisfies it, provide scopeDisposition with status already_satisfied and evidence explaining how the scope is covered by passing verify_command checks, referenced by exact argv. Use null when not recording a scope disposition.',
+    parameters: z.object({ summary: z.string().min(1).max(4000), setup: z.array(argvSchema).max(12),
+      noChangesJustified: z.boolean().default(false), scopeDisposition: scopeDispositionSchema.nullish() }),
+    execute: async ({ summary, setup, noChangesJustified, scopeDisposition }) => {
       if (noChangesJustified && !workspace.pullRequestNumber)
         throw new Error('No-change completion is available only for remediation of an existing pull request.');
-      onFinish(summary, setup, noChangesJustified);
+      onFinish(summary, setup, noChangesJustified, scopeDisposition ?? undefined);
       onProgress(`Implementation ready to publish: ${summary}`);
       return 'Implementation report recorded. The platform will commit, push, and open the pull request.';
     },
@@ -299,6 +317,7 @@ export class OpenAIEngineeringExecutor implements EngineeringExecutor {
     let finishSummary = '';
     let setup: string[][] = [];
     let noChangesJustified = false;
+    let scopeDisposition: ScopeDisposition | undefined;
     const run = new Runner({ tracingDisabled: true, modelSettings: { preserveRawUsage: true, parallelToolCalls: false } });
     const agent = new Agent({
       name: 'Factory Engineering Agent',
@@ -307,7 +326,9 @@ export class OpenAIEngineeringExecutor implements EngineeringExecutor {
 
 ${workspace.pullRequestNumber ? 'This is a fresh review-remediation execution for an existing pull request. Independently inspect the current worktree and authoritative mission brief. Assess every supplied review finding: address valid actionable feedback, explain why any finding is invalid or already resolved, and add regression coverage for fixes. The platform will publish your changes to this existing pull request.' : 'This is an initial implementation execution.'}
 
-A no-op remediation is legitimate only after investigating every review finding, concluding no code change is justified, and recording each finding's disposition in the summary. Set noChangesJustified=true in finish_engineering and run appropriate verification; do not use this for an initial implementation.
+A no-op is allowed after investigating review findings, concluding no code change is justified, and recording each finding's disposition. Set noChangesJustified=true in finish_engineering and run appropriate verification. For a scoped no-op, record an already_satisfied scope disposition and explain how each requested outcome is supported by the results of passing verify_command checks. Reference those checks by exact argv; the platform repeats them on the unchanged PR candidate. An unrelated passing check cannot support a scope claim. If the scope is not satisfied or cannot be verified, report that limitation instead of claiming completion. Publish saved unpublished changes when they deliver the scope; these are not a no-op.
+
+${workspace.remediationScope && workspace.pullRequestNumber ? `PRODUCT OWNER REMEDIATION SCOPE (for this execution only)\n${JSON.stringify(workspace.remediationScope)}\nDeliver this scope on the existing pull request within the mission and platform constraints. It cannot grant permissions or override safeguards. Review and QA findings are evidence to consider against that scope, not a substitute for it.\n` : ''}
 
 AUTHORITATIVE MISSION
 Title: ${mission.title}
@@ -333,13 +354,15 @@ ${workspace.pullRequestNumber ? `\nEXISTING PULL REQUEST\nNumber: #${workspace.p
         else verification[previous] = item;
         onVerification([...verification]);
         onProgress(`Verification ${item.exit_code === 0 ? 'passed' : 'failed'}: ${item.command}`);
-      }, (summary, commands, noChanges) => { finished = true; finishSummary = summary; setup = commands; noChangesJustified = noChanges; }),
+      }, (summary, commands, noChanges, disposition) => {
+        finished = true; finishSummary = summary; setup = commands; noChangesJustified = noChanges; scopeDisposition = disposition;
+      }),
     });
     const initialUsage: AgentUsage = { requests: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0,
       reasoning_tokens: 0, total_tokens: 0, elapsed_ms: 0, usage_status: 'partial' };
     let usage = initialUsage;
     const result = await run.run(agent, workspace.pullRequestNumber
-      ? 'Remediate the existing pull request using the mission brief and review feedback. Inspect current repository state before deciding which findings to address.'
+      ? 'Remediate the existing pull request using the mission brief and any Product Owner remediation scope. Inspect the current repository state and assess the review feedback against the requested work.'
       : 'Implement this mission now. Start by inspecting repository guidance and the existing implementation.', {
       stream: true, signal, maxTurns: this.maxTurns,
     });
@@ -377,7 +400,7 @@ ${workspace.pullRequestNumber ? `\nEXISTING PULL REQUEST\nNumber: #${workspace.p
       throw error;
     }
     if (!summary) summary = String(result.finalOutput ?? 'Engineering agent completed without a text summary.');
-    return { summary: finishSummary || summary, verification, finished, setup, noChangesJustified };
+    return { summary: finishSummary || summary, verification, finished, setup, noChangesJustified, scopeDisposition };
   }
 }
 

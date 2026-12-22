@@ -4,6 +4,8 @@ import { conversationTitleFromContent, FALLBACK_CONVERSATION_TITLE, isCreationDa
 import { AgentExecutionError } from './agent.ts';
 import type { AgentExecutionContext, AgentExecutor, AgentUsage, ChatMessage } from './agent.ts';
 import type { EngineeringExecution, EngineeringUsage, Mission, MissionInput, MissionOperations, MissionRefinement, MissionStatus } from './missions.ts';
+import { remediationScopeMaxLength } from './missions.ts';
+import { HttpError } from './http-error.ts';
 import type { GitHubIssue } from './engineering.ts';
 import { assertVerificationArgv } from './engineering.ts';
 import type { EngineeringExecutor, EngineeringResult, EngineeringWorkspace, RepositoryOperations, VerificationEvidence } from './engineering.ts';
@@ -23,11 +25,7 @@ const emptyUsage: AgentUsage = {
   usage_status: 'partial',
 };
 
-export class HttpError extends Error {
-  constructor(readonly statusCode: number, message: string) {
-    super(message);
-  }
-}
+export { HttpError } from './http-error.ts';
 
 type ActiveExecution = { controller: AbortController; task: Promise<void> };
 const engineeringUsageKeys = ['requests', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens', 'elapsed_ms'] as const;
@@ -311,8 +309,17 @@ export class ConversationService implements MissionOperations {
     return this.commissionEngineering(id, false);
   }
 
-  remediateMission(id: string): EngineeringExecution {
-    return this.commissionEngineering(id, true);
+  remediateMission(id: string, scope?: string): EngineeringExecution {
+    const normalized = scope?.trim();
+    if (normalized !== undefined && (!normalized || normalized.length > remediationScopeMaxLength))
+      throw new HttpError(400, `Remediation scope must be between 1 and ${remediationScopeMaxLength} characters`);
+    return this.commissionEngineering(id, true, normalized);
+  }
+
+  private getRemediationScope(executionId: string): string | undefined {
+    const row = this.database.connection.prepare('SELECT remediation_scope FROM engineering_executions WHERE execution_id=?')
+      .get(executionId) as { remediation_scope: string | null } | undefined;
+    return row?.remediation_scope ?? undefined;
   }
 
   getQAAssessments(missionId: string): QAAssessment[] {
@@ -546,7 +553,7 @@ export class ConversationService implements MissionOperations {
     }
   }
 
-  private commissionEngineering(id: string, remediation: boolean): EngineeringExecution {
+  private commissionEngineering(id: string, remediation: boolean, scope?: string): EngineeringExecution {
     if (this.stopping) throw new HttpError(503, 'Application is shutting down');
     if (!this.engineeringRepository || !this.engineeringExecutor)
       throw new HttpError(503, 'Engineering is not configured; set FACTORY_REPOSITORY_PATH and GitHub CLI authentication');
@@ -565,9 +572,10 @@ export class ConversationService implements MissionOperations {
     this.database.connection.exec('BEGIN IMMEDIATE');
     try {
       if (remediation) {
-        this.database.connection.prepare("INSERT INTO engineering_executions(execution_id,mission_id,status,progress_json,usage_json,verification_json,repository_url,branch,worktree_path,commit_sha,pull_request_number,pull_request_url,pull_request_title,attempt,created_at,updated_at) VALUES (?,?,'queued',?,?,?,?,?,?,?,?,?,?,1,?,?)")
+        const remediationScope = scope ?? (previous!.status === 'completed' ? undefined : this.getRemediationScope(previous!.execution_id));
+        this.database.connection.prepare("INSERT INTO engineering_executions(execution_id,mission_id,status,progress_json,usage_json,verification_json,repository_url,branch,worktree_path,commit_sha,pull_request_number,pull_request_url,pull_request_title,attempt,created_at,updated_at,remediation_scope) VALUES (?,?,'queued',?,?,?,?,?,?,?,?,?,?,1,?,?,?)")
           .run(executionId, id, JSON.stringify(progress), JSON.stringify(emptyEngineeringUsage), '[]', previous!.repository_url, previous!.branch,
-            previous!.worktree_path, previous!.commit_sha, previous!.pull_request_number, previous!.pull_request_url, previous!.pull_request_title, timestamp, timestamp);
+            previous!.worktree_path, previous!.commit_sha, previous!.pull_request_number, previous!.pull_request_url, previous!.pull_request_title, timestamp, timestamp, remediationScope ?? null);
       } else if (previous) {
         const attemptHistory = [...previous.attempt_history, { attempt: previous.attempt, status: previous.status,
           model: previous.model, usage: previous.attempt_usage, verification: previous.verification, outcome: previous.error ?? previous.status,
@@ -637,7 +645,6 @@ export class ConversationService implements MissionOperations {
     const repository = this.engineeringRepository!;
     const executor = this.engineeringExecutor!;
     const execution = this.getEngineeringExecution(missionId)!;
-    const remediation = this.getEngineeringExecutions(missionId).length > 1;
     const mission = this.getMission(missionId);
     const usageAtStart = execution.usage;
     let budgetExhausted = false;
@@ -656,6 +663,7 @@ export class ConversationService implements MissionOperations {
         pull_request_number: workspace.pullRequestNumber ?? execution.pull_request_number,
         pull_request_url: workspace.pullRequestUrl ?? execution.pull_request_url });
       if (workspace.pullRequestNumber) {
+        workspace.remediationScope = this.getRemediationScope(execution.execution_id);
         workspace.reviewFeedback = await this.drainableRepositoryOperation(repository.reviewFeedback(mission, workspace, controller.signal));
         if (controller.signal.aborted) return;
         workspace.qaRemediationFeedback = remediationQAFindingSnapshot(this.getQAAssessments(missionId));

@@ -1,3 +1,5 @@
+import type { VerificationEvidence } from './engineering.ts';
+
 export type MissionStatus = 'draft' | 'ready';
 export type QAStatus = 'queued' | 'preparing' | 'assessing' | 'completed' | 'failed';
 export type QAFinding = { id: string; severity: 'critical' | 'high' | 'medium' | 'low' | 'info'; title: string; evidence: string; requirement?: string };
@@ -20,7 +22,7 @@ export type EngineeringAttempt = {
   model: string | null;
   status: EngineeringStatus;
   usage: EngineeringUsage;
-  verification: { command: string; exit_code: number; summary: string }[];
+  verification: VerificationEvidence[];
   outcome: string;
   completed_at: string | null;
 };
@@ -30,7 +32,7 @@ export type EngineeringExecution = {
   status: EngineeringStatus;
   progress: { at: string; message: string }[];
   usage: EngineeringUsage;
-  verification: { command: string; exit_code: number; summary: string }[];
+  verification: VerificationEvidence[];
   attempt_history: EngineeringAttempt[];
   attempt_usage: EngineeringUsage;
   repository_url: string | null;
@@ -79,6 +81,8 @@ export type MissionInput = {
 
 export type MissionRefinement = Partial<MissionInput>;
 
+export const remediationScopeMaxLength = 8_000;
+
 /** Deterministic mission capabilities exposed to the Product Owner's tools. */
 export interface MissionOperations {
   createMission(conversationId: string, input: MissionInput): Mission;
@@ -90,7 +94,7 @@ export interface MissionOperations {
   restoreMission(id: string): Mission;
   refineMission(id: string, changes: MissionRefinement): Mission;
   commissionMission(id: string): EngineeringExecution;
-  remediateMission(id: string): EngineeringExecution;
+  remediateMission(id: string, scope?: string): EngineeringExecution;
   commissionQA(id: string, commitSha: string): QAAssessment;
   reassessQA(id: string, commitSha: string): QAAssessment;
 }

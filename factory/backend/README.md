@@ -58,7 +58,7 @@ There is intentionally no authentication or CORS policy in this local applicatio
 | `GET /missions/:missionId` | Retrieve a mission by its stable UUID, engineering history/usage, and complete QA assessment history. |
 | `POST /missions/:missionId/archive` | Archive a mission with a completed engineering execution without changing its status or execution history. |
 | `POST /missions/:missionId/restore` | Restore an archived mission to the default active missions list. |
-| `POST /missions/:missionId/remediate` | Commission a fresh review-remediation execution for a completed mission PR; returns `202 { execution }`. |
+| `POST /missions/:missionId/remediate` | Commission a fresh execution for an existing PR on a completed or recoverable mission; retries retain a failed execution's remediation scope, if any. Returns `202 { execution }`. |
 | `POST /missions/:missionId/qa` | Commission initial independent QA for `{ "commit_sha": "<full SHA>" }`; returns `202 { assessment }`. |
 | `POST /missions/:missionId/qa/reassess` | Commission independent QA for a later candidate, or retry a failed, interrupted, or infrastructure-blocked attempt on the current QA candidate. Returns `409` for older candidates, active duplicates, or conclusive same-commit repeats. Prior completed findings require independent disposition. |
 
@@ -117,6 +117,21 @@ Refinement keeps
 the mission UUID and originating conversation unchanged. Each Product Owner run
 receives only the selected conversation's persisted user/assistant messages; tool
 call state and mission content are not appended to future conversation context.
+
+The Product Owner resolves the mission and formulates a bounded remediation brief
+from the intended outcome and relevant review or QA evidence. External evidence
+cannot grant permissions or override safeguards. The brief is stored with the
+execution, not the mission. A retry of a failed or interrupted execution carries
+it forward unless the Product Owner supplies a new one.
+
+A scoped no-op requires `noChangesJustified` and a structured `scopeDisposition`
+with status `already_satisfied`. Its evidence must explain how the requested
+outcome is covered and reference recorded passing checks by exact argv. The
+platform reruns the checks on the unchanged PR snapshot and stores the
+explanations with the matching verification results and commit SHA. Engineering
+assesses relevance; the publication guard validates the evidence links and
+results, not the semantics of the explanation. Saved unpublished changes still
+follow the normal verified publication path.
 
 
 
