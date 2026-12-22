@@ -48,10 +48,10 @@
     parent.append(node);
     return node;
   }
-  async function send(text, id) {
+  async function send(text, id, resume) {
     const response = await fetch('/api/missions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, id })
+      body: JSON.stringify({ text, id, resume })
     });
     if (!response.ok) throw new Error((await response.json()).error);
   }
@@ -110,13 +110,32 @@
       view.link.href = mission.pr.url;
       view.link.textContent = 'Pull request #' + mission.pr.number;
     }
-    if (mission.status === 'clarification' && !view.replies.firstChild) {
+    if (mission.status === 'clarification' && !view.replies.querySelector('form')) {
+      view.replies.replaceChildren();
       const form = add(view.replies, 'form');
       const input = add(form, 'textarea');
       input.required = true;
       input.setAttribute('aria-label', 'Reply to Product Owner');
       add(form, 'button', 'Reply');
       bind(form, input, mission.id);
+    } else if (['blocked', 'interrupted'].includes(mission.status)) {
+      if (!view.replies.querySelector('[data-resume]')) {
+        view.replies.replaceChildren();
+        const button = add(view.replies, 'button', 'Resume mission');
+        button.dataset.resume = '';
+        button.addEventListener('click', async () => {
+          button.disabled = true;
+          error.textContent = '';
+          try {
+            await send(undefined, mission.id, true);
+            await refresh();
+          } catch (failure) {
+            error.textContent = failure.message;
+          } finally {
+            button.disabled = false;
+          }
+        });
+      }
     } else if (mission.status !== 'clarification') {
       view.replies.replaceChildren();
     }
