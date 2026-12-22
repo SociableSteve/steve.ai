@@ -84,6 +84,7 @@ export interface MissionOperations {
   createMission(conversationId: string, input: MissionInput): Mission;
   getGitHubIssue(reference: string): Promise<import('./engineering.ts').GitHubIssue>;
   createGitHubIssueMission(conversationId: string, reference: string): Promise<Mission>;
+  createGitHubIssueMissionWithStatus(conversationId: string, reference: string): Promise<{ mission: Mission; created: boolean }>;
   getMission(id: string): Mission;
   listMissions(): Mission[];
   archiveMission(id: string): Mission;

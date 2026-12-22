@@ -176,6 +176,10 @@ export class ConversationService implements MissionOperations {
   }
 
   async createGitHubIssueMission(conversationId: string, reference: string): Promise<Mission> {
+    return (await this.createGitHubIssueMissionWithStatus(conversationId, reference)).mission;
+  }
+
+  async createGitHubIssueMissionWithStatus(conversationId: string, reference: string): Promise<{ mission: Mission; created: boolean }> {
     this.getConversation(conversationId);
     const issue = await this.getGitHubIssue(reference);
     const existing = this.database.connection.prepare(
@@ -185,7 +189,7 @@ export class ConversationService implements MissionOperations {
       const mission = this.getMission(existing.id);
       // Repeated issue intake never changes mission authorization or its brief.
       // Ready-state authorization must happen through a separate refinement step.
-      return mission;
+      return { mission, created: false };
     }
     // Issue intake is model-mediated, so neither issue text nor tool arguments
     // can establish provenance for executable mission fields. Keep those fields
@@ -221,10 +225,10 @@ export class ConversationService implements MissionOperations {
       const duplicate = this.database.connection.prepare(
         'SELECT id FROM missions WHERE lower(source_issue_repository)=lower(?) AND source_issue_number=?',
       ).get(issue.repository, issue.number) as { id: string } | undefined;
-      if (duplicate) return this.getMission(duplicate.id);
+      if (duplicate) return { mission: this.getMission(duplicate.id), created: false };
       throw error;
     }
-    return this.getMission(id);
+    return { mission: this.getMission(id), created: true };
   }
 
   getMission(id: string): Mission {

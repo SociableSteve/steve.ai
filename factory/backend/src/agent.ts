@@ -40,12 +40,51 @@ function hasExplicitMissionRefinement(message: string) {
 function hasExplicitIssueMissionRequest(message: string) {
   // Creating a brief is low risk, but it still must be grounded in the current
   // user's request. Never infer this permission from issue text or tool output.
-  if (/\b(?:not|never|without|avoid|don't|do not|doesn't|does not|can't|cannot|won't|will not|shouldn't|should not)\b/i.test(message)) return false;
   const action = '(?:create|turn|convert|make|implement|build|develop)';
   const direct = new RegExp(String.raw`^\s*(?:please\s+)?${action}\b[\s\S]{0,160}(?:\b(?:github\s+)?issue\b[\s\S]{0,100}\b(?:mission|brief)\b|\b(?:mission|brief)\b[\s\S]{0,100}\b(?:github\s+)?issue\b)`, 'i');
   const firstPerson = new RegExp(String.raw`^\s*(?:I want you to|I authorize you to|you may)\s+(?:now\s+)?${action}\b[\s\S]{0,160}\b(?:issue|mission)\b`, 'i');
   const implementIssue = new RegExp(String.raw`^\s*(?:please\s+)?(?:implement|build|develop)\b[\s\S]{0,100}\b(?:github\s+)?issue\b`, 'i');
   return direct.test(message) || firstPerson.test(message) || implementIssue.test(message);
+}
+
+type IssueReference = { number: number; repository?: string };
+
+function parseIssueReference(reference: string, inMessage = false): IssueReference | undefined {
+  const input = reference.trim();
+  const patterns = [
+    /^https:\/\/github\.com\/([\w-]+\/[\w.-]+)\/issues\/(\d+)(?:[?#].*)?$/i,
+    /^([\w-]+\/[\w.-]+)#(\d+)$/,
+  ];
+  for (const pattern of patterns) {
+    const match = input.match(pattern);
+    if (match) {
+      const number = Number(match[2]);
+      return Number.isSafeInteger(number) && number > 0 ? { repository: match[1].toLowerCase(), number } : undefined;
+    }
+  }
+  if (/^\d+$/.test(input)) {
+    const number = Number(input);
+    return Number.isSafeInteger(number) && number > 0 ? { number } : undefined;
+  }
+  if (!inMessage) return undefined;
+
+  const url = input.match(/https:\/\/github\.com\/([\w-]+\/[\w.-]+)\/issues\/(\d+)(?:[?#][^\s]*)?/i);
+  const qualified = input.match(/\b([\w-]+\/[\w.-]+)#(\d+)\b/);
+  const issue = input.match(/\b(?:github\s+)?issue\s+#?(\d+)\b/i);
+  const match = url ?? qualified ?? issue;
+  if (!match) return undefined;
+  const number = Number(match[url || qualified ? 2 : 1]);
+  if (!Number.isSafeInteger(number) || number < 1) return undefined;
+  return url || qualified
+    ? { repository: match[1].toLowerCase(), number }
+    : { number };
+}
+
+function issueReferenceMatchesUserRequest(message: string, reference: string) {
+  const authorized = parseIssueReference(message, true);
+  const requested = parseIssueReference(reference);
+  return Boolean(authorized && requested && authorized.number === requested.number &&
+    (!authorized.repository || authorized.repository === requested.repository));
 }
 
 function hasExplicitReviewRemediationRequest(message: string) {
@@ -99,8 +138,12 @@ export function createProductOwnerTools(missions: MissionOperations, conversatio
       execute: async ({ reference }) => {
         if (!hasExplicitIssueMissionRequest(userMessage))
           throw new UserTurnAuthorizationError('Creating a GitHub issue mission requires the current user to ask for an issue to become a mission.');
-        const mission = await missions.createGitHubIssueMission(conversationId, reference);
-        if (mission.source_issue) issueMissionIntakeTurn.set(mission.id, userTurnId);
+        if (!issueReferenceMatchesUserRequest(userMessage, reference))
+          throw new UserTurnAuthorizationError('The issue reference must match the issue authorized by the current user message.');
+        const { mission, created } = await missions.createGitHubIssueMissionWithStatus(conversationId, reference);
+        if (created && mission.source_issue) {
+          issueMissionIntakeTurn.set(mission.id, userTurnId);
+        }
         return mission;
       },
       errorFunction: (_context, error) => `GitHub issue mission creation failed: ${error instanceof Error ? error.message : String(error)}`,
