@@ -1,6 +1,4 @@
 node_modules/
-factory/backend/data/
-factory/frontend/dist/
-factory/frontend/tsconfig.tsbuildinfo
-*.sqlite-shm
-*.sqlite-wal
+.env
+.env.*
+!.env.example
