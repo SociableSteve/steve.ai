@@ -116,10 +116,12 @@ Describe the delivery approach and what QA should challenge. Return {engineering
             { attempt, guidance, previousAssurance });
           implementation = await ask('Engineering', `Work on the brief in /work and run appropriate checks.
 For follow-up work, inspect the existing candidate and address the guidance. Change files only
-when needed. The runtime captures changes. Return {summary, verification} as strings.`, {
+when needed. Decide how best to verify the changes. Report any important behavior you could
+not verify and why. Return {summary, verification, gaps}. The first two are strings and gaps
+is an array of strings about material unverified behavior. Use an empty array when there are no such gaps.`, {
             brief, guidance, previousAssurance, previousImplementation: implementation
           }, engineering);
-          if (!nonempty(implementation?.summary) || !nonempty(implementation.verification)) {
+          if (!nonempty(implementation?.summary) || !nonempty(implementation.verification) || !strings(implementation.gaps)) {
             throw new Error('Engineering returned an incomplete implementation report');
           }
           await git(engineering, 'add', '--all');
@@ -156,19 +158,26 @@ This consultation does not revise the brief or accept the candidate. Return {gui
           try {
             const assessment = await ask('QA', `Independently evaluate this exact candidate in /work against the brief.
 Inspect relevant changes and run your own checks. Consider the requested focus and reach your own conclusion.
-Do not edit tracked source files. Return {passed, findings, verification} with a boolean and two strings.
-Only pass when the evidence supports readiness. Explain what you checked and any gaps.`, {
+Do not edit tracked source files. Decide whether important user-facing behavior needs browser verification.
+Return {passed, findings, verification, gaps}. Use a boolean and two strings, followed by an array
+of strings identifying material behavior you could not verify and why. Use an empty array when
+there are no material gaps. A lack of observed defects does not establish readiness. Only pass
+when the evidence supports readiness, including coverage of material behavior.`, {
               brief, original, candidate: mission.candidate, guidance: focus
             }, qa);
             if (typeof assessment?.passed !== 'boolean' || !nonempty(assessment.findings) ||
-                !nonempty(assessment.verification) || await git(qa, 'status', '--porcelain', '--untracked-files=no')) {
+                !nonempty(assessment.verification) || !strings(assessment.gaps) ||
+                await git(qa, 'status', '--porcelain', '--untracked-files=no')) {
               throw new Error('QA did not produce a valid assessment on the unchanged candidate');
             }
             mission.assurance = {
-              briefId: mission.briefId, candidate: mission.candidate, passed: assessment.passed,
-              findings: assessment.findings, verification: assessment.verification
+              briefId: mission.briefId, candidate: mission.candidate,
+              passed: assessment.passed && assessment.gaps.length === 0, reportedPassed: assessment.passed,
+              findings: assessment.findings, verification: assessment.verification, gaps: assessment.gaps
             };
-            record(mission, 'QA', 'Independent assessment recorded', mission.assurance);
+            record(mission, 'QA', assessment.gaps.length
+              ? 'Independent QA reported material verification gaps'
+              : 'Independent assessment recorded', mission.assurance);
           } catch (error) {
             assessmentFailure = {
               briefId: mission.briefId, candidate: mission.candidate, reason: error.message
@@ -179,7 +188,7 @@ Only pass when the evidence supports readiness. Explain what you checked and any
 
         phase(mission, 'evaluation', 'Mission Owner', 'Evaluating the delivery evidence');
         outcome = await ask('Mission Owner', `Decide the next action from the brief and the available evidence.
-A QA pass is one input. Continue if work remains or the evidence is insufficient.
+A QA pass is one input. Continue if work remains or the evidence is insufficient, including any material gaps.
 Choose "engineering" for outstanding implementation or engineering checks, "assurance" for another
 independent assessment on the same candidate, or "product" for consequential product guidance.
 Choose "ready" only when the brief is satisfied and the current candidate has a passing
@@ -195,6 +204,9 @@ Return {action, summary} with the reason and concrete guidance for any follow-up
         record(mission, 'Mission Owner', 'Reported delivery outcome', { ...outcome, attempt });
         history.push({ action, candidate: mission.candidate, assurance: mission.assurance, assessmentFailure, outcome });
         if (outcome.action === 'ready') {
+          if (mission.assurance?.gaps.length) {
+            throw new Error(`Material behavior remains unverified: ${mission.assurance.gaps.join('; ')}`);
+          }
           if (!mission.assurance?.passed) throw new Error('Delivery requires a passing independent assessment');
           break;
         }
