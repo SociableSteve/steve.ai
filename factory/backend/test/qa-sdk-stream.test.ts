@@ -11,6 +11,7 @@ import type { Mission } from '../src/missions.ts';
 import { OpenAIQAExecutor } from '../src/qa.ts';
 
 const mission: Mission = { id: 'sdk-qa', title: 'Independent SDK assessment', objective: 'Verify the original candidate',
+  source_issue: null,
   requirements: ['Read candidate source'], acceptance_criteria: ['Record verification'], constraints: ['Read only'],
   status: 'ready', archived: false, conversation_id: 'owner-conversation', created_at: '', updated_at: '',
   engineering_execution: null, engineering_executions: [], qa_assessments: [],

@@ -3,6 +3,7 @@ import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import type { EngineeringExecution, Mission } from './missions.ts';
 import type { EngineeringResult, EngineeringWorkspace, RepositoryOperations } from './engineering.ts';
+import type { GitHubIssue } from './engineering.ts';
 import { runCommand } from './command.ts';
 import { assertVerificationArgv, verificationEvidence } from './engineering.ts';
 
@@ -125,12 +126,47 @@ function githubRepository(remote: string) {
   return match[1];
 }
 
+function resolveIssueNumber(reference: string, configuredRepository: string) {
+  const input = reference.trim();
+  let repository = configuredRepository;
+  let numberText = input;
+  const url = input.match(/^https:\/\/github\.com\/([\w-]+\/[\w.-]+)\/issues\/(\d+)(?:[?#].*)?$/i);
+  const qualified = input.match(/^([\w-]+\/[\w.-]+)#(\d+)$/);
+  if (url) { repository = url[1]; numberText = url[2]; }
+  else if (qualified) { repository = qualified[1]; numberText = qualified[2]; }
+  else if (!/^\d+$/.test(input)) throw new Error('Use an issue number, owner/repository#number, or https://github.com/owner/repository/issues/number.');
+  if (repository.toLowerCase() !== configuredRepository.toLowerCase())
+    throw new Error(`Issue reference is for ${repository}, but the configured repository is ${configuredRepository}.`);
+  const number = Number(numberText);
+  if (!Number.isSafeInteger(number) || number < 1) throw new Error('GitHub issue number must be a positive integer.');
+  return number;
+}
+
 export class GitHubRepositoryOperations implements RepositoryOperations {
   readonly repositoryPath: string;
   readonly worktreeRoot: string;
   readonly baseBranch: string;
   private readonly commandRunner: typeof runCommand;
   private readonly gitRemoteUrl?: string;
+
+  async getIssue(reference: string, signal?: AbortSignal): Promise<GitHubIssue> {
+    const remote = this.gitRemoteUrl ?? await git(this.repositoryPath, ['remote', 'get-url', 'origin'], signal);
+    const repository = githubRepository(remote);
+    const issueNumber = resolveIssueNumber(reference, repository);
+    const response = JSON.parse(await run('gh', ['issue', 'view', String(issueNumber), '--repo', repository,
+      '--json', 'number,title,body,url,state,author,labels,assignees,milestone,createdAt,updatedAt'], this.repositoryPath, signal)) as {
+        number: number; title: string; body?: string; url: string; state: string;
+        author?: { login?: string }; labels?: { name: string }[]; assignees?: { login: string }[];
+        milestone?: { title: string } | null; createdAt: string; updatedAt: string;
+      };
+    if (!Number.isSafeInteger(response.number) || response.number !== issueNumber || typeof response.title !== 'string' ||
+      typeof response.url !== 'string' || typeof response.state !== 'string')
+      throw new Error('GitHub returned incomplete or mismatched issue details');
+    return { repository, number: response.number, url: response.url, title: response.title, body: response.body ?? '',
+      state: response.state, author: response.author?.login ?? null, labels: (response.labels ?? []).map(({ name }) => name),
+      assignees: (response.assignees ?? []).map(({ login }) => login), milestone: response.milestone?.title ?? null,
+      created_at: response.createdAt, updated_at: response.updatedAt };
+  }
 
   constructor(options: { repositoryPath?: string; worktreeRoot?: string; baseBranch?: string; commandRunner?: typeof runCommand; gitRemoteUrl?: string }) {
     if (!options.repositoryPath?.trim()) throw new Error('FACTORY_REPOSITORY_PATH must point to a configured GitHub checkout');
