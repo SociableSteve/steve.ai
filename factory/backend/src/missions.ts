@@ -79,6 +79,8 @@ export type MissionInput = {
 
 export type MissionRefinement = Partial<MissionInput>;
 
+export const remediationScopeMaxLength = 8_000;
+
 /** Deterministic mission capabilities exposed to the Product Owner's tools. */
 export interface MissionOperations {
   createMission(conversationId: string, input: MissionInput): Mission;
@@ -90,7 +92,7 @@ export interface MissionOperations {
   restoreMission(id: string): Mission;
   refineMission(id: string, changes: MissionRefinement): Mission;
   commissionMission(id: string): EngineeringExecution;
-  remediateMission(id: string): EngineeringExecution;
+  remediateMission(id: string, scope?: string): EngineeringExecution;
   commissionQA(id: string, commitSha: string): QAAssessment;
   reassessQA(id: string, commitSha: string): QAAssessment;
 }

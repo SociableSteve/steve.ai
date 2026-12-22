@@ -94,6 +94,8 @@ export class FactoryDatabase {
       this.connection.exec('ALTER TABLE engineering_executions ADD COLUMN model TEXT');
     if (!executionColumns.some(({ name }) => name === 'attempt_usage_json'))
       this.connection.exec('ALTER TABLE engineering_executions ADD COLUMN attempt_usage_json TEXT');
+    if (!executionColumns.some(({ name }) => name === 'remediation_scope'))
+      this.connection.exec('ALTER TABLE engineering_executions ADD COLUMN remediation_scope TEXT');
     if (legacyExists) this.restoreLegacyEngineeringExecutions(columns('engineering_executions_legacy').map(({ name }) => name));
     this.connection.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS one_active_engineering_execution ON engineering_executions(mission_id)

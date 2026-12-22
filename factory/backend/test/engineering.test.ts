@@ -435,35 +435,41 @@ test('Product Owner can repeatedly recover failed PR remediation without losing 
     },
   };
   let run = 0;
-  const executor: EngineeringExecutor = { async run(_mission, _workspace, _progress, onUsage, onVerification) {
+  const scope = 'Replace the wording gate, preserving deterministic mission and repository safeguards.';
+  const observedScopes: (string | undefined)[] = [];
+  const executor: EngineeringExecutor = { async run(_mission, workspace, _progress, onUsage, onVerification) {
     run++;
+    observedScopes.push(workspace.remediationScope);
     onUsage({ ...completeUsage, total_tokens: 10 });
     onVerification(passed);
     if (run === 3) throw new Error('simulated interrupted retry');
     return { summary: run === 1 ? 'Initial implementation' : 'Reviewed the existing implementation; no further edits were needed.',
       verification: passed, finished: true, noChangesJustified: run !== 1 };
   } };
-  const service = makeService('repeated-remediation-recovery.sqlite', executor, repository);
+  let service = makeService('repeated-remediation-recovery.sqlite', executor, repository);
   try {
     const mission = readyMission(service, 'Repeated remediation recovery');
     service.commissionMission(mission.id);
     const initial = await waitFor(service, mission.id, ['completed']);
     assert.equal(initial.pull_request_number, 42);
 
-    const tools = createProductOwnerTools(service, mission.conversation_id, 'engineering-commission-turn');
-    const remediate = tools.find(({ name }) => name === 'remediate_mission')!;
-    const invoke = () => remediate.invoke({} as never, JSON.stringify({ mission_id: mission.id }));
-    const firstRetry = await invoke() as unknown as { execution_id: string; status: string };
+    const invoke = (scope: string | null) => createProductOwnerTools(service, mission.conversation_id, 'engineering-commission-turn')
+      .find(({ name }) => name === 'remediate_mission')!.invoke({} as never, JSON.stringify({ mission_id: mission.id, scope }));
+    assert.throws(() => service.remediateMission(mission.id, ' '.repeat(3)), /Remediation scope must be/);
+    assert.throws(() => service.remediateMission(mission.id, 'x'.repeat(8_001)), /Remediation scope must be/);
+    const firstRetry = await invoke(` ${scope} `) as unknown as { execution_id: string; status: string };
     assert.equal(firstRetry.status, 'queued');
     const noOpRejected = await waitFor(service, mission.id, ['failed']);
     assert.match(noOpRejected.error ?? '', /unchanged candidate tree/);
 
-    const secondRetry = await invoke() as unknown as { execution_id: string; status: string };
+    await service.close();
+    service = makeService('repeated-remediation-recovery.sqlite', executor, repository);
+    const secondRetry = await invoke(null) as unknown as { execution_id: string; status: string };
     assert.equal(secondRetry.status, 'queued');
     const interrupted = await waitFor(service, mission.id, ['failed']);
     assert.match(interrupted.error ?? '', /simulated interrupted retry/);
 
-    const thirdRetry = await invoke() as unknown as { execution_id: string; status: string };
+    const thirdRetry = await invoke(null) as unknown as { execution_id: string; status: string };
     assert.equal(thirdRetry.status, 'queued');
     const recovered = await waitFor(service, mission.id, ['completed']);
     assert.equal(recovered.pull_request_number, 42);
@@ -483,6 +489,8 @@ test('Product Owner can repeatedly recover failed PR remediation without losing 
     assert.equal(new Set(refreshed.engineering_executions.map(({ branch }) => branch)).size, 1);
     assert.equal(new Set(refreshed.engineering_executions.map(({ worktree_path }) => worktree_path)).size, 1);
     assert.equal(publishAttempts, 3);
+    assert.deepEqual(observedScopes, [undefined, scope, scope, scope]);
+    assert.equal(refreshed.objective, mission.objective, 'execution scope must not rewrite the mission brief');
   } finally { await service.close(); }
 });
 

@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import type { AgentExecutor, AgentUsage } from '../src/agent.ts';
+import { createProductOwnerTools, type AgentExecutor, type AgentUsage } from '../src/agent.ts';
 import type { EngineeringExecutor, EngineeringWorkspace, RepositoryOperations, VerificationEvidence } from '../src/engineering.ts';
 import type { Mission } from '../src/missions.ts';
 import { GitHubRepositoryOperations } from '../src/repository.ts';
@@ -28,6 +28,18 @@ async function until(service: ConversationService, missionId: string, status: st
   }
   assert.fail(`Execution did not reach ${status}`);
 }
+
+test('PO remediation reports missing engineering configuration without queueing an execution', async () => {
+  const service = new ConversationService({ databasePath: ':memory:', model: 'owner', executor: { async run() { return usage; } } });
+  try {
+    const conversation = service.createConversation();
+    const mission = service.createMission(conversation.id, { title: 'Example', objective: 'Maintain behavior' });
+    const tool = createProductOwnerTools(service, conversation.id, 'retry-turn').find(({ name }) => name === 'remediate_mission')!;
+    const result = await tool.invoke({} as never, JSON.stringify({ mission_id: mission.id, scope: null }));
+    assert.match(String(result), /Engineering is not configured; set FACTORY_REPOSITORY_PATH/);
+    assert.deepEqual(service.getEngineeringExecutions(mission.id), []);
+  } finally { await service.close(); }
+});
 
 test('initial implementation followed by fresh review remediation reuses one PR and worktree', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'factory-remediation-'));

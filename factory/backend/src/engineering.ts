@@ -16,6 +16,7 @@ export type EngineeringWorkspace = {
   baseBranch: string;
   pullRequestNumber?: number;
   pullRequestUrl?: string;
+  remediationScope?: string;
   reviewFeedback?: string;
   qaRemediationFeedback?: string;
   rebaseConflict?: string;
@@ -307,7 +308,9 @@ export class OpenAIEngineeringExecutor implements EngineeringExecutor {
 
 ${workspace.pullRequestNumber ? 'This is a fresh review-remediation execution for an existing pull request. Independently inspect the current worktree and authoritative mission brief. Assess every supplied review finding: address valid actionable feedback, explain why any finding is invalid or already resolved, and add regression coverage for fixes. The platform will publish your changes to this existing pull request.' : 'This is an initial implementation execution.'}
 
-A no-op remediation is legitimate only after investigating every review finding, concluding no code change is justified, and recording each finding's disposition in the summary. Set noChangesJustified=true in finish_engineering and run appropriate verification; do not use this for an initial implementation.
+A no-op remediation is legitimate only after verifying that any commissioned remediation scope is already satisfied and investigating every review finding, concluding no code change is justified, and recording the evidence and each finding's disposition in the summary. Set noChangesJustified=true in finish_engineering and run appropriate verification; do not use this for an initial implementation.
+
+${workspace.remediationScope && workspace.pullRequestNumber ? `PRODUCT OWNER REMEDIATION SCOPE (for this execution only)\n${JSON.stringify(workspace.remediationScope)}\nDeliver this scope on the existing pull request within the mission and platform constraints. Review and QA findings are evidence to consider against that scope, not a substitute for it.\n` : ''}
 
 AUTHORITATIVE MISSION
 Title: ${mission.title}
@@ -339,7 +342,7 @@ ${workspace.pullRequestNumber ? `\nEXISTING PULL REQUEST\nNumber: #${workspace.p
       reasoning_tokens: 0, total_tokens: 0, elapsed_ms: 0, usage_status: 'partial' };
     let usage = initialUsage;
     const result = await run.run(agent, workspace.pullRequestNumber
-      ? 'Remediate the existing pull request using the mission brief and review feedback. Inspect current repository state before deciding which findings to address.'
+      ? 'Remediate the existing pull request using the mission brief and any Product Owner remediation scope. Inspect the current repository state and assess the review feedback against the requested work.'
       : 'Implement this mission now. Start by inspecting repository guidance and the existing implementation.', {
       stream: true, signal, maxTurns: this.maxTurns,
     });
