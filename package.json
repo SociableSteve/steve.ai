@@ -2,6 +2,16 @@
   "name": "steve-ai",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=26" },
-  "scripts": { "start": "node src/server.js", "test": "node --test" }
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test",
+    "browser:install": "PLAYWRIGHT_BROWSERS_PATH=0 playwright-core install --only-shell chromium",
+    "test:browser": "node --test verification/browser.js"
+  },
+  "dependencies": {
+    "playwright-core": "^1.66.1"
+  }
 }

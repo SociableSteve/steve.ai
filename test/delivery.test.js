@@ -18,7 +18,7 @@ async function waitFor(factory, id, statuses) {
   assert.fail(JSON.stringify(factory.list()));
 }
 
-async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt } = {}) {
+async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
   const remote = join(root, 'remote');
@@ -81,7 +81,7 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
           const stillDefective = defective && !(repair && input.previousAssurance);
           await writeFile(join(directory, 'answer.txt'), stillDefective ? '0\n' : '43\n');
         }
-        return { summary: 'Set the answer', verification: 'Read the new value' };
+        return { summary: 'Set the answer', verification: 'Read the new value', gaps: [] };
       }
       assert.equal(role, 'QA');
       assert.ok(!qaDirectories.includes(directory));
@@ -91,7 +91,9 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
       assert.equal(await git(directory, 'remote'), '');
       assert.equal(input.implementation, undefined);
       const answer = (await readFile(join(directory, 'answer.txt'), 'utf8')).trim();
-      return { passed: answer === (unchanged ? '42' : '43'), findings: `Saw ${answer}`, verification: 'Read answer.txt' };
+      return { passed: answer === (unchanged ? '42' : '43'), findings: `Saw ${answer}`, verification: 'Read answer.txt',
+        gaps: browserGap ? ['Could not verify form submission in Chromium'] : []
+      };
     },
     remote: {
       remote,
@@ -255,4 +257,15 @@ test('an earlier QA pass cannot authorize delivery after reassessment fails', as
   assert.ok(mission.events.some(event => event.message === 'Independent assessment recorded' && event.evidence.passed));
   assert.ok(!calls.includes('Publish'));
   assert.equal(await git(remote, 'rev-parse', 'main'), initial);
+});
+
+test('material browser coverage gaps prevent publication even if QA reports a pass', async (t) => {
+  const { factory, calls, url } = await fixture(t, { browserGap: true });
+  const mission = await waitFor(factory, await submit(url), ['blocked', 'delivered']);
+  assert.equal(mission.status, 'blocked');
+  assert.equal(mission.assurance.reportedPassed, true);
+  assert.equal(mission.assurance.passed, false);
+  assert.deepEqual(mission.assurance.gaps, ['Could not verify form submission in Chromium']);
+  assert.match(mission.events.at(-1).message, /Could not verify form submission in Chromium/);
+  assert.ok(!calls.includes('Publish'));
 });

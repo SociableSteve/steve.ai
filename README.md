@@ -12,6 +12,8 @@ Pick a GitHub repository with an existing PR workflow and squash merges enabled.
 export FACTORY_REPOSITORY=owner/test-repo
 export FACTORY_CHECKS=test
 # Supply OPENAI_API_KEY to this process.
+npm ci
+npm run browser:install
 npm start
 ```
 
@@ -24,13 +26,15 @@ Open [the factory UI](http://127.0.0.1:3000). Ask about the configured repositor
 - `FACTORY_DEPLOYMENT_ENVIRONMENT` optionally names a GitHub deployment environment to observe for the merge commit. An unconfigured or unconfirmed deployment is reported separately from the merge.
 - `PORT` defaults to `3000`. The UI listens on loopback for the local operator.
 
-Engineering and QA each get an isolated checkout. Their shell has the standard host Linux tools and the Node runtime, with no host home directory, network or runtime credentials. Start with a target whose local verification is possible with those tools. Existing repository CI runs through GitHub with its own environment.
+Engineering and QA each get an isolated checkout. Their shell has the standard host Linux tools and the Node runtime, with a private loopback network and without host network access, the host home directory, or runtime credentials. Start with a target whose local verification is possible with those tools. Existing repository CI runs through GitHub with its own environment.
+
+Engineering and QA can each test local web flows with Playwright and headless Chromium. Start the app and browser within one shell call so they share the same isolated loopback. Browser setup is optional for missions that do not need it. If Chromium reports missing Linux libraries, install them with `npx playwright-core install-deps chromium`. When important behaviour cannot be exercised, QA records the coverage gap in its assessment and the Mission Owner decides how to proceed.
 
 The factory runs one pod at a time. The Mission Owner can commission further Engineering, request fresh independent QA on the same candidate, or seek product guidance when evidence or work is outstanding. The runtime records each decision and assessment and allows up to three delivery attempts. Publication requires a passing independent assessment for the final candidate. Unresolved blockers are recorded with the phase and evidence. On restart, in-flight missions are marked interrupted and their workspaces are retained. Automatic resume, issue intake, independent conversations and concurrent pods are subsequent increments.
 
 ## Verify
 
-Run `npm test`. The integration tests exercise the local HTTP entry point, real Git checkouts and refs, independent QA decisions, and the publish/CI/merge interface. They include a QA rejection, a SHA-conditional merge rejection and an independently verified no-change outcome.
+Run `npm test`. The integration tests exercise the local HTTP entry point, real Git checkouts and refs, independent QA decisions, and the publish/CI/merge interface. They include a QA rejection, a SHA-conditional merge rejection and an independently verified no-change outcome. Run `npm run test:browser` after browser installation to exercise a real browser in the Engineering and QA sandboxes.
 
 ## Specifications
 
