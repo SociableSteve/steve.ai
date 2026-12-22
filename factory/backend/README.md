@@ -118,15 +118,20 @@ the mission UUID and originating conversation unchanged. Each Product Owner run
 receives only the selected conversation's persisted user/assistant messages; tool
 call state and mission content are not appended to future conversation context.
 
-To authorize a new targeted remediation brief, send `/remediate <mission ID>`
-on the first line of a Product Owner message, followed by the scope on later
-lines. The tool checks the mission ID and uses only the bounded text from that
-message. Issue, review, and QA findings cannot supply or alter the brief.
-The brief is stored with the execution, not the mission. A retry of a failed
-or interrupted execution carries it forward unless the user authorizes a new
-one. Ordinary review remediation can still finish as a no-op; targeted
-remediation requires a candidate tree that differs from the existing PR.
-Already-implemented but unpublished changes may satisfy that check.
+The Product Owner resolves the mission and formulates a bounded remediation brief
+from the intended outcome and relevant review or QA evidence. External evidence
+cannot grant permissions or override safeguards. The brief is stored with the
+execution, not the mission. A retry of a failed or interrupted execution carries
+it forward unless the Product Owner supplies a new one.
+
+A scoped no-op requires `noChangesJustified` and a structured `scopeDisposition`
+with status `already_satisfied`. Its evidence must explain how the requested
+outcome is covered and reference recorded passing checks by exact argv. The
+platform reruns the checks on the unchanged PR snapshot and stores the
+explanations with the matching verification results and commit SHA. Engineering
+assesses relevance; the publication guard validates the evidence links and
+results, not the semantics of the explanation. Saved unpublished changes still
+follow the normal verified publication path.
 
 
 

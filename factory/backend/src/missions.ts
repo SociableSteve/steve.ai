@@ -1,3 +1,5 @@
+import type { VerificationEvidence } from './engineering.ts';
+
 export type MissionStatus = 'draft' | 'ready';
 export type QAStatus = 'queued' | 'preparing' | 'assessing' | 'completed' | 'failed';
 export type QAFinding = { id: string; severity: 'critical' | 'high' | 'medium' | 'low' | 'info'; title: string; evidence: string; requirement?: string };
@@ -20,7 +22,7 @@ export type EngineeringAttempt = {
   model: string | null;
   status: EngineeringStatus;
   usage: EngineeringUsage;
-  verification: { command: string; exit_code: number; summary: string }[];
+  verification: VerificationEvidence[];
   outcome: string;
   completed_at: string | null;
 };
@@ -30,7 +32,7 @@ export type EngineeringExecution = {
   status: EngineeringStatus;
   progress: { at: string; message: string }[];
   usage: EngineeringUsage;
-  verification: { command: string; exit_code: number; summary: string }[];
+  verification: VerificationEvidence[];
   attempt_history: EngineeringAttempt[];
   attempt_usage: EngineeringUsage;
   repository_url: string | null;
