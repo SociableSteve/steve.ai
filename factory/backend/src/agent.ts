@@ -42,11 +42,13 @@ function isUserSupplied(text: string, message: string) {
 }
 
 function hasExplicitImplementationRequest(message: string) {
-  if (/\b(?:do not|don't|never|not yet|without)\b[\s\S]{0,50}\b(?:implement|commission|start engineering|begin implementation|build|develop)\b/i.test(message)) return false;
-  return /^\s*(?:please\s+)?(?:go ahead and\s+)?(?:implement|commission|start engineering|begin implementation|build|develop)\b/i.test(message) ||
-    /\b(?:please|I want you to|I authorize you to|go ahead and|you may)\s+(?:now\s+)?(?:implement|commission|start engineering|begin implementation|build|develop)\b/i.test(message) ||
-    /\b(?:implement|commission)\s+(?:this|the|that|issue|mission)\b/i.test(message) ||
-    /\bcan you\s+(?:please\s+)?(?:implement|commission|start engineering|begin implementation|build|develop)\b/i.test(message);
+  // Commissioning is consequential work, so only accept clear directives or
+  // authorization statements. Do not infer intent from questions,
+  // explanations, suggestions, or sentences containing a negation.
+  if (message.includes('?') || /\b(?:not|never|without|avoid|decline|don't|do not|doesn't|does not|didn't|did not|can't|cannot|won't|will not|shouldn't|should not|wouldn't|would not|mustn't|must not|needn't|need not)\b/i.test(message)) return false;
+  const action = '(?:implement|commission|start engineering|begin implementation|build|develop)';
+  return new RegExp(`^\\s*(?:please\\s+)?(?:go ahead and\\s+)?${action}\\b`, 'i').test(message) ||
+    new RegExp(`^\\s*(?:I want you to|I authorize you to|you may)\\s+(?:now\\s+)?${action}\\b`, 'i').test(message);
 }
 
 const missionFields = {

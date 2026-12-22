@@ -165,6 +165,20 @@ test('Product Owner retrieves, creates source-linked issue missions once, and co
     assert.deepEqual(promoted.acceptance_criteria, ['Users can complete the workflow']);
     assert.deepEqual(promoted.constraints, created.constraints);
     assert.equal(service.listMissions().length, 1);
+    for (const [index, message] of [
+      'Can you explain how to implement this mission?',
+      'We should not implement this mission.',
+      'I do not want you to implement this mission.',
+      'Could you implement this mission?',
+      'We should implement this mission.',
+      'The phrase "please implement this mission" is an example of a directive.',
+      'I want to discuss the wording: "I authorize you to implement this mission."',
+    ].entries()) {
+      const ambiguousTurn = createProductOwnerTools(service, conversation.id, `ambiguous-implementation-turn-${index}`, message);
+      const blocked = await invoke(ambiguousTurn, 'commission_mission', { mission_id: created.id });
+      assert.match(blocked as string, /requires an explicit implementation request/i, `must reject: ${message}`);
+      assert.equal(service.getEngineeringExecution(created.id), null, `must not start engineering: ${message}`);
+    }
     const implementationTurn = createProductOwnerTools(service, conversation.id, 'explicit-implementation-turn', 'Please implement this ready mission.');
     const commissioned = await invoke(implementationTurn, 'commission_mission', { mission_id: created.id }) as { mission_id: string };
     assert.equal(commissioned.mission_id, created.id);
