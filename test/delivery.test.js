@@ -18,7 +18,7 @@ async function waitFor(factory, id, statuses) {
   assert.fail(JSON.stringify(factory.list()));
 }
 
-async function fixture(t, { defective = false, stale = false, unchanged = false } = {}) {
+async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
   const remote = join(root, 'remote');
@@ -34,9 +34,19 @@ async function fixture(t, { defective = false, stale = false, unchanged = false 
   const repository = 'owner/test';
   const factory = createFactory({
     data, repository, base: 'main',
-    agent: async (role, instructions, input, { directory, record }) => {
+    agent: async (role, instructions, input, { directory, readOnly, record }) => {
       calls.push(role);
       record('Model response', { usage: { total_tokens: 10 } });
+      if (role === 'Product Owner' && input.commit) {
+        assert.equal(readOnly, true);
+        assert.equal(await git(directory, 'rev-parse', 'HEAD'), initial);
+        assert.equal(await git(directory, 'remote'), '');
+        const answer = (await readFile(join(directory, 'answer.txt'), 'utf8')).trim();
+        return { answer: `The repository contains answer.txt with the value ${answer}.` };
+      }
+      if (role === 'Product Owner' && input.messages?.[0].text === 'What does this repo do?') {
+        return { inspect: true };
+      }
       if (role === 'Product Owner' && input.messages) return {
         objective: 'Set the answer', requirements: ['Set the requested answer'],
         acceptance: ['Read the expected number from answer.txt'], constraints: [], assumptions: []
@@ -45,7 +55,15 @@ async function fixture(t, { defective = false, stale = false, unchanged = false 
       if (role === 'Mission Owner' && input.assurance) return { ready: true, summary: 'Pod recommends delivery.' };
       if (role === 'Mission Owner') return { engineering: 'Update the answer', assurance: 'Read the answer from the candidate' };
       if (role === 'Engineering') {
-        if (!unchanged) await writeFile(join(directory, 'answer.txt'), defective ? '0\n' : '43\n');
+        if (input.previousAssurance) {
+          assert.equal(input.previousAssurance.passed, false);
+          assert.equal(await git(directory, 'rev-parse', 'HEAD'), input.previousAssurance.candidate);
+          assert.equal(await readFile(join(directory, 'answer.txt'), 'utf8'), '0\n');
+        }
+        if (!unchanged) {
+          const stillDefective = defective && !(repair && input.previousAssurance);
+          await writeFile(join(directory, 'answer.txt'), stillDefective ? '0\n' : '43\n');
+        }
         return { summary: 'Set the answer', verification: 'Read the new value' };
       }
       assert.equal(role, 'QA');
@@ -90,10 +108,10 @@ async function fixture(t, { defective = false, stale = false, unchanged = false 
   return { factory, calls, git, remote, initial, url };
 }
 
-async function submit(url) {
+async function submit(url, text = 'Please set the answer.') {
   const response = await fetch(`${url}/api/missions`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text: 'Please set the answer.' })
+    body: JSON.stringify({ text })
   });
   assert.equal(response.status, 202);
   return (await response.json()).id;
@@ -115,7 +133,8 @@ test('web request progresses through independent assurance, CI, and merge', asyn
 test('a QA finding prevents publication even when the Mission Owner recommends delivery', async (t) => {
   const { factory, calls, git, remote, initial, url } = await fixture(t, { defective: true });
   const mission = await waitFor(factory, await submit(url), ['blocked']);
-  assert.deepEqual(calls, ['Product Owner', 'Mission Owner', 'Engineering', 'QA', 'Mission Owner']);
+  assert.deepEqual(calls, ['Product Owner', 'Mission Owner', 'Engineering', 'QA', 'Mission Owner', 'Engineering']);
+  assert.match(mission.events.at(-1).message, /left the rejected candidate unchanged/);
   assert.equal(mission.assurance.passed, false);
   assert.equal(await git(remote, 'rev-parse', 'main'), initial);
 });
@@ -133,4 +152,32 @@ test('a verified unchanged base satisfies the mission without a PR', async (t) =
   assert.equal(mission.candidate, initial);
   assert.equal(mission.assurance.candidate, initial);
   assert.ok(!calls.includes('Publish'));
+});
+
+test('a repository question returns the Product Owner answer without a delivery pod', async (t) => {
+  const { factory, calls, git, remote, initial, url } = await fixture(t);
+  const id = await submit(url, 'What does this repo do?');
+  const mission = await waitFor(factory, id, ['answered', 'blocked']);
+  assert.equal(mission.status, 'answered', JSON.stringify(mission.events));
+  const [visible] = await (await fetch(`${url}/api/missions`)).json();
+  assert.equal(visible.answer, 'The repository contains answer.txt with the value 42.');
+  assert.deepEqual(calls, ['Product Owner', 'Product Owner']);
+  assert.deepEqual(mission.events.at(-1).evidence, { repository: 'owner/test', commit: initial });
+  assert.equal(await git(remote, 'for-each-ref', '--format=%(refname)', 'refs/heads'), 'refs/heads/main');
+});
+
+test('a QA rejection triggers Engineering remediation and fresh QA before publication', async (t) => {
+  const { factory, calls, git, remote, url } = await fixture(t, { defective: true, repair: true });
+  const mission = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  assert.deepEqual(calls, [
+    'Product Owner', 'Mission Owner', 'Engineering', 'QA', 'Mission Owner',
+    'Engineering', 'QA', 'Mission Owner', 'Product Owner', 'Publish', 'CI', 'Merge'
+  ]);
+  const assessments = mission.events.filter(event => event.role === 'QA' &&
+    event.message === 'Independent assessment recorded').map(event => event.evidence);
+  assert.deepEqual(assessments.map(item => item.passed), [false, true]);
+  assert.notEqual(assessments[0].candidate, assessments[1].candidate);
+  assert.equal(assessments[1].candidate, await git(remote, 'rev-parse', 'main'));
+  assert.equal(mission.acceptance.candidate, assessments[1].candidate);
 });

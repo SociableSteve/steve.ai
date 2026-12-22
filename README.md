@@ -15,7 +15,7 @@ export FACTORY_CHECKS=test
 npm start
 ```
 
-Open [the factory UI](http://127.0.0.1:3000). Describe the outcome in natural language. Follow the mission on the page, including any clarification, the brief, the candidate SHA, verification, acceptance, token usage, GitHub CI and merge. A mission that verifies existing behaviour can finish without a PR.
+Open [the factory UI](http://127.0.0.1:3000). Ask about the configured repository or describe a change in natural language. The Product Owner answers repository questions directly from a read-only checkout. Follow delivery missions on the page, including any clarification, the brief, the candidate SHA, verification, acceptance, token usage, GitHub CI and merge. A mission that verifies existing behaviour can finish without a PR.
 
 - `FACTORY_BASE` defaults to `main`. Set `FACTORY_CHECKS` to the comma-separated GitHub check names that must report success before merge.
 - `FACTORY_DATA` defaults to `.factory-v2`. It holds SQLite mission history and the mission checkouts.
@@ -26,7 +26,7 @@ Open [the factory UI](http://127.0.0.1:3000). Describe the outcome in natural la
 
 Engineering and QA each get an isolated checkout. Their shell has the standard host Linux tools and the Node runtime, with no host home directory, network or runtime credentials. Start with a target whose local verification is possible with those tools. Existing repository CI runs through GitHub with its own environment.
 
-The first increment runs one pod at a time and records blockers with the phase and evidence. On restart, in-flight missions are marked interrupted and their workspaces are retained. Automatic remediation and resume, issue intake, independent conversations and concurrent pods are subsequent increments.
+The factory runs one pod at a time. If independent QA rejects a candidate, the Mission Owner directs one remediation attempt and the runtime commissions fresh QA for the revised candidate. Unresolved blockers are recorded with the phase and evidence. On restart, in-flight missions are marked interrupted and their workspaces are retained. Automatic resume, issue intake, independent conversations and concurrent pods are subsequent increments.
 
 ## Verify
 
