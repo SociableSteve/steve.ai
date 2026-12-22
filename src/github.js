@@ -12,6 +12,7 @@ export function github({ repository, base, checks, deploymentEnvironment,
 
   return {
     remote: `https://github.com/${repository}.git`,
+    lookup: view,
     async publish({ branch, candidate, brief, id }) {
       const existing = JSON.parse(await pr('list', [
         '--head', branch, '--base', base, '--state', 'all', '--json', 'number'

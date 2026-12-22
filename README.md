@@ -23,6 +23,7 @@ Open [the factory UI](http://127.0.0.1:3000). Ask about the configured repositor
 - `FACTORY_DATA` defaults to `.factory-v2`. It holds SQLite mission history and the mission checkouts.
 - `FACTORY_MODEL` defaults to `gpt-6-luna`. `FACTORY_PO_MODEL`, `FACTORY_MO_MODEL`, `FACTORY_ENGINEERING_MODEL` and `FACTORY_QA_MODEL` optionally override the default model. Use models that support JSON output and, for Engineering and QA, tool calls.
 - `FACTORY_AGENT_TURNS` and `FACTORY_COMPLETION_TOKENS` bound tool-enabled model turns and completion tokens per turn.
+- `FACTORY_MISSION_MODEL_CALLS` (default 100) caps actual model requests in each run, including tool-use turns. `FACTORY_MISSION_RUN_SECONDS` (default 1800) bounds agent work and new delivery operations. Resuming starts a new resource budget and retains cumulative usage.
 - `FACTORY_DEPLOYMENT_ENVIRONMENT` optionally names a GitHub deployment environment to observe for the merge commit. An unconfigured or unconfirmed deployment is reported separately from the merge.
 - `PORT` defaults to `3000`. The UI listens on loopback for the local operator.
 
@@ -30,7 +31,7 @@ Engineering and QA each get an isolated checkout. Their shell has the standard h
 
 Engineering and QA can each test local web flows with Playwright and headless Chromium. Start the app and browser within one shell call so they share the same isolated loopback. Browser setup is optional for missions that do not need it. If Chromium reports missing Linux libraries, install them with `npx playwright-core install-deps chromium`. When important behaviour cannot be exercised, QA records the coverage gap in its assessment and the Mission Owner decides how to proceed.
 
-The factory runs one pod at a time. The Mission Owner can commission further Engineering, request fresh independent QA on the same candidate, or seek product guidance when evidence or work is outstanding. The runtime records each decision and assessment and allows up to three delivery attempts. Publication requires a passing independent assessment for the final candidate. Unresolved blockers are recorded with the phase and evidence. On restart, in-flight missions are marked interrupted and their workspaces are retained. Automatic resume, issue intake, independent conversations and concurrent pods are subsequent increments.
+The factory runs one pod at a time. The Mission Owner can commission further Engineering, request fresh independent QA on the same candidate, or seek product guidance when evidence or work is outstanding. The runtime records each decision and assessment. The Mission Owner can continue within the configured resource limits. Use **Resume mission** on a blocked or interrupted mission to continue with its preserved checkout, brief, and execution history. Resume fetches the latest target branch and preserves existing work when integrating it. Engineering reviews unfinished work and resolves any integration conflicts before QA. A resumed mission gets fresh independent QA before publication. The runtime reconciles a confirmed merge if a previous run was interrupted while reporting delivery. On restart, in-flight missions are marked interrupted. Issue intake, independent conversations and concurrent pods are subsequent increments.
 
 ## Verify
 
