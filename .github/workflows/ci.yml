@@ -25,4 +25,7 @@ jobs:
           else
             git show --format= --check HEAD
           fi
-      # Add application tests when the V2 implementation is introduced.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - run: npm test
