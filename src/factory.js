@@ -37,27 +37,53 @@ export function createFactory({ data, repository, base, agent, remote }) {
   }
 
   for (const mission of list()) {
-    if (!['clarification', 'blocked', 'delivered', 'satisfied', 'interrupted'].includes(mission.status)) {
+    if (!['clarification', 'blocked', 'delivered', 'satisfied', 'answered', 'interrupted'].includes(mission.status)) {
       phase(mission, 'interrupted', 'Runtime', 'Execution interrupted. Workspaces and recorded evidence were retained.');
     }
   }
 
   async function execute(mission) {
-    const ask = (role, instructions, input, directory) => agent(role, instructions, input, {
-      directory, record: (message, evidence) => record(mission, role, message, evidence)
+    const ask = (role, instructions, input, directory, readOnly) => agent(role, instructions, input, {
+      directory, readOnly, record: (message, evidence) => record(mission, role, message, evidence)
     });
+    const directory = join(data, mission.id);
+    async function checkout(name) {
+      mkdirSync(directory, { recursive: true });
+      const workspace = join(directory, name);
+      await git(directory, 'clone', '--no-tags', '--single-branch', '--branch', base, '--', remote.remote, workspace);
+      await git(workspace, 'remote', 'remove', 'origin');
+      return workspace;
+    }
     try {
       phase(mission, 'briefing', 'Product Owner', 'Interpreting the request');
-      const brief = await ask('Product Owner', `Define a mission for this configured product repository.
-Proceed with reasonable low-risk assumptions. Ask a focused question only for consequential ambiguity.
-Return either {question} or {objective, requirements, acceptance, constraints, assumptions}.
-The first field is a string and the four other fields in a brief are arrays of strings.
-Keep the initial mission achievable within one repository.`, {
+      const brief = await ask('Product Owner', `Interpret the user's intent for the configured repository.
+For an informational request, such as asking what the repository does or how to use it,
+return {inspect: true} so you can answer from the repository. Commission delivery only
+when the user requests an outcome that may require a repository change.
+Proceed with reasonable low-risk assumptions. For consequential ambiguity return {question} with a focused question.
+For delivery return {objective, requirements, acceptance, constraints, assumptions}.
+The objective is a string and the four other fields are arrays of strings.`, {
         repository, messages: mission.messages
       });
       if (nonempty(brief?.question)) {
         mission.messages.push({ role: 'Product Owner', text: brief.question });
         phase(mission, 'clarification', 'Product Owner', brief.question);
+        return;
+      }
+      if (brief?.inspect === true) {
+        phase(mission, 'inspection', 'Product Owner', 'Inspecting the configured repository');
+        const workspace = await checkout('inspection');
+        const commit = await git(workspace, 'rev-parse', 'HEAD');
+        const result = await ask('Product Owner', `Answer the user's question directly from the read-only checkout
+in /work. Inspect the relevant files. Identify the source paths for your claims and explain
+any important evidence gaps. For a small repository, describe what is present on its own terms.
+Return {answer} as a plain-text string for the user.`, {
+          repository, commit, messages: mission.messages
+        }, workspace, true);
+        if (!nonempty(result?.answer)) throw new Error('Product Owner returned no answer');
+        mission.answer = result.answer.trim();
+        mission.messages.push({ role: 'Product Owner', text: mission.answer });
+        phase(mission, 'answered', 'Product Owner', 'Answered from the repository', { repository, commit });
         return;
       }
       if (!nonempty(brief?.objective) || !['requirements', 'acceptance', 'constraints', 'assumptions']
@@ -72,61 +98,73 @@ Describe the delivery approach and what QA should challenge. Return {engineering
       if (!nonempty(plan?.engineering) || !nonempty(plan.assurance)) {
         throw new Error('Mission Owner returned an incomplete delivery plan');
       }
-      const directory = join(data, mission.id);
-      mkdirSync(directory);
-      const engineering = join(directory, 'engineering');
-      const qa = join(directory, 'qa');
+      const engineering = await checkout('engineering');
       mission.branch = `factory/v2-${mission.id}`;
-      await git(directory, 'clone', '--no-tags', '--single-branch', '--branch', base, '--', remote.remote, engineering);
       const original = await git(engineering, 'rev-parse', 'HEAD');
-      // Remove the remote before any model can inspect the checkout.
-      await git(engineering, 'remote', 'remove', 'origin');
-      phase(mission, 'implementation', 'Mission Owner', 'Commissioned Engineering', plan.engineering);
-      const implementation = await ask('Engineering', `Implement the brief in /work and run appropriate tests.
+      const maxAttempts = 2;
+      let outcome;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const qa = join(directory, `qa-${attempt}`);
+        const previous = mission.assurance;
+        const guidance = attempt === 1 ? plan.engineering : outcome.summary;
+        phase(mission, 'implementation', 'Mission Owner',
+          attempt === 1 ? 'Commissioned Engineering' : 'Commissioned remediation from QA findings',
+          { attempt, guidance, previous });
+        const implementation = await ask('Engineering', `Implement the brief in /work and run appropriate tests. If a prior assessment is provided,
+inspect the existing work and address the findings while preserving useful changes.
 The runtime will capture the changed files, including untracked files which are not ignored.
 Return {summary, verification} as strings. Report remaining problems honestly.`, {
-        brief, guidance: plan.engineering
-      }, engineering);
-      if (!nonempty(implementation?.summary) || !nonempty(implementation.verification)) {
-        throw new Error('Engineering returned an incomplete implementation report');
-      }
-      await git(engineering, 'add', '--all');
-      if (await git(engineering, 'diff', '--cached', '--name-only')) {
-        await git(engineering, '-c', 'user.name=steve.ai', '-c', 'user.email=factory@users.noreply.github.com',
-          '-c', 'commit.gpgSign=false', 'commit', '-m', brief.objective);
-      }
-      mission.candidate = await git(engineering, 'rev-parse', 'HEAD');
-      record(mission, 'Engineering', 'Candidate captured', { ...implementation, candidate: mission.candidate });
-      await git(directory, 'clone', '--no-local', '--no-tags', '--', engineering, qa);
-      await git(qa, 'checkout', '--detach', mission.candidate);
-      await git(qa, 'remote', 'remove', 'origin');
-      phase(mission, 'assurance', 'Mission Owner', 'Commissioned independent QA', plan.assurance);
-      const assessment = await ask('QA', `Independently evaluate this exact candidate in /work against the brief.
+          brief, guidance, previousAssurance: previous
+        }, engineering);
+        if (!nonempty(implementation?.summary) || !nonempty(implementation.verification)) {
+          throw new Error('Engineering returned an incomplete implementation report');
+        }
+        await git(engineering, 'add', '--all');
+        if (await git(engineering, 'diff', '--cached', '--name-only')) {
+          await git(engineering, '-c', 'user.name=steve.ai', '-c', 'user.email=factory@users.noreply.github.com',
+            '-c', 'commit.gpgSign=false', 'commit', '-m', brief.objective);
+        }
+        mission.candidate = await git(engineering, 'rev-parse', 'HEAD');
+        if (previous?.candidate === mission.candidate) {
+          throw new Error(`Remediation left the rejected candidate unchanged. ${previous.findings}`);
+        }
+        delete mission.assurance;
+        record(mission, 'Engineering', 'Candidate captured', { ...implementation, candidate: mission.candidate });
+        await git(directory, 'clone', '--no-local', '--no-tags', '--', engineering, qa);
+        await git(qa, 'checkout', '--detach', mission.candidate);
+        await git(qa, 'remote', 'remove', 'origin');
+        phase(mission, 'assurance', 'Mission Owner', 'Commissioned independent QA', plan.assurance);
+        const assessment = await ask('QA', `Independently evaluate this exact candidate in /work against the brief.
 Inspect relevant changes and run your own checks. Do not edit tracked source files.
 Return {passed, findings, verification} with a boolean and two strings.
 Only pass when the evidence supports readiness. Explain what you checked and any gaps.`, {
-        brief, original, candidate: mission.candidate, guidance: plan.assurance
-      }, qa);
-      if (typeof assessment?.passed !== 'boolean' || !nonempty(assessment.findings) ||
-          !nonempty(assessment.verification) || await git(qa, 'status', '--porcelain', '--untracked-files=no')) {
-        throw new Error('QA did not produce a valid assessment on the unchanged candidate');
-      }
-      mission.assurance = {
-        briefId: mission.briefId, candidate: mission.candidate, passed: assessment.passed,
-        findings: assessment.findings, verification: assessment.verification
-      };
-      record(mission, 'QA', 'Independent assessment recorded', mission.assurance);
-      phase(mission, 'evaluation', 'Mission Owner', 'Evaluating the delivery evidence');
-      const outcome = await ask('Mission Owner', `Evaluate the Engineering and independent QA reports.
-Recommend delivery only when assurance supports it. If blocked, explain the next useful action.
+          brief, original, candidate: mission.candidate, guidance: plan.assurance
+        }, qa);
+        if (typeof assessment?.passed !== 'boolean' || !nonempty(assessment.findings) ||
+            !nonempty(assessment.verification) || await git(qa, 'status', '--porcelain', '--untracked-files=no')) {
+          throw new Error('QA did not produce a valid assessment on the unchanged candidate');
+        }
+        mission.assurance = {
+          briefId: mission.briefId, candidate: mission.candidate, passed: assessment.passed,
+          findings: assessment.findings, verification: assessment.verification
+        };
+        record(mission, 'QA', 'Independent assessment recorded', mission.assurance);
+        phase(mission, 'evaluation', 'Mission Owner', 'Evaluating the delivery evidence');
+        outcome = await ask('Mission Owner', `Evaluate the Engineering and independent QA reports.
+Recommend delivery only when assurance supports it. If QA found a defect or verification gap, give Engineering concrete remediation guidance in the summary.
 Return {ready, summary} as a boolean and a string.`, {
-        brief, implementation, assurance: mission.assurance
-      });
-      if (!nonempty(outcome?.summary) || typeof outcome.ready !== 'boolean') {
-        throw new Error('Mission Owner returned an incomplete outcome');
+          brief, implementation, assurance: mission.assurance
+        });
+        if (!nonempty(outcome?.summary) || typeof outcome.ready !== 'boolean') {
+          throw new Error('Mission Owner returned an incomplete outcome');
+        }
+        record(mission, 'Mission Owner', 'Reported delivery outcome', outcome);
+        if (mission.assurance.passed) {
+          if (!outcome.ready) throw new Error(outcome.summary);
+          break;
+        }
+        if (attempt === maxAttempts) throw new Error(`QA still rejects the candidate after remediation. ${outcome.summary}`);
       }
-      record(mission, 'Mission Owner', 'Reported delivery outcome', outcome);
-      if (!mission.assurance.passed || !outcome.ready) throw new Error(outcome.summary);
       const acceptance = await ask('Product Owner', `Make the final product decision using the brief and pod evidence.
 Accept only when the brief is satisfied. Return {accepted, reason} as a boolean and a string.`, {
         brief, outcome, assurance: mission.assurance

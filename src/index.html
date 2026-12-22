@@ -13,6 +13,7 @@
   button { cursor: pointer; font: inherit; padding: .45rem .9rem; }
   button:disabled { cursor: wait; }
   time { color: GrayText; }
+  .answer { white-space: pre-wrap; overflow-wrap: anywhere; }
   summary { cursor: pointer; }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85rem; }
   li { margin: .55rem 0; overflow-wrap: anywhere; }
@@ -74,15 +75,19 @@
       missions.prepend(article);
       view = {
         title: add(article, 'h3'), status: add(article, 'p'),
-        link: add(article, 'a'), replies: add(article, 'div'),
+        answer: add(article, 'p'), link: add(article, 'a'), replies: add(article, 'div'),
         events: add(article, 'ol'), eventsShown: 0
       };
+      view.answer.className = 'answer';
+      view.answer.setAttribute('aria-live', 'polite');
       articles.set(mission.id, view);
     }
     view.title.textContent = mission.brief?.objective ?? mission.messages[0].text;
     const tokens = mission.events.reduce((sum, event) => sum + (event.evidence?.usage?.total_tokens ?? 0), 0);
     view.status.textContent = [mission.status, tokens ? tokens.toLocaleString() + ' model tokens' : '',
       mission.deployment ? 'Deployment ' + mission.deployment.state : ''].filter(Boolean).join(' · ');
+    if (view.answer.textContent !== (mission.answer ?? '')) view.answer.textContent = mission.answer ?? '';
+    view.answer.hidden = !mission.answer;
     if (mission.pr?.url?.startsWith('https://github.com/')) {
       view.link.href = mission.pr.url;
       view.link.textContent = 'Pull request #' + mission.pr.number;

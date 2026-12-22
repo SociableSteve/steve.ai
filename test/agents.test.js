@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createAgents } from '../src/agents.js';
+
+test('Luna Chat Completions disables reasoning only for tool-enabled requests', async (t) => {
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, { body }) => {
+    requests.push(JSON.parse(body));
+    return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
+  });
+  const agent = createAgents({
+    apiKey: 'test-key', model: 'gpt-6-luna', models: { QA: 'gpt-5-mini' }
+  });
+  const options = { directory: '/unused', record() {} };
+  await agent('Engineering', 'Work on the mission.', {}, options);
+  await agent('Product Owner', 'Interpret the request.', {}, { record() {} });
+  await agent('QA', 'Review the candidate.', {}, options);
+
+  assert.equal(requests[0].tools[0].function.name, 'shell');
+  assert.equal(requests[0].reasoning_effort, 'none');
+  assert.equal(requests[1].tools, undefined);
+  assert.equal(requests[1].reasoning_effort, undefined);
+  assert.equal(requests[2].model, 'gpt-5-mini');
+  assert.equal(requests[2].reasoning_effort, undefined);
+});
+
+test('a rejected model request records actionable details without the API key', async (t) => {
+  const apiKey = 'test-secret';
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    error: {
+      message: `Unsupported setting for key ${apiKey}`,
+      code: 'unsupported_value',
+      param: 'reasoning_effort'
+    }
+  }, { status: 400, headers: { 'x-request-id': 'req_test' } }));
+  const agent = createAgents({ apiKey, model: 'gpt-6-luna' });
+  const events = [];
+  await assert.rejects(
+    agent('Engineering', 'Work on the mission.', {}, {
+      directory: '/unused', record: (message, evidence) => events.push({ message, evidence })
+    }),
+    { message: 'Model API returned HTTP 400: Unsupported setting for key [redacted]' }
+  );
+  assert.deepEqual(events, [{
+    message: 'Model request rejected',
+    evidence: {
+      model: 'gpt-6-luna', httpStatus: 400, requestId: 'req_test',
+      code: 'unsupported_value', parameter: 'reasoning_effort'
+    }
+  }]);
+});
