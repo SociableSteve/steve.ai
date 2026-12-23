@@ -507,7 +507,7 @@ Return one concise JSON object {passed, findings, verification, gaps}. Summarize
 of strings identifying material behavior you could not verify and why. Use an empty array when
 there are no material gaps. A lack of observed defects does not establish readiness. Only pass
 when the evidence supports readiness, including coverage of material behavior.`, {
-              brief, original: currentBase(), candidate: mission.candidate, guidance: focus
+              brief, original: currentBase(), candidate: mission.candidate, guidance: focus, findings: evidence
             }, qa);
             if (typeof assessment?.passed !== 'boolean' || !nonempty(assessment.findings) ||
                 !nonempty(assessment.verification) || !strings(assessment.gaps) ||

@@ -97,6 +97,9 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
       if (role === 'Mission Owner') return { engineering: 'Update the answer', assurance: 'Read the answer from the candidate' };
       if (role === 'Engineering') {
         assert.match(instructions, /may edit tracked source/);
+        assert.match(instructions, /Work on the brief/);
+        assert.doesNotMatch(instructions, /Do not edit tracked source files/);
+        assert.equal(input.findings?.previousAssurance, input.previousAssurance);
         assert.ok(!readOnly);
         if (recoveryFailureType === 'policy') {
           throw Object.assign(new Error('Provider flagged the request'), { failure: {
@@ -153,6 +156,12 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
       assert.equal(await git(directory, 'remote'), '');
       assert.equal(input.implementation, undefined);
       assert.equal(input.original, target);
+      assert.match(instructions, /Independently evaluate/);
+      assert.match(instructions, /Do not edit tracked source files/);
+      assert.doesNotMatch(instructions, /may edit tracked source/);
+      assert.ok(input.findings && Object.hasOwn(input.findings, 'implementation'));
+      assert.equal(input.findings.implementation?.summary, 'Set the answer');
+      assert.ok(['engineering', 'assurance'].includes(input.findings.previousAction));
       if (target !== initial) {
         await git(directory, 'merge-base', '--is-ancestor', target, input.candidate);
         assert.equal(await readFile(join(directory, 'target.txt'), 'utf8'), 'Updated target\n');
