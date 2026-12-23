@@ -2,6 +2,7 @@ import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
+import { setTimeout as nodeTimeout } from 'node:timers';
 import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -506,8 +507,8 @@ test('resume reconciles an already merged PR without publishing or merging again
   assert.equal(calls.filter(role => role === 'Merge').length, 1);
 });
 
-test('concurrent same-target conflict is explicitly resolved, re-QAed, and both missions deliver', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'concurrent-conflict-missions-'));
+test('factory publication reconciles a real same-target conflict, refreshes QA, and accepts intake during active work', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'factory-conflict-reconcile-'));
   const seed = join(root, 'seed');
   const remoteDir = join(root, 'remote');
   const data = join(root, 'factory');
@@ -521,69 +522,67 @@ test('concurrent same-target conflict is explicitly resolved, re-QAed, and both 
   const engineeringDirs = new Map();
   const qaProof = new Map();
   const engineeringEntered = new Set();
-  const conflictResolved = new Set();
-  const calls = new Map();
+  const resolved = new Set();
+  const published = new Map();
+  const ids = [];
   let releaseEngineering;
   const bothEngineering = new Promise(resolve => { releaseEngineering = resolve; });
-  let releaseQa;
-  const firstQaStarted = new Promise(resolve => { releaseQa = resolve; });
+  let releaseLateQa;
+  const lateQaStarted = new Promise(resolve => { releaseLateQa = resolve; });
   let conflictMission;
-  let qaCount = 0;
-  const agent = async (role, instructions, input, { directory, beforeModel, record }) => {
+  let lateMission;
+  let intakeAccepted = false;
+  let releaseIntake;
+  const intakeResponse = new Promise(resolve => { releaseIntake = resolve; });
+  const agent = async (role, _instructions, input, { directory, beforeModel, record }) => {
     beforeModel();
     record('Model response', { usage: { total_tokens: 3 } });
     const missionId = directory?.split('/').at(-2);
-    calls.set(missionId, (calls.get(missionId) ?? 0) + 1);
-    if (role === 'Product Owner' && input.messages) return {
-      objective: 'Update shared behavior', requirements: ['Write shared.txt'], acceptance: ['QA verifies merged result'],
-      constraints: [], assumptions: []
-    };
+    if (role === 'Product Owner' && input.messages) {
+      if (input.messages[0].text === 'commission while active') intakeAccepted = true;
+      return { objective: 'Update shared behavior', requirements: ['Write shared.txt'], acceptance: ['QA verifies combined target'], constraints: [], assumptions: [] };
+    }
     if (role === 'Mission Owner' && input.assurance === undefined && input.resources === undefined) {
       return { engineering: 'Change shared.txt', assurance: 'Verify shared.txt' };
     }
     if (role === 'Engineering') {
-      const id = directory.split('/').at(-2);
-      engineeringDirs.set(id, directory);
-      engineeringEntered.add(id);
-      if (engineeringEntered.size === 2) releaseEngineering();
+      engineeringDirs.set(missionId, directory);
+      if (missionId === lateMission && !input.recovery) {
+        // Keep unrelated implementation active while the other candidate is reconciled.
+        releaseLateQa();
+        await Promise.race([lateQaStarted, delay(3000).then(() => { throw new Error('late mission did not reach QA'); })]);
+      }
+      engineeringEntered.add(missionId);
+      if (engineeringEntered.size >= 2) releaseEngineering();
       await Promise.race([bothEngineering, delay(3000).then(() => { throw new Error('missions failed to implement concurrently'); })]);
       if (input.recovery?.conflicts?.includes('shared.txt')) {
-        const index = await git(directory, 'ls-files', '-u', '--', 'shared.txt');
-        assert.ok(index.includes('shared.txt'), 'Engineering receives actual Git conflict stages');
         const stages = await git(directory, 'show', ':2:shared.txt') + await git(directory, 'show', ':3:shared.txt');
-        assert.match(stages, /mission-/);
-        assert.match(stages, /mission-/);
-        const other = [...engineeringDirs.keys()].find(value => value !== id);
-        const otherContent = await git(remoteDir, 'show', `main:shared.txt`);
-        await writeFile(join(directory, 'shared.txt'), otherContent + `mission-${id}\n`);
-        conflictResolved.add(id);
-        return { summary: 'Resolved same-target conflict preserving both changes', verification: 'inspected index stages and combined both mission values', gaps: [] };
+        assert.match(stages, /mission-/); assert.match(stages, /mission-/);
+        const targetContent = await git(remoteDir, 'show', 'main:shared.txt');
+        await writeFile(join(directory, 'shared.txt'), targetContent + `mission-${missionId}\n`);
+        resolved.add(missionId);
+        return { summary: 'Preserved target and mission edits', verification: 'inspected actual conflict stages', gaps: [] };
       }
-      await writeFile(join(directory, 'shared.txt'), `mission-${id}\n`);
+      await writeFile(join(directory, 'shared.txt'), `mission-${missionId}\n`);
       return { summary: 'Changed shared file', verification: 'read change', gaps: [] };
     }
     if (role === 'QA') {
-      qaCount++;
-      if (qaCount === 1) releaseQa();
+      if (missionId === lateMission) releaseLateQa();
       if (conflictMission && missionId !== conflictMission) {
-        await Promise.race([firstQaStarted, delay(3000).then(() => { throw new Error('unrelated QA was blocked by conflict recovery'); })]);
+        await Promise.race([lateQaStarted, delay(3000).then(() => { throw new Error('unrelated mission QA was blocked'); })]);
       }
-      const content = await import('node:fs/promises').then(fs => fs.readFile(join(directory, 'shared.txt'), 'utf8'));
+      const content = await readFile(join(directory, 'shared.txt'), 'utf8');
       assert.match(content, /mission-/);
-      if (input.candidate && conflictResolved.has(missionId)) {
-        assert.match(content, /mission-.*mission-/s, 'fresh QA verifies conflict-resolved combined candidate');
-      }
-      qaProof.set(missionId, [...(qaProof.get(missionId) ?? []), input.candidate, content]);
-      return { passed: true, findings: 'shared file changes verified', verification: 'read isolated candidate', gaps: [] };
+      if (resolved.has(missionId)) assert.match(content, /mission-.*mission-/s, 'QA verifies both edits after resolution');
+      qaProof.set(missionId, [...(qaProof.get(missionId) ?? []), { candidate: input.candidate, content }]);
+      return { passed: true, findings: 'verified content', verification: 'read isolated candidate', gaps: [] };
     }
     if (role === 'Mission Owner' && input.resources) return { action: 'ready', summary: 'verified' };
-    if (role === 'Mission Owner' && input.previousAction === 'resume') return { action: 'ready', summary: 'conflict resolution reviewed' };
+    if (role === 'Mission Owner' && input.previousAction === 'resume') return { action: 'ready', summary: 'reviewed conflict resolution' };
     if (role === 'Product Owner') return { accepted: true, reason: 'verified' };
-    throw new Error(`Unexpected ${role}: ${instructions}`);
+    throw new Error(`Unexpected ${role}`);
   };
 
-  const published = new Map();
-  let publicationLock = Promise.resolve();
   const factory = createFactory({ data, repository: 'owner/test', base: 'main', agent, remote: {
     remote: remoteDir,
     async lookup() { return { state: 'OPEN' }; },
@@ -592,47 +591,65 @@ test('concurrent same-target conflict is explicitly resolved, re-QAed, and both 
       published.set(branch, candidate);
       return { number: branch, url: `https://example/${branch}`, branch };
     },
-    async waitForChecks(_n, branch, candidate) { assert.equal(published.get(branch), candidate); return [{ name: 'test', state: 'SUCCESS' }]; },
+    async waitForChecks(_n, branch, candidate) {
+      assert.equal(published.get(branch), candidate);
+      return [{ name: 'test', state: 'SUCCESS' }];
+    },
     async merge(_n, candidate, base) {
-      let unlock;
-      const prior = publicationLock;
-      publicationLock = new Promise(resolve => { unlock = resolve; });
-      await prior;
-      try {
-        assert.equal(await git(remoteDir, 'rev-parse', 'main'), base, 'merge uses current expected target');
-        const checkout = join(root, `integration-${candidate.slice(0, 10)}`);
-        await run('git', ['clone', remoteDir, checkout]);
-        const result = await run('git', ['-C', checkout, '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
-          'merge', '--no-edit', candidate]).then(() => null, error => error);
-        if (result) {
-          const paths = (await git(checkout, 'diff', '--name-only', '--diff-filter=U')).split('\n').filter(Boolean);
-          assert.deepEqual(paths, ['shared.txt'], 'real same-target Git conflict is deterministic');
-          conflictMission = [...engineeringDirs.keys()].find(id => published.get(`factory/v2-${id}`) === candidate);
-          // Model protected-branch merge conflict as a conflict response, without modifying target.
-          throw Object.assign(new Error(`merge conflict: ${paths.join(',')}`), { explicitConflict: true });
-        }
-        await git(checkout, 'push', 'origin', 'main');
-        return await git(remoteDir, 'rev-parse', 'main');
-      } finally { unlock(); }
+      const actual = await git(remoteDir, 'rev-parse', 'main');
+      assert.equal(actual, base, 'factory serializes merge against expected target tip');
+      const checkout = join(root, `merge-${candidate.slice(0, 10)}`);
+      await run('git', ['clone', remoteDir, checkout]);
+      const result = await git(checkout, 'merge', '--no-edit', candidate).then(() => null, error => error);
+      if (result) {
+        const paths = (await git(checkout, 'diff', '--name-only', '--diff-filter=U')).split('\n').filter(Boolean);
+        assert.deepEqual(paths, ['shared.txt']);
+        conflictMission = [...engineeringDirs.keys()].find(id => published.get(`factory/v2-${id}`) === candidate);
+        throw Object.assign(new Error(`merge conflict: ${paths.join(',')}`), { explicitConflict: true });
+      }
+      await git(checkout, 'push', 'origin', 'main');
+      return await git(remoteDir, 'rev-parse', 'main');
     },
     async deployment() { return { state: 'not-configured' }; }
   }});
   t.after(async () => { factory.close(); await rm(root, { recursive: true, force: true }); });
 
-  // Ensure both candidates are based on the same target and race to publication.
-  const ids = [factory.submit('first request'), factory.submit('second request')];
-  await Promise.all(ids.map(id => waitFor(factory, id, ['delivered', 'blocked'])));
-  const missions = ids.map(id => factory.list().find(m => m.id === id));
-  assert.ok(engineeringEntered.size === 2, 'both mission pods implemented concurrently');
-  assert.notEqual(engineeringDirs.get(ids[0]), engineeringDirs.get(ids[1]));
-  assert.deepEqual(missions.map(m => m.status), ['delivered', 'delivered'], missions.map(m => m.events.map(e => `${e.role}:${e.message}${e.evidence?.reason ? ` (${e.evidence.reason})` : ''}`).join(' | ')).join('\n'));
+  ids.push(factory.submit('first request'), factory.submit('second request'));
+  // A third intake enters through the Product Owner HTTP endpoint while two implementation pods run.
+  const server = web({ list: () => factory.list(), submit: (...args) => factory.submit(...args), resume: id => factory.resume(id), cancel: id => factory.cancel(id) })
+    .listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  let submittedId;
+  const intake = fetch(`${url}/api/missions`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'commission while active' }) }).then(async response => {
+      assert.equal(response.status, 202); submittedId = (await response.json()).id; releaseIntake();
+    });
+  await Promise.race([intakeResponse, delay(3000).then(() => { throw new Error('Product Owner intake blocked behind active missions'); })]);
+  await intake;
+  assert.ok(intakeAccepted);
+  lateMission = submittedId;
+  const allIds = [...ids, submittedId];
+  // All three candidates race independently; the test remote rejects stale expected bases,
+  // allowing the factory's own fetch/merge/recovery/QA loop to reconcile each one.
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    const missions = factory.list().filter(m => allIds.includes(m.id));
+    if (missions.length === 3 && missions.every(m => ['delivered', 'blocked'].includes(m.status))) break;
+    await delay(25);
+  }
+  const missions = allIds.map(id => factory.list().find(m => m.id === id));
+  assert.ok(missions.every(m => m?.status === 'delivered'), missions.map(m => `${m?.id}:${m?.status}:${m?.blocker?.reason}`).join('\n'));
+  assert.ok(engineeringEntered.size === 3, 'all independent pods implemented');
+  assert.equal(new Set([...engineeringDirs.values()]).size, 3, 'isolated workspaces');
   assert.ok(missions.some(m => m.events.some(e => e.message === 'Target integration needs conflict resolution')),
-    'an actual same-target merge conflict is explicitly surfaced for Engineering');
+    'factory recovery surfaced actual target conflict');
+  assert.ok([...resolved].length >= 1, 'Engineering explicitly resolved conflict stages');
+  assert.ok([...qaProof].some(([, checks]) => checks.length >= 2), 'resolved candidate was independently re-QAed');
   assert.ok(missions.every(m => m.assurance?.passed && m.assurance.candidate === m.candidate));
-  assert.ok(missions.some(m => (qaProof.get(m.id)?.length ?? 0) >= 2), 'conflict resolution invalidates QA and obtains fresh QA');
-  assert.ok([...conflictResolved].length >= 1);
-  assert.match(await git(remoteDir, 'show', 'main:shared.txt'), /mission-.*mission-/s, 'final target retains both mission changes');
-  for (const mission of missions) assert.ok(mission.events.some(e => e.evidence?.usage?.total_tokens === 3));
+  assert.match(await git(remoteDir, 'show', 'main:shared.txt'), /mission-.*mission-.*mission-/s);
+  for (const mission of missions) assert.ok(mission.events.some(e => e.evidence?.usage));
 });
 
 test('cancelled missions remain terminal after startup recovery', async (t) => {
