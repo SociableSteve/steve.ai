@@ -831,3 +831,21 @@ test('archive is limited to terminal missions and preserves the complete mission
   const restarted = f.restart();
   assert.deepEqual(restarted.listVisible(true).find(mission => mission.id === id), archived);
 });
+
+test('mission listing exposes compact summaries and scoped detail API retains evidence', async t => {
+  const { factory, url } = await fixture(t, { unchanged: true });
+  const id = factory.submit('Please set the answer.');
+  await waitFor(factory, id, ['satisfied']);
+  const summaryResponse = await fetch(`${url}/api/missions`);
+  assert.equal(summaryResponse.status, 200);
+  const summaries = await summaryResponse.json();
+  assert.ok(summaries.some(item => item.id === id && item.status));
+  assert.equal(summaries.some(item => Object.hasOwn(item, 'events')), false);
+  const detailResponse = await fetch(`${url}/api/missions/${encodeURIComponent(id)}/details`);
+  assert.equal(detailResponse.status, 200);
+  const detail = await detailResponse.json();
+  assert.equal(detail.id, id);
+  assert.ok(Array.isArray(detail.events));
+  assert.ok(detail.events.some(event => event.evidence));
+  assert.equal((await fetch(`${url}/api/missions/missing/details`)).status, 404);
+});

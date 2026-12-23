@@ -46,3 +46,7 @@ Run `npm test`. The integration tests exercise the local HTTP entry point, real 
 - [Product](PRODUCT.md)
 - [Architecture](ARCHITECTURE.md)
 - [Delivery and acceptance](ACCEPTANCE.md)
+
+## Mission API
+
+`GET /api/missions` (including `?archived=true`) returns compact mission summaries: all current mission display/status fields and the mission `id`, but not the execution `events` history. Clients that previously read `events` from this list must fetch details when opening a mission. `GET /api/missions/{id}/details` returns the mission identifier and recorded execution events (including evidence and provider resource-usage data), scoped to that mission; an unknown ID returns 404. Both endpoints are local operator endpoints and share the existing loopback-only server boundary. No execution history or usage data is removed from storage.
