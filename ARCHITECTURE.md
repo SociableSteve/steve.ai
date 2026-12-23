@@ -75,7 +75,7 @@ The PO may commission several pods without waiting for existing missions to fini
 
 The PO owns the final delivery decision, with the runtime carrying out authorised GitHub and existing deployment operations. Review findings must be evaluated against mission intent and evidence rather than followed blindly.
 
-Once required checks pass, a mission waiting on GitHub review releases its active run and keeps the published candidate and approval evidence. The runtime polls the pending review after a restart and resumes GitHub verification when the review state changes. Changed candidates or bases still require fresh verification.
+Once required checks pass, a mission waiting on GitHub review releases its active run and keeps the published candidate and approval evidence. The runtime polls the PR after a restart and resumes GitHub verification when the review state changes or CI fails. Changed candidates or bases still require fresh verification.
 
 ## Repository guidance
 

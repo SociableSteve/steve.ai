@@ -47,6 +47,7 @@ async function fixture(t, {
   let mergedCandidate;
   let publishedCandidate;
   let reviewDecision = requiredReview ? 'REVIEW_REQUIRED' : undefined;
+  let failingReviewChecks = false;
   let lostLookup = false;
   let target = initial;
   const options = {
@@ -245,9 +246,10 @@ async function fixture(t, {
           state: mergedCandidate ? 'MERGED' : 'OPEN',
           headRefOid: (mergedCandidate ?? publishedCandidate)?.candidate,
           headRefName: (mergedCandidate ?? publishedCandidate)?.branch,
-          baseRefName: 'main', mergeCommit: { oid: mergedCandidate?.candidate }, reviewDecision
+          baseRefName: 'main', mergeCommit: { oid: mergedCandidate?.candidate }, reviewDecision, failingReviewChecks
         };
       },
+      hasFailedChecks: current => current.failingReviewChecks,
       async publish({ branch, candidate, assurance }) {
         calls.push('Publish');
         assert.equal(assurance.candidate, candidate);
@@ -257,6 +259,9 @@ async function fixture(t, {
       },
       async waitForChecks(number, branch, candidate, { signal, deferReview }) {
         calls.push('CI');
+        if (failingReviewChecks) {
+          throw Object.assign(new Error('CI failed while review was pending'), { failure: { kind: 'github-ci-failed' } });
+        }
         if (reviewDecision === 'REVIEW_REQUIRED') {
           assert.equal(deferReview, true);
           throw Object.assign(new Error('Review required'), { failure: { kind: 'github-review-required', number } });
@@ -313,7 +318,8 @@ async function fixture(t, {
     return target;
   }
   return { factory, calls, actualModels, git, remote, initial, url, restart, restartAfterShutdown, advanceTarget, qaInputs, engineeringInputs,
-    approveReview() { reviewDecision = 'APPROVED'; } };
+    approveReview() { reviewDecision = 'APPROVED'; },
+    failReviewChecks() { failingReviewChecks = true; } };
 }
 
 async function submit(url, text = 'Please set the answer.') {
@@ -710,6 +716,17 @@ test('cancelling a parked review prevents an approval from resuming it', async t
   approveReview();
   await delay(120);
   assert.equal(factory.detail(id).status, 'cancelled');
+  assert.ok(!calls.includes('Merge'));
+});
+
+test('a failing GitHub check wakes a parked mission while review is still required', async t => {
+  const { factory, calls, url, failReviewChecks } = await fixture(t, { requiredReview: true });
+  const id = await submit(url);
+  await waitFor(factory, id, ['awaiting-review']);
+  failReviewChecks();
+  const blocked = await waitFor(factory, id, ['blocked']);
+  assert.equal(blocked.blocker.failure.kind, 'github-ci-failed');
+  assert.equal(calls.filter(role => role === 'CI').length, 2);
   assert.ok(!calls.includes('Merge'));
 });
 

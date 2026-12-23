@@ -11,6 +11,7 @@ const describeChecks = rollup => (rollup ?? []).map(check => ({
   name: check.name ?? check.context, state: check.conclusion || check.state || check.status,
   url: check.detailsUrl ?? check.targetUrl
 }));
+const failedChecks = rollup => rollup.filter(check => unsuccessful.has(check.state));
 
 export function github({ repository, base, checks, deploymentEnvironment, assuranceWorkflow,
   pollMs = 10_000, waitMs = 20 * 60_000, execute = run }) {
@@ -79,6 +80,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     ...(assuranceWorkflow && { publishAssurance }),
     lookup: view,
     failedCheckDetails,
+    hasFailedChecks(current, { assuranceKey } = {}) {
+      return failedChecks(describeChecks(current.statusCheckRollup)).some(check => !assuranceKey || check.name !== assuranceCheck);
+    },
     async publish({ branch, candidate, brief, id }, { signal } = {}) {
       const existing = await read(() => pr('list', [
         '--head', branch, '--base', base, '--state', 'all', '--json', 'number'
@@ -116,7 +120,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           const run = await assuranceRun(candidate, assuranceKey, signal);
           if (run) rollup.push({ name: assuranceCheck, state: 'SUCCESS', url: run.details_url });
         }
-        const failed = rollup.filter(check => unsuccessful.has(check.state));
+        const failed = failedChecks(rollup);
         if (failed.length) {
           const checks = await Promise.all(failed.slice(0, 4).map(check => addAnnotations(check, signal)));
           throw failure('github-ci-failed', `CI failed: ${failed.map(check => check.name).join(', ')}`, { checks });

@@ -839,7 +839,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         } catch (error) {
           if (error.failure?.kind === 'stale-base-during-ci') return await recoverTarget(error.message);
           if (error.failure?.kind === 'github-review-required' && remote.lookup) {
-            mission.reviewWait = { candidate: mission.candidate, number: mission.pr.number };
+            mission.reviewWait = { candidate: mission.candidate, number: mission.pr.number, assuranceKey };
             phase(mission, 'awaiting-review', 'Runtime', 'Waiting for a required GitHub review', { url: mission.pr.url });
             scheduleReviewPoll();
             return;
@@ -996,10 +996,14 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         const reason = 'The pull request changed or closed while waiting for review';
         mission.blocker = { during: 'ci', reason, failure: { kind: 'github-pr-changed', url: mission.pr.url } };
         phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
-      } else if (pull.state === 'MERGED' || pull.reviewDecision !== 'REVIEW_REQUIRED') {
+      } else if (pull.state === 'MERGED' || pull.reviewDecision !== 'REVIEW_REQUIRED' ||
+          remote.hasFailedChecks?.(pull, { assuranceKey: mission.reviewWait.assuranceKey })) {
         if (pull.state === 'MERGED') mission.mergePending = true;
         mission.resumeRequested = true;
-        phase(mission, 'queued', 'Runtime', 'GitHub review wait ended', { url: mission.pr.url, decision: pull.reviewDecision });
+        delete mission.recoveredOnStartup;
+        phase(mission, 'queued', 'Runtime', 'Rechecking GitHub status after waiting for review', {
+          url: mission.pr.url, decision: pull.reviewDecision
+        });
         start(mission);
       } else if (mission.reviewWait.lookupUnavailable) {
         delete mission.reviewWait.lookupUnavailable;
