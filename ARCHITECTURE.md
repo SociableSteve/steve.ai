@@ -53,6 +53,8 @@ The Mission Owner may challenge findings, commission another independent assessm
 
 The runtime provides agent execution, tool access, durable state, workspace isolation, lifecycle events, resource accounting and GitHub operations. Delivery can progress asynchronously as work completes or fails; it does not require a human turn to advance each step.
 
+For long tool executions, older large tool outputs can be excerpted in model requests while recent results and tool call IDs stay intact. The persisted run log retains each tool result at its normal capture limit and records when request context was shortened.
+
 The PO and Mission Owner make contextual decisions. Deterministic software enforces operational invariants:
 
 - Configured repository, credential and tool permissions; isolated mission work and independent QA access to the candidate being assessed.

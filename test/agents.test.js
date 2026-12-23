@@ -97,6 +97,37 @@ test('tool-enabled agents enforce an explicitly configured turn budget', async (
   assert.equal(requests, 2);
 });
 
+test('older large tool results are excerpted without losing pairing, recent output or logged evidence', async t => {
+  const requests = [];
+  const events = [];
+  const fullOutput = 'start\n' + 'a'.repeat(5650) + '\nevidence in the middle\n' + 'b'.repeat(5650) + '\nend';
+  t.mock.method(globalThis, 'fetch', async (_url, { body }) => {
+    requests.push(JSON.parse(body));
+    if (requests.length <= 12) return Response.json({ choices: [{ message: {
+      tool_calls: [{ id: `tool-${requests.length}`, function: { name: 'shell', arguments: '{"command":"inspect"}' } }]
+    } }] });
+    return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
+  });
+  const agent = createAgents({ apiKey: 'test-key', executeShell: async () => fullOutput });
+  const output = await agent('Engineering', 'Inspect the evidence', {}, {
+    directory: '/unused', record: (message, evidence) => events.push({ message, evidence })
+  });
+  assert.deepEqual(output, { ok: true });
+  const final = requests.at(-1).messages;
+  const tools = final.filter(message => message.role === 'tool');
+  assert.equal(tools.length, 12);
+  assert.deepEqual(tools.map(message => message.tool_call_id),
+    final.flatMap(message => message.tool_calls?.map(call => call.id) ?? []));
+  const older = JSON.parse(tools[0].content);
+  assert.equal(older.contextShortened, true);
+  assert.doesNotMatch(older.output, /evidence in the middle/);
+  for (const message of tools.slice(-6)) assert.equal(JSON.parse(message.content).output, fullOutput);
+  const logs = events.filter(event => event.message === 'Shell command');
+  assert.equal(logs.length, 12);
+  assert.ok(logs.every(log => log.evidence.output === fullOutput && !log.evidence.truncated));
+  assert.ok(events.some(event => event.message === 'Shortened earlier tool output in model context'));
+});
+
 test('provider policy and transient responses are classified without retrying the request', async (t) => {
   for (const [status, code, kind] of [[400, 'invalid_prompt', 'provider-policy'], [429, 'rate_limit_exceeded', 'transient']]) {
     const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({
