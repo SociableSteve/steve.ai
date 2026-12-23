@@ -9,7 +9,7 @@ The human is a requestor and source of product direction, not a delivery coordin
 ## Product behaviour
 
 - Provide a minimal web UI for conversing with the Product Owner and observing mission progress, outcomes, failures and resource usage.
-- Allow natural-language requests, including references to GitHub issues. The Product Owner interprets intent, evaluates value and defines actionable missions with objectives, requirements, acceptance criteria and relevant constraints.
+- Accept natural-language requests. The Product Owner interprets intent, discusses options and defines actionable missions with objectives, requirements, acceptance criteria and relevant constraints. It can inspect the configured repository or a pull request linked to the conversation. Reading GitHub issues directly is planned.
 - Make reasonable assumptions and decisions within delegated authority. Seek clarification only for consequential ambiguity or decisions beyond that authority.
 - Commission a delivery pod for each mission and manage priorities and concurrency across missions.
 - Independently verify changes before publishing a PR. Investigate and remediate implementation, assurance, publication and CI failures without routine human intervention.
@@ -18,9 +18,9 @@ The human is a requestor and source of product direction, not a delivery coordin
 
 ## Product and mission scope
 
-A Product Owner represents one product, which may span multiple repositories. The initial implementation can demonstrate the model with one product and one configured GitHub repository.
+A running factory is configured for one GitHub repository and base branch. Its Product Owner and delivery pods work against that target. Existing conversations and missions retain their original target in the run history.
 
-Conversations are independent of missions. A conversation may create or discuss multiple missions; a mission may be discussed or resumed from different conversations. Conversational context is not a permission boundary or the authoritative record of a mission.
+Conversations keep separate histories. A conversation can commission multiple missions and links to each one it commissions. The mission record is authoritative for delivery status, and recoverable missions can be resumed from Mission Control.
 
 The initial release responds to human requests. Autonomous backlog selection and proactive mission commissioning are later capabilities; the architecture should not require a redesign to support them. The PO may already commission follow-up or recovery work necessary to fulfil an authorised request.
 
