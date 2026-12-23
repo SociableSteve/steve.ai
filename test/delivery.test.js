@@ -361,6 +361,20 @@ test('delivery can go beyond three attempts when the model call budget allows it
   assert.equal(calls.filter(role => role === 'Engineering').length, 1);
 });
 
+test('missions have no default model call budget and report resource usage', async (t) => {
+  const { factory, calls, url } = await fixture(t, { extraAssessments: 4 });
+  const mission = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  assert.ok(calls.length > 5);
+  const usage = mission.events.filter(event => event.message === 'Model response');
+  assert.ok(usage.length > 10);
+  assert.equal(usage.reduce((total, event) => total + event.evidence.usage.total_tokens, 0), usage.length * 10);
+  assert.ok(mission.events.some(event => event.message === 'Reported delivery outcome'));
+  const resources = mission.events.find(event => event.message === 'Reported delivery outcome').evidence;
+  assert.equal(resources.modelCallsUsed, undefined);
+  assert.ok(mission.events.some(event => event.message === 'Model response' && event.evidence.usage.total_tokens === 10));
+});
+
 test('model call exhaustion blocks safely and resume starts a new budget with fresh QA', async (t) => {
   const { factory, calls, url } = await fixture(t, { maxModelCalls: 5 });
   const id = await submit(url);

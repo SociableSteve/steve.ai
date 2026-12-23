@@ -79,13 +79,14 @@
       const article = document.createElement('article');
       const header = add(article, 'header');
       const details = add(article, 'details');
+      add(details, 'summary', 'Execution history and evidence');
       missions.prepend(article);
       view = {
         title: add(header, 'h3'), status: add(header, 'p'), outcome: add(header, 'p'),
         details, answer: add(details, 'p'), link: add(details, 'a'), resources: add(details, 'section'), replies: add(details, 'div'),
         events: add(details, 'ol'), eventsShown: 0
       };
-      add(details, 'summary', 'Execution history and evidence');
+
       view.answer.className = 'answer';
       view.answer.setAttribute('aria-live', 'polite');
       articles.set(mission.id, view);
