@@ -22,6 +22,12 @@
   .answer { white-space: pre-wrap; overflow-wrap: anywhere; }
   summary { cursor: pointer; }
   .mission-summary { margin: .6rem 0; }
+  .pod-overview { margin: 1rem 0 1.5rem; }
+  .pod-overview h2 { margin-bottom: .35rem; }
+  .pod-card { padding: 1rem; border: 1px solid GrayText; border-radius: .6rem; margin: .75rem 0; }
+  .pod-card h3 { margin: 0 0 .5rem; }
+  .pod-card p { margin: .35rem 0; }
+  .pod-members { margin: .35rem 0; }
   .mission-summary p { margin: .25rem 0; }
   .resources { margin: 1rem 0; }
   .resources table { border-collapse: collapse; width: 100%; }
@@ -39,12 +45,17 @@
     <button>Send to Product Owner</button>
   </form>
   <p id="error" role="status"></p>
+  <section class="pod-overview" aria-labelledby="active-pods-heading">
+    <h2 id="active-pods-heading">Active delivery pods</h2>
+    <div id="active-pods"><p>No active delivery pods.</p></div>
+  </section>
   <h2>Missions</h2>
   <button id="archive-toggle" type="button" aria-pressed="false">View archived missions</button>
   <div id="missions"></div>
 </main>
 <script>
   const missions = document.querySelector('#missions');
+  const activePods = document.querySelector('#active-pods');
   const error = document.querySelector('#error');
   const request = document.querySelector('#request');
   const archiveToggle = document.querySelector('#archive-toggle');
@@ -53,7 +64,6 @@
     showingArchived = !showingArchived;
     archiveToggle.textContent = showingArchived ? 'View active missions' : 'View archived missions';
     archiveToggle.setAttribute('aria-pressed', String(showingArchived));
-    // Drop cached nodes as well as the DOM so polling cannot reuse stale cards.
     articles.clear();
     missions.replaceChildren();
     await refresh();
@@ -102,8 +112,6 @@
   }
   bind(request, outcome);
   function render(mission) {
-    // The same mission may occur in a different view after a toggle or archive action.
-    // Defensively remove any card from the opposite view before rendering.
     const existing = articles.get(mission.id);
     if (existing && existing.archived !== (mission.archived === true)) {
       existing.article.remove();
@@ -119,8 +127,8 @@
       add(details, 'summary', 'Execution history and evidence');
       const actions = add(article, 'div');
       view = {
-        article, archived: mission.archived === true,
-        actions, title: add(header, 'h3'), status: add(header, 'p'), outcome: add(header, 'p'),
+        article, archived: mission.archived === true, actions,
+        title: add(header, 'h3'), status: add(header, 'p'), outcome: add(header, 'p'),
         activity: add(summary, 'p'), progress: add(summary, 'p'), issues: add(summary, 'p'),
         details, answer: add(details, 'p'), link: add(details, 'a'), resources: add(details, 'section'), replies: add(details, 'div'),
         events: add(details, 'ol'), eventsShown: 0
@@ -334,14 +342,68 @@
     }
     add(section, 'p', 'Usage is reported in model tokens. Missing or partial metrics are shown as unavailable.');
   }
+  function renderActivePods(state) {
+    const pods = state.filter(mission => mission.brief &&
+      (['queued', 'briefing', 'inspection', 'planning', 'engineering', 'implementation', 'evaluation', 'assurance',
+        'publication', 'ci', 'merge', 'deployment', 'recovering', 'clarification'].includes(mission.status) ||
+       ['blocked', 'interrupted'].includes(mission.status) && !mission.mergeCommit));
+    activePods.replaceChildren();
+    if (!pods.length) {
+      add(activePods, 'p', 'No active delivery pods.');
+      return;
+    }
+    for (const mission of pods) {
+      const card = add(activePods, 'article');
+      card.className = 'pod-card';
+      add(card, 'h3', mission.brief?.objective ?? 'Delivery pod');
+      add(card, 'p', 'Status: ' + mission.status);
+      const events = mission.events ?? [];
+      // Mission status is the authoritative current phase; phase records are intentionally
+      // unscoped, while agent executions (notably Engineering and QA) are separate.
+      const latestPhase = events.findLast(event => event.role === 'Mission Owner' && event.message &&
+        !['Model response', 'Reported delivery outcome', 'Recorded product guidance'].includes(event.message));
+      const latestActivity = events.findLast(event => activityMessages.has(event.message)) ?? latestPhase ??
+        events.findLast(event => event.role === 'Runtime' && event.message) ??
+        events.findLast(event => ['Mission Owner', 'Product Owner', 'Engineering', 'QA'].includes(event.role) &&
+          event.executionId && !['Model response', 'Reported delivery outcome', 'Recorded product guidance'].includes(event.message));
+      add(card, 'p', 'Current activity: ' + (latestActivity?.message ?? (['queued', 'briefing', 'inspection', 'planning', 'engineering', 'implementation', 'evaluation', 'assurance', 'publication', 'ci', 'merge', 'deployment', 'recovering'].includes(mission.status) && events.length === 0 ? mission.status : 'Unavailable')));
+      const members = add(card, 'p');
+      members.className = 'pod-members';
+      // Current participation is derived from this pod's event stream, not a last-execution
+      // heuristic: every role with operational evidence belongs to the active pod.
+      const participants = new Set(events.filter(event => ['Mission Owner', 'Product Owner', 'Engineering', 'QA'].includes(event.role) &&
+        event.executionId && !['Model response', 'Reported delivery outcome', 'Recorded product guidance'].includes(event.message))
+        .map(event => event.role));
+      members.textContent = 'Agents and roles: ' + (participants.size ? [...participants].join(', ') : 'Unavailable');
+      const issues = [];
+      if (['blocked', 'interrupted'].includes(mission.status)) {
+        const reason = mission.blocker?.reason ?? mission.blocker?.failure?.message;
+        issues.push(reason || (mission.status === 'interrupted' ? 'Execution interrupted' : 'Blocked'));
+        if (mission.blocker?.during === 'ci' && mission.candidate && !mission.assurance?.passed) {
+          issues.push('Candidate verification is unconfirmed');
+        }
+      }
+      if (mission.status === 'clarification') {
+        const question = mission.events.findLast(event => event.role === 'Product Owner' && event.message) ??
+          mission.messages?.findLast(message => message.role === 'Product Owner' && message.text);
+        issues.push(question?.message ?? question?.text ?? 'Awaiting clarification');
+      }
+      if (mission.targetCheckBlocked) {
+        const targetCheck = events.findLast(event => event.message === 'Target advance check failed');
+        const reason = mission.targetCheckBlocker?.reason ?? mission.targetCheckFailure?.reason ??
+          targetCheck?.evidence?.reason ?? targetCheck?.evidence?.message;
+        issues.push(reason ? `Target branch check is blocked: ${reason}` : 'Target branch check is blocked');
+      }
+      if (mission.deployment?.state === 'failed') issues.push('Deployment failed');
+      if (mission.deployment?.state === 'unconfirmed') issues.push('Deployment outcome unconfirmed');
+      add(card, 'p', 'Outstanding issues: ' + (issues.length ? [...new Set(issues)].join('; ') : 'None reported'));
+    }
+  }
   async function refresh() {
     const response = await fetch('/api/missions' + (showingArchived ? '?archived=true' : ''));
     if (!response.ok) throw new Error('Could not load missions');
     const state = (await response.json()).filter(mission => (mission.archived === true) === showingArchived);
-    const visible = new Set(state.map(mission => mission.id));
-    for (const [id, view] of articles) {
-      if (!visible.has(id)) { view.article.remove(); articles.delete(id); }
-    }
+    renderActivePods(showingArchived ? [] : state);
     state.reverse().forEach(render);
   }
   async function poll() {
