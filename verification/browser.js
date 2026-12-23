@@ -130,6 +130,45 @@ test('conversation citations and failed checks render as safe, usable links', as
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
 });
 
+test('run log search and role filters retain the complete downloadable history', async t => {
+  const id = 'finished-mission';
+  const at = '2026-12-23T20:00:00Z';
+  const events = [
+    { at, role: 'Engineering', message: 'Shell command', evidence: { output: 'marker in engineering evidence' } },
+    { at, role: 'QA', message: 'Independent assessment recorded', evidence: { passed: true } },
+    { at, role: 'Runtime', message: 'GitHub CI passed' }
+  ];
+  const mission = { id, status: 'delivered', brief: { objective: 'Verify report' }, events };
+  const server = web({
+    listSummaries: () => [{ ...mission, events: undefined, eventCount: events.length }],
+    history: (_id, after) => ({ ...mission, events: events.slice(after) }),
+    detail: () => mission
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
+  await page.getByText('Mission details and execution history', { exact: true }).click();
+  await page.getByText(/^View full run log/).click();
+  const history = page.locator('.execution-history');
+  await history.getByText(/GitHub CI passed/).waitFor();
+  assert.equal(await history.locator('li').count(), 3);
+  await page.getByLabel('Search log').fill('marker');
+  assert.equal(await history.locator('li').count(), 1);
+  assert.match(await history.innerText(), /Engineering · Shell command/);
+  await page.getByLabel('Agent or runtime').selectOption('QA');
+  await page.getByText('No matching events').waitFor();
+  const link = page.getByRole('link', { name: 'Download full run log' });
+  const download = await page.request.get(new URL(await link.getAttribute('href'), page.url()).href);
+  assert.equal((await download.json()).events.length, 3);
+  await page.getByLabel('Search log').fill('');
+  assert.match(await history.innerText(), /QA · Independent assessment recorded/);
+  await page.getByLabel('Agent or runtime').selectOption('');
+  assert.equal(await history.locator('li').count(), 3);
+});
+
 test('mission filters narrow the list and direct links reveal a filtered mission', async t => {
   const missions = [
     { id: 'building', status: 'implementation', brief: { objective: 'Build the report' } },
