@@ -142,6 +142,10 @@ export function web(factory) {
         resumeCount: mission.resumeCount, target: mission.target,
         requestPreview: mission.requestPreview, eventCount: mission.eventCount, conversationId: mission.conversationId,
         activeAgent: mission.activeAgent,
+        modelTotals: mission.modelTotals && {
+          requests: mission.modelTotals.requests, input: mission.modelTotals.input, cached: mission.modelTotals.cached,
+          output: mission.modelTotals.output, tokens: mission.modelTotals.tokens, usd: mission.modelTotals.usd
+        },
         pr: mission.pr && { number: mission.pr.number, url: mission.pr.url },
         verification: mission.verification && {
           passed: mission.verification.passed, findings: mission.verification.findings, gaps: mission.verification.gaps
@@ -195,7 +199,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const remote = github({ repository, base, checks, assuranceWorkflow, deploymentEnvironment: env.FACTORY_DEPLOYMENT_ENVIRONMENT });
   const factory = createFactory({
     data: resolve(env.FACTORY_DATA || '.factory-v2'), repository, base, agent, remote, maxModelCalls, maxRunMs,
-    model, models, escalationModels,
+    model, models, escalationModels, prices,
     recoverOnStartup: env.FACTORY_RECOVER_ON_STARTUP !== 'false'
   });
   const port = Number(env.PORT || 3000);

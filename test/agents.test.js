@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createAgents } from '../src/agents.js';
-import { modelPrices } from '../src/models.js';
+import { estimateModelCost, modelPrices } from '../src/models.js';
 
 test('Luna Chat Completions disables reasoning only for tool-enabled requests', async (t) => {
   const requests = [];
@@ -351,7 +351,7 @@ test('approved escalation changes the requested model and prices cached tokens a
   assert.equal(requests[0].reasoning_effort, 'none');
   assert.equal(requests[1].model, 'fixture-approved');
   assert.equal(requests[1].reasoning_effort, undefined);
-  assert.equal(responses[0].evidence.cost, undefined);
+  assert.equal(responses[0].evidence.cost.amountUsd, 0.257);
   assert.deepEqual(responses[1].evidence.cost, {
     amountUsd: 2.65, pricedModel: 'fixture-approved', usdPerMillionTokens: { input: 2, cachedInput: 0.5, output: 8 }
   });
@@ -360,4 +360,13 @@ test('approved escalation changes the requested model and prices cached tokens a
   await assert.rejects(agent('Product Owner', 'Discuss.', {}, { modelOverride: 'fixture-approved', record }),
     /not approved/);
   assert.equal(requests.length, 2);
+});
+
+
+test('published Luna long-context estimates apply the long rate to the entire request', () => {
+  const estimate = estimateModelCost(modelPrices(), 'gpt-6-luna', 'gpt-6-luna', {
+    prompt_tokens: 300_000, cached_tokens: 100_000, completion_tokens: 40_000
+  });
+  assert.equal(estimate.amountUsd, 0.072);
+  assert.deepEqual(estimate.usdPerMillionTokens, { input: 0.20, cachedInput: 0.02, output: 0.75 });
 });

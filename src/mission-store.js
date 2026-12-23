@@ -1,11 +1,12 @@
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
+import { accumulateModelTotals, estimateModelCost, modelPrices } from './models.js';
 
 const quietEvents = new Set(['Model response', 'Reported delivery outcome', 'Recorded product guidance']);
 
 export function isActivity(message) { return !quietEvents.has(message); }
 
-export function missionStore(data) {
+export function missionStore(data, prices = modelPrices()) {
   const db = new DatabaseSync(join(data, 'missions.sqlite'));
   db.exec(`
     PRAGMA foreign_keys = ON;
@@ -38,7 +39,14 @@ export function missionStore(data) {
     FROM mission WHERE coalesce(json_extract(body, '$.archived'), 0) = ? ORDER BY rowid DESC
   `);
   const parse = row => JSON.parse(row.body);
-  const events = (id, after = 0) => eventsAfter.all(id, after).map(parse);
+  function priced(event) {
+    const evidence = event.evidence;
+    if (event.message !== 'Model response' || !evidence?.model || evidence.cost ||
+        (evidence.serviceTier && !['default', 'standard'].includes(evidence.serviceTier))) return event;
+    const cost = estimateModelCost(prices, evidence.model, evidence.model, evidence.usage);
+    return cost ? { ...event, evidence: { ...evidence, cost: { ...cost, reconstructed: true } } } : event;
+  }
+  const events = (id, after = 0) => eventsAfter.all(id, after).map(row => priced(parse(row)));
   const hydrate = mission => ({ ...mission, events: events(mission.id) });
   function transaction(fn) {
     db.exec('BEGIN IMMEDIATE');
@@ -63,6 +71,7 @@ export function missionStore(data) {
       const mission = parse(get.get(row.id));
       mission.createdAt ??= mission.events[0]?.at;
       mission.updatedAt ??= mission.events.at(-1)?.at;
+      mission.modelTotals = accumulateModelTotals(undefined, mission.events.map(priced));
       mission.currentActivity = mission.events.findLast(event => event.message && isActivity(event.message))?.message ??
         mission.currentActivity;
       transaction(() => {
@@ -71,6 +80,12 @@ export function missionStore(data) {
         }
         save(mission);
       });
+    }
+    const missingTotals = db.prepare("SELECT id FROM mission WHERE json_type(body, '$.modelTotals') IS NULL");
+    for (const row of missingTotals.all()) {
+      const mission = parse(get.get(row.id));
+      mission.modelTotals = accumulateModelTotals(undefined, events(mission.id));
+      save(mission);
     }
   } catch (error) {
     db.close();
@@ -103,6 +118,7 @@ export function missionStore(data) {
     },
     save,
     append(mission, events, conversation) {
+      mission.modelTotals = accumulateModelTotals(mission.modelTotals, events);
       transaction(() => {
         if (conversation) saveConversation(conversation);
         save(mission);

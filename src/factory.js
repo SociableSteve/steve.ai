@@ -35,13 +35,13 @@ async function cloneBranch(signal, directory, workspace, remote, base) {
 
 export function createFactory({ data, repository, base, agent, remote,
   maxModelCalls, maxRunMs = 30 * 60_000, recoverOnStartup = true,
-  model = defaultModel, models = {}, escalationModels = [] }) {
+  model = defaultModel, models = {}, escalationModels = [], prices }) {
   if ((maxModelCalls !== undefined && (!Number.isSafeInteger(maxModelCalls) || maxModelCalls < 1)) ||
       !Number.isSafeInteger(maxRunMs) || maxRunMs < 1 || maxRunMs > 2_147_483_647) {
     throw new Error('Invalid mission resource limits');
   }
   mkdirSync(data, { recursive: true, mode: 0o700 });
-  const store = missionStore(data);
+  const store = missionStore(data, prices);
   const roleModel = role => models[role] || model;
   const alternatives = new Set(escalationModels);
   const modelPolicy = { defaults: { Engineering: roleModel('Engineering'), QA: roleModel('QA') }, alternatives: [...alternatives] };
@@ -73,7 +73,7 @@ An API policy or unclassified rejection always requires review and is never a re
   // Explicit projection keeps future mission fields from accidentally exposing execution payloads.
   const summaryFields = [
     'id', 'createdAt', 'updatedAt', 'status', 'archived', 'brief', 'answer', 'outcome',
-    'blocker', 'currentActivity', 'progress', 'resumeCount', 'target', 'conversationId', 'activeAgent'
+    'blocker', 'currentActivity', 'progress', 'resumeCount', 'target', 'conversationId', 'activeAgent', 'modelTotals'
   ];
   const summary = mission => {
     const projected = {};

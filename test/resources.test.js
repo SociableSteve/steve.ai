@@ -18,7 +18,7 @@ function render(events) {
     parent.children.push(child);
     return child;
   };
-  const code = script.slice(script.indexOf('  const resourceFields ='), script.indexOf('  function renderActivePods'));
+  const code = script.slice(script.indexOf('  const currency ='), script.indexOf('  function renderActivePods'));
   const renderResources = vm.runInNewContext(`${code}; renderResources`, { add });
   const section = node('section');
   renderResources(section, events);
