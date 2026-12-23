@@ -22,8 +22,8 @@ Open [the factory UI](http://127.0.0.1:3000). Ask about the configured repositor
 - `FACTORY_BASE` defaults to `main`. Set `FACTORY_CHECKS` to the comma-separated GitHub check names that must report success before merge.
 - `FACTORY_DATA` defaults to `.factory-v2`. It holds SQLite mission history and the mission checkouts.
 - `FACTORY_MODEL` defaults to `gpt-6-luna`. `FACTORY_PO_MODEL`, `FACTORY_MO_MODEL`, `FACTORY_ENGINEERING_MODEL` and `FACTORY_QA_MODEL` optionally override the default model. Use models that support JSON output and, for Engineering and QA, tool calls.
-- `FACTORY_AGENT_TURNS` and `FACTORY_COMPLETION_TOKENS` bound tool-enabled model turns and completion tokens per turn.
-- `FACTORY_MISSION_MODEL_CALLS` (default 100) caps actual model requests in each run, including tool-use turns. `FACTORY_MISSION_RUN_SECONDS` (default 1800) bounds agent work and new delivery operations. Resuming starts a new resource budget and retains cumulative usage.
+- Tool-enabled agents have no default model-turn limit. Set `FACTORY_AGENT_TURNS` to a positive integer to impose a per-agent-call turn budget. `FACTORY_COMPLETION_TOKENS` defaults to 4000 tokens per turn; this is a response size limit, not a mission-wide turn budget.
+- Model calls have no default count limit. Set `FACTORY_MISSION_MODEL_CALLS` to a positive integer to cap actual model requests in each run, including tool-use turns. Usage and provider token reports remain recorded regardless of caps. `FACTORY_MISSION_RUN_SECONDS` (default 1800) remains the operation/run deadline; missions remain cancellable. Resuming starts a fresh configured budget and retains cumulative history. The Mission Owner can decide whether progress warrants further work within these configured limits.
 - `FACTORY_DEPLOYMENT_ENVIRONMENT` optionally names a GitHub deployment environment to observe for the merge commit. An unconfigured or unconfirmed deployment is reported separately from the merge.
 - `PORT` defaults to `3000`. The UI listens on loopback for the local operator.
 

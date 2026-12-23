@@ -16,8 +16,8 @@ const git = (directory, ...args) => run('git', [
 ], { cwd: directory, env: cleanGitEnv });
 
 export function createFactory({ data, repository, base, agent, remote,
-  maxModelCalls = 100, maxRunMs = 30 * 60_000 }) {
-  if (!Number.isSafeInteger(maxModelCalls) || maxModelCalls < 1 ||
+  maxModelCalls, maxRunMs = 30 * 60_000 }) {
+  if ((maxModelCalls !== undefined && (!Number.isSafeInteger(maxModelCalls) || maxModelCalls < 1)) ||
       !Number.isSafeInteger(maxRunMs) || maxRunMs < 1 || maxRunMs > 2_147_483_647) {
     throw new Error('Invalid mission resource limits');
   }
@@ -42,27 +42,29 @@ export function createFactory({ data, repository, base, agent, remote,
   }
 
   for (const mission of list()) {
-    if (!['clarification', 'blocked', 'delivered', 'satisfied', 'answered', 'interrupted'].includes(mission.status)) {
+    if (!['clarification', 'blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled'].includes(mission.status)) {
       const reason = 'Execution interrupted. Workspaces and recorded evidence were retained.';
       mission.blocker = { during: mission.status, reason };
       phase(mission, 'interrupted', 'Runtime', reason, mission.blocker);
     }
   }
 
-  async function execute(mission) {
+  async function execute(mission, controller) {
     const resumed = mission.resumeRequested === true;
     const previousBlocker = mission.blocker ?? mission.events.findLast(event =>
       event.role === 'Runtime' && event.evidence?.during)?.evidence;
     delete mission.resumeRequested;
     const deadline = performance.now() + maxRunMs;
-    const signal = AbortSignal.timeout(maxRunMs);
+    const deadlineTimer = setTimeout(() => controller.abort(new Error('Mission execution time limit reached')), maxRunMs);
+    deadlineTimer.unref?.();
+    const signal = controller.signal;
     let modelCalls = 0;
     function checkTime() {
-      if (signal.aborted) throw new Error('Mission execution time limit reached');
+      if (signal.aborted) throw signal.reason ?? new Error('Mission execution time limit reached');
     }
     function beforeModel() {
       checkTime();
-      if (modelCalls >= maxModelCalls) throw new Error('Mission model call limit reached');
+      if (maxModelCalls !== undefined && modelCalls >= maxModelCalls) throw new Error('Mission model call limit reached');
       modelCalls++;
     }
     async function ask(role, instructions, input, directory, readOnly) {
@@ -83,6 +85,7 @@ export function createFactory({ data, repository, base, agent, remote,
       return workspace;
     }
     try {
+      if (mission.cancelRequested || signal.aborted) throw signal.reason ?? new Error('Mission cancelled by request');
       if (mission.target && (mission.target.repository !== repository || mission.target.base !== base)) {
         throw new Error('Resume with the repository and base originally configured for this mission');
       }
@@ -245,7 +248,8 @@ target integration conflict must be reviewed by Engineering before it can become
 Return {action, summary} with the reason and concrete guidance for any follow-up.`, {
           brief, implementation, assurance: mission.assurance, assessmentFailure, productGuidance,
           previousAction, history, recovery, resources: {
-            modelCallsRemaining: maxModelCalls - modelCalls,
+            modelCallsRemaining: maxModelCalls === undefined ? null : maxModelCalls - modelCalls,
+            modelCallsUsed: modelCalls,
             secondsRemaining: Math.max(0, Math.floor((deadline - performance.now()) / 1000))
           }
         });
@@ -450,18 +454,35 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
       delete mission.mergePending;
       await finishDelivery();
     } catch (error) {
-      const reason = signal.aborted ? 'Mission execution time limit reached' : error.message;
+      const cancelled = mission.cancelRequested === true;
+      delete mission.cancelRequested;
+      const reason = cancelled || signal.reason?.message === 'Mission cancelled by request'
+        ? 'Mission cancelled by request'
+        : signal.aborted ? 'Mission execution time limit reached' : error.message;
       mission.blocker = { during: mission.status, reason };
-      phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
+      const wasCancelled = cancelled || signal.reason?.message === 'Mission cancelled by request';
+      phase(mission, wasCancelled ? 'cancelled' : 'blocked', 'Runtime', reason, mission.blocker);
+    } finally {
+      clearTimeout(deadlineTimer);
+      active.delete(mission.id);
     }
   }
 
   // A single asynchronous pod is sufficient for this increment.
   let busy = false;
+  const active = new Map();
   function start(mission) {
+    if (mission.cancelRequested) {
+      delete mission.cancelRequested;
+      mission.blocker = { during: 'queued', reason: 'Mission cancelled by request' };
+      phase(mission, 'cancelled', 'Runtime', 'Mission cancelled by request', mission.blocker);
+      return;
+    }
     busy = true;
+    const controller = new AbortController();
+    active.set(mission.id, controller);
     phase(mission, 'queued', 'Runtime', 'Request queued');
-    void execute(mission).finally(() => {
+    void execute(mission, controller).finally(() => {
       busy = false;
       const next = list().reverse().find(item => item.status === 'queued');
       if (next) start(next);
@@ -481,15 +502,31 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
     enqueue(mission);
     return mission.id;
   }
+  function cancel(id) {
+    const mission = read(id);
+    if (!mission || !['queued', 'briefing', 'inspection', 'planning', 'engineering', 'assurance', 'publication', 'ci', 'merge', 'deployment'].includes(mission.status)) {
+      throw new Error('Only queued or active missions can be cancelled');
+    }
+    mission.cancelRequested = true;
+    record(mission, 'Runtime', 'Cancellation requested');
+    const controller = active.get(id);
+    if (controller) controller.abort(new Error('Mission cancelled by request'));
+    else if (mission.status === 'queued') {
+      delete mission.cancelRequested;
+      mission.blocker = { during: 'queued', reason: 'Mission cancelled by request' };
+      phase(mission, 'cancelled', 'Runtime', 'Mission cancelled by request', mission.blocker);
+    }
+    return id;
+  }
   function resume(id) {
     const mission = read(id);
     if (!mission || !['blocked', 'interrupted'].includes(mission.status)) {
       throw new Error('Only blocked or interrupted missions can be resumed');
     }
     mission.resumeRequested = true;
-    record(mission, 'Runtime', 'Resume requested', { maxModelCalls, maxRunMs });
+    record(mission, 'Runtime', 'Resume requested', { maxModelCalls: maxModelCalls ?? null, maxRunMs });
     enqueue(mission);
     return mission.id;
   }
-  return { list, submit, resume, close: () => db.close() };
+  return { list, submit, resume, cancel, close: () => db.close() };
 }

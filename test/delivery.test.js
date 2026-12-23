@@ -163,7 +163,7 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
   };
   let factory = createFactory(options);
   const server = web({
-    list: () => factory.list(), submit: (...args) => factory.submit(...args), resume: id => factory.resume(id)
+    list: () => factory.list(), submit: (...args) => factory.submit(...args), resume: id => factory.resume(id), cancel: id => factory.cancel(id)
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   const url = `http://127.0.0.1:${server.address().port}`;
@@ -361,6 +361,20 @@ test('delivery can go beyond three attempts when the model call budget allows it
   assert.equal(calls.filter(role => role === 'Engineering').length, 1);
 });
 
+test('missions have no default model call budget and report resource usage', async (t) => {
+  const { factory, calls, url } = await fixture(t, { extraAssessments: 4 });
+  const mission = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  assert.ok(calls.length > 5);
+  const usage = mission.events.filter(event => event.message === 'Model response');
+  assert.ok(usage.length > 10);
+  assert.equal(usage.reduce((total, event) => total + event.evidence.usage.total_tokens, 0), usage.length * 10);
+  assert.ok(mission.events.some(event => event.message === 'Reported delivery outcome'));
+  const resources = mission.events.find(event => event.message === 'Reported delivery outcome').evidence;
+  assert.equal(resources.modelCallsUsed, undefined);
+  assert.ok(mission.events.some(event => event.message === 'Model response' && event.evidence.usage.total_tokens === 10));
+});
+
 test('model call exhaustion blocks safely and resume starts a new budget with fresh QA', async (t) => {
   const { factory, calls, url } = await fixture(t, { maxModelCalls: 5 });
   const id = await submit(url);
@@ -387,6 +401,46 @@ test('resume reconciles an already merged PR without publishing or merging again
   assert.equal(mission.mergeCommit, blocked.candidate);
   assert.equal(calls.filter(role => role === 'Publish').length, 1);
   assert.equal(calls.filter(role => role === 'Merge').length, 1);
+});
+
+test('a queued mission cancelled before its turn is never executed', async (t) => {
+  const { factory, calls, url } = await fixture(t, { slowBriefing: true });
+  const first = await submit(url, 'Please do the first task.');
+  await waitFor(factory, first, ['briefing']);
+  for (let n = 0; n < 100 && !calls.length; n++) await delay(10);
+  assert.ok(calls.length, 'first mission entered execution');
+  const second = await submit(url, 'Please do the second task.');
+  const queued = factory.list().find(item => item.id === second);
+  assert.equal(queued.status, 'queued');
+  factory.cancel(second);
+  const cancelled = await waitFor(factory, second, ['cancelled']);
+  assert.equal(cancelled.blocker.during, 'queued');
+  await fetch(`${url}/api/missions/${first}/cancel`, { method: 'POST' });
+  await waitFor(factory, first, ['cancelled']);
+  await delay(50);
+  assert.equal(factory.list().find(item => item.id === second).status, 'cancelled');
+  assert.deepEqual(calls, ['Product Owner']);
+});
+
+test('cancelled missions remain terminal after startup recovery', async (t) => {
+  const { factory, url, restart } = await fixture(t, { slowBriefing: true });
+  const id = await submit(url);
+  await waitFor(factory, id, ['briefing']);
+  await fetch(`${url}/api/missions/${id}/cancel`, { method: 'POST' });
+  await waitFor(factory, id, ['cancelled']);
+  const recovered = restart().list().find(item => item.id === id);
+  assert.equal(recovered.status, 'cancelled');
+  assert.match(recovered.blocker.reason, /cancelled by request/);
+});
+
+test('an external cancellation aborts active model work and is exposed over HTTP', async (t) => {
+  const { factory, url } = await fixture(t, { slowBriefing: true });
+  const id = await submit(url);
+  await waitFor(factory, id, ['briefing']);
+  const response = await fetch(`${url}/api/missions/${id}/cancel`, { method: 'POST' });
+  assert.equal(response.status, 202);
+  const mission = await waitFor(factory, id, ['cancelled']);
+  assert.match(mission.blocker.reason, /cancelled by request/);
 });
 
 test('the run deadline cancels agent work and records a resource blocker', async (t) => {
