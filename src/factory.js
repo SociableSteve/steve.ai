@@ -604,6 +604,7 @@ Return {action, summary}.`, {
         clearTimeout(deadlineTimer);
         active.delete(mission.id);
         activeMissions.delete(mission.id);
+        // Active missions are launched immediately; queued work is reserved for capacity policy.
         const next = list().reverse().find(item => queued.has(item.id));
         if (next) start(next);
         targetCheckFailures.delete(mission.id);
@@ -696,10 +697,9 @@ Return {action, summary}.`, {
       throw new Error('This mission is not awaiting a reply');
     }
     mission.messages.push({ role: 'Human', text: text.trim() });
-    if (active.size) {
-      queued.add(mission.id);
-      phase(mission, 'queued', 'Runtime', 'Request queued');
-    } else enqueue(mission);
+    // Each submit owns a distinct controller, execution budget, pod, and workspace.
+    // Do not serialize implementation or QA behind unrelated active missions.
+    enqueue(mission);
     return mission.id;
   }
   function cancel(id) {

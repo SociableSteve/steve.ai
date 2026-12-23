@@ -506,23 +506,75 @@ test('resume reconciles an already merged PR without publishing or merging again
   assert.equal(calls.filter(role => role === 'Merge').length, 1);
 });
 
-test('a queued mission cancelled before its turn is never executed', async (t) => {
-  const { factory, calls, url } = await fixture(t, { slowBriefing: true });
-  const first = await submit(url, 'Please do the first task.');
-  await waitFor(factory, first, ['briefing']);
-  for (let n = 0; n < 100 && !calls.length; n++) await delay(10);
-  assert.ok(calls.length, 'first mission entered execution');
-  const second = await submit(url, 'Please do the second task.');
-  const queued = factory.list().find(item => item.id === second);
-  assert.equal(queued.status, 'queued');
-  factory.cancel(second);
-  const cancelled = await waitFor(factory, second, ['cancelled']);
-  assert.equal(cancelled.blocker.during, 'queued');
-  await fetch(`${url}/api/missions/${first}/cancel`, { method: 'POST' });
-  await waitFor(factory, first, ['cancelled']);
-  await delay(50);
-  assert.equal(factory.list().find(item => item.id === second).status, 'cancelled');
-  assert.deepEqual(calls, ['Product Owner']);
+test('missions are commissioned and progress concurrently with isolated pods, accounting, and delivery', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'concurrent-missions-'));
+  const seed = join(root, 'seed');
+  const remoteDir = join(root, 'remote');
+  const data = join(root, 'factory');
+  const git = (cwd, ...args) => run('git', ['-C', cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args]);
+  await git(root, 'init', '-b', 'main', seed);
+  await writeFile(join(seed, 'baseline.txt'), 'base\n');
+  await git(seed, 'add', '.'); await git(seed, 'commit', '-m', 'baseline');
+  await git(root, 'clone', '--bare', seed, remoteDir);
+  const active = new Map();
+  const qaWorkspaces = new Map();
+  let entered = 0;
+  let release;
+  const rendezvous = new Promise(resolve => { release = resolve; });
+  const agent = async (role, instructions, input, { directory, readOnly, beforeModel, record, signal }) => {
+    beforeModel();
+    record('Model response', { usage: { total_tokens: 5 } });
+    const id = directory?.split('/').at(-2);
+    if (role === 'Product Owner' && input.messages) {
+      await delay(15);
+      return { objective: 'Make a mission-specific change', requirements: ['Write a unique mission file'], acceptance: ['QA reads that file'], constraints: [], assumptions: [] };
+    }
+    if (role === 'Mission Owner' && input.assurance === undefined && input.resources === undefined) return { engineering: 'Create unique file', assurance: 'Verify unique file' };
+    if (role === 'Engineering') {
+      const missionId = directory.split('/').at(-2);
+      await writeFile(join(directory, `mission-${missionId}.txt`), missionId + '\n');
+      active.set(missionId, directory);
+      entered++;
+      if (entered === 2) release();
+      await Promise.race([rendezvous, delay(2000).then(() => { throw new Error('missions did not overlap'); })]);
+      return { summary: 'created isolated change', verification: 'write file', gaps: [] };
+    }
+    if (role === 'QA') {
+      const missionId = directory.split('/').at(-2);
+      qaWorkspaces.set(missionId, directory);
+      const entries = await import('node:fs/promises').then(fs => fs.readdir(directory));
+      assert.deepEqual(entries.filter(name => name.startsWith('mission-')), [`mission-${missionId}.txt`]);
+      return { passed: true, findings: 'unique mission file is present', verification: 'read file', gaps: [] };
+    }
+    if (role === 'Mission Owner' && input.resources) return { action: 'ready', summary: 'verified' };
+    if (role === 'Product Owner') return { accepted: true, reason: 'verified' };
+    throw new Error(`Unexpected ${role}`);
+  };
+  const published = new Map();
+  let mergeLock = Promise.resolve();
+  let reconciledBase;
+  const factory = createFactory({ data, repository: 'owner/test', base: 'main', agent, remote: {
+    remote: remoteDir,
+    async lookup() { return { state: 'OPEN' }; },
+    async publish({ branch, candidate, assurance }) { assert.equal(assurance.candidate, candidate); published.set(branch, candidate); return { number: branch, url: `https://example/${branch}`, branch }; },
+    async waitForChecks(_n, branch, candidate) { assert.equal(published.get(branch), candidate); return [{ name: 'test', state: 'SUCCESS' }]; },
+    async merge(_n, candidate, base) { let unlock; const prior = mergeLock; mergeLock = new Promise(resolve => { unlock = resolve; }); await prior; try { const head = await git(remoteDir, 'rev-parse', 'main'); if (head !== base) { assert.equal(head, reconciledBase); const tempWork = join(root, 'merge-work'); await run('git', ['clone', remoteDir, tempWork]); await run('git', ['-C', tempWork, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'merge', '--no-edit', candidate]); await run('git', ['-C', tempWork, 'push', 'origin', 'main']); const integrated = await git(remoteDir, 'rev-parse', 'main'); reconciledBase = integrated; return integrated; } await git(remoteDir, 'update-ref', 'refs/heads/main', candidate, base); reconciledBase = candidate; return candidate; } finally { unlock(); } },
+    async deployment() { return { state: 'not-configured' }; }
+  }});
+  t.after(async () => { factory.close(); await rm(root, { recursive: true, force: true }); });
+  const first = factory.submit('first request');
+  const second = factory.submit('second request');
+  await Promise.all([waitFor(factory, first, ['delivered']), waitFor(factory, second, ['delivered'])]);
+  const outcomes = [factory.list().find(item => item.id === first), factory.list().find(item => item.id === second)];
+  assert.ok(entered >= 2, 'Engineering missions overlapped');
+  assert.notEqual(active.get(first), active.get(second));
+  assert.notEqual(qaWorkspaces.get(first), qaWorkspaces.get(second));
+  assert.deepEqual(outcomes.map(item => item.status), ['delivered', 'delivered'], JSON.stringify(outcomes.map(item => item.events)));
+  for (const mission of outcomes) {
+    assert.ok(mission.events.some(event => event.evidence?.usage?.total_tokens > 0));
+    assert.ok(mission.assurance?.passed);
+    assert.ok(mission.candidate);
+  }
 });
 
 test('cancelled missions remain terminal after startup recovery', async (t) => {
