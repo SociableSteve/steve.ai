@@ -99,7 +99,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
         },
         record(message, evidence) {
           turnEvents.push({ at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId });
-          if (!closed && reviewRequired(evidence)) {
+          if (reviewRequired(evidence)) {
             conversation.error = { message: 'The provider rejected this Product Owner request.', failure: diagnostics(evidence) };
             store.saveConversation(conversation);
           }
@@ -107,6 +107,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
       });
     }
     try {
+      signal.throwIfAborted();
       let decision = await ask(`${decisionPrompt}
 Return {action:"inspect"} when you need repository evidence before replying or commissioning.`);
       signal.throwIfAborted();
@@ -127,14 +128,17 @@ You have a read-only checkout at /work. Inspect relevant files before you respon
       if (decision.action === 'commission') commission(complete, reply, decision.brief, turnEvents);
       else store.saveConversation(complete);
     } catch (error) {
-      if (closed) return;
+      const failure = reviewRequired(error.failure) ? diagnostics(error.failure) :
+        conversation.error?.failure ?? (error.failure ? diagnostics(error.failure) : undefined);
+      const requiresReview = reviewRequired(failure);
+      if (closed && !requiresReview) return;
       // A failure starting a commissioned mission can occur after the reply and
       // queued mission committed together. Leave that pair for runtime recovery.
       if (reply && store.readConversation(conversation.id)?.messages.at(-1)?.id === reply.id) return;
-      const failure = error.failure ? diagnostics(error.failure) : conversation.error?.failure;
-      conversation.status = reviewRequired(failure) ? 'blocked' : 'failed';
+      conversation.status = requiresReview ? 'blocked' : 'failed';
       conversation.updatedAt = new Date().toISOString();
-      conversation.error = { message: signal.aborted ? signal.reason.message : error.message, failure };
+      conversation.error = { message: requiresReview ? (conversation.error?.message ?? error.message) :
+        signal.aborted ? signal.reason.message : error.message, failure };
       store.saveConversation(conversation);
     } finally {
       clearTimeout(timer);
@@ -167,8 +171,8 @@ You have a read-only checkout at /work. Inspect relevant files before you respon
     delete conversation.error;
     store.saveConversation(conversation);
     const controller = new AbortController();
-    pending.set(conversation.id, controller);
-    void respond(conversation, controller);
+    const task = Promise.resolve().then(() => respond(conversation, controller));
+    pending.set(conversation.id, { controller, task });
     return conversation.id;
   }
 
@@ -196,9 +200,11 @@ You have a read-only checkout at /work. Inspect relevant files before you respon
 
   return {
     create, get, list, submit, retry,
-    close() {
+    async close() {
       closed = true;
-      for (const controller of pending.values()) controller.abort(new Error('The factory stopped.'));
+      const running = [...pending.values()];
+      for (const { controller } of running) controller.abort(new Error('The factory stopped.'));
+      await Promise.allSettled(running.map(({ task }) => task));
     }
   };
 }

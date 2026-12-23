@@ -110,3 +110,34 @@ test('an observed target advance ends the CI wait so a candidate can be reconcil
   await assert.rejects(remote.waitForChecks(1, branch, candidate, { targetAdvanced: () => true }),
     error => error.failure.kind === 'stale-base-during-ci');
 });
+
+test('a successful rollup with an old assurance key cannot satisfy CI or authorize merge', async () => {
+  const assuranceKey = 'c'.repeat(64);
+  const stale = { external_id: 'd'.repeat(64), name: 'factory/independent-assurance',
+    app: { slug: 'github-actions' }, conclusion: 'success' };
+  let matching = false;
+  let writes = 0;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test', stale.name],
+    assuranceWorkflow: 'factory-assurance.yml', waitMs: 10, pollMs: 1,
+    async execute(_file, args) {
+      if (args[0] === 'pr') {
+        return JSON.stringify({ ...checked, statusCheckRollup: [...checked.statusCheckRollup, stale] });
+      }
+      if (args.includes('--method')) {
+        writes++;
+        return JSON.stringify({ merged: true, sha: target });
+      }
+      if (args[1].includes('git/ref/heads/')) return JSON.stringify({ object: { sha: target } });
+      return JSON.stringify({ check_runs: matching ? [{ ...stale, external_id: assuranceKey }] : [stale] });
+    }
+  });
+  await assert.rejects(remote.waitForChecks(1, branch, candidate, { assuranceKey }),
+    error => error.failure.kind === 'github-ci-timeout' && error.failure.pending.includes(stale.name));
+  await assert.rejects(remote.merge(1, candidate, target, { assuranceKey }), /requested independent assurance/);
+  assert.equal(writes, 0);
+  matching = true;
+  assert.ok((await remote.waitForChecks(1, branch, candidate, { assuranceKey })).some(check => check.name === stale.name));
+  assert.equal(await remote.merge(1, candidate, target, { assuranceKey }), target);
+  assert.equal(writes, 1);
+});

@@ -370,3 +370,22 @@ test('published Luna long-context estimates apply the long rate to the entire re
   assert.equal(estimate.amountUsd, 0.072);
   assert.deepEqual(estimate.usdPerMillionTokens, { input: 0.20, cachedInput: 0.02, output: 0.75 });
 });
+
+test('shutdown while reading a provider rejection retains the observed HTTP status', async t => {
+  const controller = new AbortController();
+  const events = [];
+  t.mock.method(globalThis, 'fetch', async () => ({
+    status: 400,
+    headers: new Headers({ 'x-request-id': 'unread-rejection-on-shutdown' }),
+    async text() {
+      controller.abort(new Error('Factory stopped'));
+      throw controller.signal.reason;
+    }
+  }));
+  const agent = createAgents({ apiKey: 'test-key' });
+  await assert.rejects(agent('Product Owner', 'Fixture', {}, {
+    signal: controller.signal, record: (message, evidence) => events.push({ message, evidence })
+  }), error => error.failure?.rejectionUnclassified && error.failure.httpStatus === 400);
+  assert.ok(events.some(event => event.evidence.requestId === 'unread-rejection-on-shutdown' &&
+    event.evidence.rejectionUnclassified));
+});

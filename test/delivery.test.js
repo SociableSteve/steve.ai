@@ -261,11 +261,11 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
   const url = `http://127.0.0.1:${server.address().port}`;
   t.after(async () => {
     await new Promise(resolve => server.close(resolve));
-    factory.close();
+    await factory.close();
     await rm(root, { recursive: true, force: true });
   });
-  function restart() {
-    factory.close();
+  async function restart() {
+    await factory.close();
     factory = createFactory(options);
     return factory;
   }
@@ -507,7 +507,7 @@ test('a blocked mission resumes after restart with uncommitted work and usage pr
   const id = await submit(url);
   const blocked = await waitFor(factory, id, ['blocked']);
   assert.match(blocked.blocker.reason, /Engineering interrupted/);
-  const reopened = restart();
+  const reopened = await restart();
   await resume(url, id);
   const mission = await waitFor(reopened, id, ['delivered', 'blocked']);
   assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
@@ -714,7 +714,7 @@ test('factory publication reconciles a real same-target conflict, refreshes QA, 
     },
     async deployment() { return { state: 'not-configured' }; }
   }});
-  t.after(async () => { factory.close(); await rm(root, { recursive: true, force: true }); });
+  t.after(async () => { await factory.close(); await rm(root, { recursive: true, force: true }); });
 
   ids.push(factory.submit('first request'), factory.submit('second request'));
   await Promise.race([bothEngineering, delay(3000).then(() => { throw new Error('first two pods did not overlap'); })]);
@@ -773,7 +773,7 @@ test('cancelled missions remain terminal after startup recovery', async (t) => {
   await waitFor(factory, id, ['briefing']);
   await fetch(`${url}/api/missions/${id}/cancel`, { method: 'POST' });
   await waitFor(factory, id, ['cancelled']);
-  const recovered = restart().list().find(item => item.id === id);
+  const recovered = (await restart()).list().find(item => item.id === id);
   assert.equal(recovered.status, 'cancelled');
   assert.match(recovered.blocker.reason, /cancelled by request/);
 });
@@ -914,7 +914,7 @@ test('archive is limited to terminal missions and preserves the complete mission
   assert.deepEqual(Object.fromEntries(Object.entries(archived).filter(([key]) => key !== 'archived')), before);
   assert.equal(f.factory.listVisible().some(mission => mission.id === id), false);
   assert.equal(f.factory.listVisible(true).some(mission => mission.id === id), true);
-  const restarted = f.restart();
+  const restarted = await f.restart();
   assert.deepEqual(restarted.listVisible(true).find(mission => mission.id === id), archived);
 });
 

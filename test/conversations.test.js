@@ -50,7 +50,7 @@ async function fixture(t, agent) {
   let serverOpen = true;
   t.after(async () => {
     if (serverOpen) await new Promise(resolve => server.close(resolve));
-    factory.close();
+    await factory.close();
     await rm(root, { recursive: true, force: true });
   });
   async function post(path, body) {
@@ -68,7 +68,7 @@ async function fixture(t, agent) {
     async restart() {
       if (serverOpen) await new Promise(resolve => server.close(resolve));
       serverOpen = false;
-      factory.close();
+      await factory.close();
       factory = createFactory(options);
       return factory;
     }
@@ -294,4 +294,29 @@ test('retrying a recoverable reply keeps a single copy of the user message', asy
   assert.equal(delta.after, 1);
   assert.equal(delta.messages.length, 1);
   assert.equal(delta.messages[0].text, 'Recovered reply.');
+});
+
+test('a provider rejection received during shutdown remains blocked after restart', async t => {
+  let calls = 0;
+  let entered;
+  const active = new Promise(resolve => { entered = resolve; });
+  const f = await fixture(t, async (_role, _instructions, _input, { signal, record }) => {
+    calls++;
+    await new Promise(resolve => {
+      signal.addEventListener('abort', resolve, { once: true });
+      entered();
+    });
+    const failure = { kind: 'provider-policy', requestId: 'req_shutdown_policy' };
+    record('Model request rejected', failure);
+    throw Object.assign(new Error('Provider policy rejected the request'), { failure });
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'Tell me about this repository');
+  await active;
+  const reopened = await f.restart();
+  const persisted = reopened.conversation.get(thread.id);
+  assert.equal(persisted.status, 'blocked');
+  assert.equal(persisted.error.failure.requestId, 'req_shutdown_policy');
+  assert.throws(() => reopened.conversation.retry(thread.id), /requires review/);
+  assert.equal(calls, 1);
 });

@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { run } from './process.js';
 
+const assuranceCheck = 'factory/independent-assurance';
 const successful = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 const unsuccessful = new Set(['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STALE', 'STARTUP_FAILURE']);
 const failure = (kind, message, evidence = {}) => Object.assign(new Error(message), { failure: { kind, ...evidence } });
@@ -26,17 +27,20 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     String(number), '--json', 'number,url,headRefOid,headRefName,baseRefName,state,isCrossRepository,mergeCommit,reviewDecision,statusCheckRollup'
   ], signal), signal);
 
+  async function assuranceRun(candidate, key, signal) {
+    const query = new URLSearchParams({ check_name: assuranceCheck, filter: 'all', per_page: '100' });
+    const result = await read(() => api(`commits/${candidate}/check-runs?${query}`, signal), signal);
+    return (result.check_runs ?? []).find(run => run.external_id === key && run.app?.slug === 'github-actions' &&
+      run.name === assuranceCheck && run.conclusion === 'success');
+  }
+
   async function publishAssurance({ number, branch, candidate, baseCommit, key, summary }, { signal } = {}) {
     const current = await view(number, { signal });
     if (current.headRefOid !== candidate || current.headRefName !== branch ||
         current.baseRefName !== base || current.isCrossRepository || current.state !== 'OPEN') {
       throw failure('github-pr-changed', 'The PR no longer matches the independently verified candidate and base');
     }
-    const check = 'factory/independent-assurance';
-    const query = new URLSearchParams({ check_name: check });
-    const result = await read(() => api(`commits/${candidate}/check-runs?${query}`, signal), signal);
-    if ((result.check_runs ?? []).some(run => run.external_id === key && run.app?.slug === 'github-actions' &&
-        run.name === check && run.conclusion === 'success')) return false;
+    if (await assuranceRun(candidate, key, signal)) return false;
     await gh(['workflow', 'run', assuranceWorkflow, '--repo', repository, '--ref', base,
       '-f', `head=${candidate}`, '-f', `base=${baseCommit}`, '-f', `key=${key}`, '-f', `pull=${number}`, '-f', `summary=${summary}`], signal);
     return true;
@@ -56,7 +60,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       ], signal)).pathname.split('/').at(-1));
       return view(number, { signal });
     },
-    async waitForChecks(number, branch, candidate, { signal, onReviewWait, targetAdvanced } = {}) {
+    async waitForChecks(number, branch, candidate, { signal, onReviewWait, targetAdvanced, assuranceKey } = {}) {
+      if (assuranceWorkflow && !assuranceKey) throw new Error('Missing the required assurance key');
+      const requiredChecks = assuranceKey && !checks.includes(assuranceCheck) ? [...checks, assuranceCheck] : checks;
       const deadline = Date.now() + waitMs;
       let rollup;
       let missing;
@@ -77,11 +83,18 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           name: check.name ?? check.context, state: check.conclusion || check.state || check.status,
           url: check.detailsUrl ?? check.targetUrl
         }));
+        // The rollup has no external_id. Read the actual check run before
+        // accepting the assurance status for this particular approval.
+        if (assuranceKey) {
+          rollup = rollup.filter(check => check.name !== assuranceCheck);
+          const run = await assuranceRun(candidate, assuranceKey, signal);
+          if (run) rollup.push({ name: assuranceCheck, state: 'SUCCESS', url: run.details_url });
+        }
         const failed = rollup.filter(check => unsuccessful.has(check.state));
         if (failed.length) {
           throw failure('github-ci-failed', `CI failed: ${failed.map(check => check.name).join(', ')}`, { checks: failed });
         }
-        missing = checks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
+        missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
         if (!missing.length && rollup.every(check => successful.has(check.state))) {
           if (!reviewRequired) return rollup;
           if (!reportedReviewWait) onReviewWait?.();
@@ -95,7 +108,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       const pending = [...new Set([...missing, ...rollup.filter(check => !successful.has(check.state)).map(check => check.name)])];
       throw failure('github-ci-timeout', `Timed out waiting for CI checks: ${pending.join(', ')}`, { checks: rollup, pending });
     },
-    async merge(number, candidate, expectedBase, { reconciledActiveTarget = false, signal } = {}) {
+    async merge(number, candidate, expectedBase, { reconciledActiveTarget = false, assuranceKey, signal } = {}) {
       // Check the target immediately before merge and use GitHub's head-SHA precondition.
       // This narrows the remote race; GitHub's PR merge operation then applies branch rules.
       if (expectedBase) {
@@ -112,6 +125,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
             rule.parameters?.strict_required_status_checks_policy === true)) {
           throw new Error('Cannot confirm atomic target freshness for the reconciled PR under existing GitHub rules');
         }
+      }
+      if (assuranceWorkflow && (!assuranceKey || !await assuranceRun(candidate, assuranceKey, signal))) {
+        throw failure('github-assurance-required', 'GitHub has not confirmed the requested independent assurance');
       }
       const merged = JSON.parse(await gh([
         'api', '--method', 'PUT', `repos/${repository}/pulls/${number}/merge`,

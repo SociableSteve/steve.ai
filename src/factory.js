@@ -748,25 +748,26 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           releasePublication = undefined;
         }
 
+        let assuranceKey;
         if (remote.publishAssurance) {
           requireEvidence();
           if (!await requireCurrentBase()) {
             return await recoverTarget('The target advanced before requesting GitHub assurance. Integrate and verify again.');
           }
           const baseCommit = currentBase();
-          const key = digest({ baseCommit, assurance: mission.assurance, acceptance: mission.acceptance });
+          assuranceKey = digest({ baseCommit, assurance: mission.assurance, acceptance: mission.acceptance });
           const evidence = {
-            number: mission.pr.number, branch: mission.branch, candidate: mission.candidate, baseCommit, key,
+            number: mission.pr.number, branch: mission.branch, candidate: mission.candidate, baseCommit, key: assuranceKey,
             summary: `Independent QA passed and the Product Owner accepted the exact candidate for mission ${mission.id}. Brief ${mission.briefId}. Candidate ${mission.candidate}.`
           };
           if (await remote.publishAssurance(evidence, { signal })) {
-            record(mission, 'Runtime', 'Requested the configured GitHub assurance workflow', { key, baseCommit, candidate: mission.candidate });
+            record(mission, 'Runtime', 'Requested the configured GitHub assurance workflow', { key: assuranceKey, baseCommit, candidate: mission.candidate });
           }
         }
         let checks;
         try {
           checks = await remote.waitForChecks(mission.pr.number, mission.branch, mission.candidate, {
-            signal,
+            signal, assuranceKey,
             targetAdvanced: () => mission.targetAdvance?.state === 'pending',
             onReviewWait: () => record(mission, 'Runtime', 'Waiting for a required GitHub review', { url: mission.pr.url })
           });
@@ -786,7 +787,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         phase(mission, 'merge', 'Runtime', 'Merging the verified PR');
         try {
           mission.mergeCommit = await remote.merge(mission.pr.number, mission.candidate, currentBase(), {
-            reconciledActiveTarget: mission.targetAdvance?.state === 'integrated', signal
+            reconciledActiveTarget: mission.targetAdvance?.state === 'integrated', assuranceKey, signal
           });
           delete mission.mergePending;
         } catch (error) {
@@ -1082,17 +1083,16 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       start(mission);
     }
   });
-  function stop() {
+  let shutdownTask;
+  function shutdown() {
+    if (shutdownTask) return shutdownTask;
     closing = true;
-    conversation.close();
+    const conversationsStopped = conversation.close();
     stopTargetPoll();
     for (const controller of active.values()) controller.abort(stopping);
+    shutdownTask = Promise.allSettled([conversationsStopped, ...runners.values()]).then(() => store.close());
+    return shutdownTask;
   }
   return { list, listVisible, listSummaries, detail, history: store.history, archive, submit, resume, cancel, conversation,
-    close() { stop(); store.close(); },
-    async shutdown() {
-      stop();
-      await Promise.allSettled(runners.values());
-      store.close();
-    } };
+    close: shutdown, shutdown };
 }
