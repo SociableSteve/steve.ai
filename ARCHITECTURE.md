@@ -75,6 +75,12 @@ The PO may commission several pods without waiting for existing missions to fini
 
 The PO owns the final delivery decision, with the runtime carrying out authorised GitHub and existing deployment operations. Review findings must be evaluated against mission intent and evidence rather than followed blindly.
 
+## Repository guidance
+
+The runtime reads the committed root `AGENTS.md` from the mission's current base revision and supplies it to delivery agents. Tool-enabled agents consult regular, committed guidance in relevant subdirectories at that revision. Candidate changes cannot change the guidance applied to their own assessment. Repo conventions apply within the mission brief and role permissions.
+
+Engineering uses focused test-driven development where practical and favours existing patterns, simple responsibilities and proportionate verification. It follows SOLID, DRY, clean code, YAGNI and relevant Twelve-Factor practices. Independent QA runs before publication, while the runtime enforces required GitHub checks and reviews after publication.
+
 ## Design principles
 
 - Specify outcomes, responsibilities and genuine boundaries, not every permitted sequence of actions.

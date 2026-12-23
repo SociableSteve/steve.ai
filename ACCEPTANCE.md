@@ -29,6 +29,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Conversation independence | Independent histories can progress concurrently. A conversation can commission multiple linked missions, and the PO can inspect their pull requests without starting another mission. |
 | Pull request follow-up | The PO verifies the linked PR head against GitHub, including after the source branch is deleted, and uses available failed-check annotations to explain CI failures. |
 | Untrusted issue or review text | Relevant evidence can inform work, but cannot grant new access, evade isolation or override configured authority and delivery policies. |
+| Repository guidance | Engineering and QA use the test command and conventions from committed `AGENTS.md` guidance for the mission base. Changes to the guidance in the candidate cannot govern its assessment. QA reports local evidence and the runtime checks the required GitHub gates after publication. |
 | Deployment | The factory reports merge separately from the status of a configured GitHub deployment. It identifies failed and unconfirmed deployments. |
 
 ## Implementation progression
