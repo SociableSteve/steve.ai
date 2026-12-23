@@ -230,6 +230,10 @@ test('the Product Owner can resume an older linked mission explicitly requested 
         assert.deepEqual(mission.brief, brief);
         return { action: 'resume', text: 'I’ve resumed the filter mission.', missionId: mission.id };
       }
+      if (input.messages.at(-1).text === 'How is my latest mission doing?') {
+        assert.equal(input.missions[0].id, 'latest-running-mission');
+        return { action: 'reply', text: 'Your latest mission is running.' };
+      }
       return { action: 'commission', text: 'I’ve commissioned the filter mission.', brief };
     }
     if (role === 'Mission Owner' && input.blocker) return { action: 'blocked', summary: 'The first check could not run.' };
@@ -266,13 +270,18 @@ test('the Product Owner can resume an older linked mission explicitly requested 
       brief
     });
   }
+  store.save({ id: 'latest-running-mission', conversationId: thread.id, target: thread.target,
+    status: 'implementation', brief });
   store.close();
+  await f.send(thread.id, 'How is my latest mission doing?');
+  const overview = await until(() => f.detail(thread.id), item => item.status === 'ready' && item.messages.length === 4);
+  assert.equal(overview.messages.at(-1).text, 'Your latest mission is running.');
   await f.send(thread.id, directive);
   const resumed = await until(() => f.detail(thread.id), item => item.status === 'failed' ||
     item.missions.some(mission => mission.id === id && mission.status === 'satisfied'));
   assert.equal(resumed.status, 'ready', resumed.error?.message);
   assert.equal(resumed.messages.at(-1).missionId, id);
-  assert.equal(resumed.missions.length, 13);
+  assert.equal(resumed.missions.length, 14);
   assert.equal(resumed.missions.filter(item => item.id === id).length, 1);
   assert.equal(engineeringCalls, 2);
   const mission = f.factory.detail(id);

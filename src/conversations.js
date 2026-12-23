@@ -99,7 +99,9 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
       .some(value => value?.length >= 8 && request.includes(value.toLowerCase())));
     const mentioned = available.filter(mission => mission.brief?.objective?.length >= 8 &&
       request.includes(mission.brief.objective.toLowerCase()));
-    const linked = [...new Set([...referenced, ...mentioned, ...available.filter(canResumeMission), ...available])].slice(0, 12);
+    const recent = available.slice(0, 6);
+    const linked = [...new Set([...referenced, ...recent, ...mentioned, ...available.filter(canResumeMission), ...available])]
+      .slice(0, 12);
     const missions = linked.map(mission => {
       const { id, status, brief, blocker, outcome, pr } = mission;
       const canResume = canResumeMission(mission);
