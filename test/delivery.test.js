@@ -18,7 +18,7 @@ async function waitFor(factory, id, statuses) {
   assert.fail(JSON.stringify(factory.list()));
 }
 
-async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false, interruptEngineering = false, extraAssessments = 0, maxModelCalls, maxRunMs, slowBriefing = false, lostMergeResponse = false, expectConflict = false } = {}) {
+async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false, interruptEngineering = false, recoverAutonomously = false, extraAssessments = 0, maxModelCalls, maxRunMs, slowBriefing = false, lostMergeResponse = false, expectConflict = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
   const remote = join(root, 'remote');
@@ -60,6 +60,9 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
         return { guidance: 'Keep the same brief and verify the rounding boundary independently.' };
       }
       if (role === 'Product Owner') return { accepted: true, reason: 'Pod evidence supports the brief.' };
+      if (role === 'Mission Owner' && input.blocker && input.completedWork && recoverAutonomously) {
+        return { action: 'engineering', summary: 'Continue the preserved checkout and retry the failed work.' };
+      }
       if (role === 'Mission Owner' && input.previousAction) {
         if (input.previousAction === 'resume' && input.recovery.unfinished) {
           return { action: 'assurance', summary: 'Check the saved work.' };

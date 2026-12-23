@@ -51,6 +51,8 @@ export function createFactory({ data, repository, base, agent, remote,
 
   async function execute(mission, controller) {
     const resumed = mission.resumeRequested === true;
+    let recoveryAttempts = mission.recoveryAttempts ?? 0;
+    const retryOfRecovery = resumed && mission.recoveryAttempts > 0;
     const previousBlocker = mission.blocker ?? mission.events.findLast(event =>
       event.role === 'Runtime' && event.evidence?.during)?.evidence;
     delete mission.resumeRequested;
@@ -168,6 +170,7 @@ Describe the delivery approach and what QA should challenge. Return {engineering
         } catch (error) {
           mission.deployment = { state: 'unconfirmed', reason: error.message };
         }
+        delete mission.recoveryAttempts;
         phase(mission, 'delivered', 'Runtime', 'Delivery merged. Deployment outcome recorded separately.', mission.deployment);
       }
       if (resumed && (mission.mergeCommit || mission.mergePending || previousBlocker?.during === 'merge')) {
@@ -294,7 +297,11 @@ Return {action, summary} with the reason and concrete guidance for any follow-up
           save(mission);
         }
         recovery = { previousBlocker, candidate, unfinished, target: targetTip, conflicts };
-        outcome = await decide('resume', recovery);
+        outcome = mission.recovery
+          ? { action: mission.recovery.action === 'retry' ? 'engineering' : mission.recovery.action,
+              summary: mission.recovery.guidance }
+          : await decide('resume', recovery);
+        delete mission.recovery;
         if (unfinished && ['ready', 'assurance'].includes(outcome.action)) {
           outcome = { action: 'engineering', summary: `Review and capture the preserved work before QA. ${outcome.summary}` };
         }
@@ -464,35 +471,52 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
       const wasCancelled = cancelled || signal.reason?.message === 'Mission cancelled by request';
       if (wasCancelled) {
         phase(mission, 'cancelled', 'Runtime', reason, mission.blocker);
-      } else {
+      } else if (retryOfRecovery) {
+        mission.blocker = { during, reason };
         phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
-        // Preserve the established resume mechanism, but first give the Mission Owner the
-        // available failure context so the handoff is informed rather than automatic.
-        const canInvestigate = during !== 'evaluation' && mission.brief && mission.plan &&
-          !signal.aborted && maxModelCalls === undefined;
-        if (canInvestigate) {
+      } else {
+        // Record the underlying cause before any recovery attempt. Investigation errors are
+        // secondary evidence and must never replace the operation failure.
+        phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
+        const canInvestigate = mission.brief && mission.plan && !signal.aborted &&
+          !mission.cancelRequested && (!maxModelCalls || modelCalls < maxModelCalls) &&
+          !['ready', 'blocked'].includes(mission.events.findLast(event => event.message === 'Reported delivery outcome')?.evidence?.action) &&
+          during !== 'publication' && during !== 'ci' && during !== 'merge';
+        if (canInvestigate && recoveryAttempts < 2) {
+          recoveryAttempts++;
+          mission.recoveryAttempts = recoveryAttempts;
+          save(mission);
           try {
-            const investigation = await agent('Mission Owner', `Investigate this execution failure before any human handoff.
-Use the failure stage, cause, existing evidence, and preserved work to determine whether meaningful
-autonomous progress remains. Do not discard or restart completed work. Recommend exactly one action:
-"retry" when the failed operation is transient and safe to repeat, "engineering" to adjust or continue
-from the preserved candidate, "assurance" to continue independent review, or "blocked" only when no
-viable autonomous path remains. Include a concrete reason and guidance.
-Return {action, summary}.`, {
+            const investigation = await ask('Mission Owner', `Investigate this execution failure before deciding whether to stop.
+The underlying operation failed during ${during}: ${reason}. Examine the preserved candidate and completed
+work/evidence, then choose a viable next action. You may choose "retry" only if repeating the failed
+operation is safe, "engineering" to adapt or continue from preserved work, "assurance" to continue review,
+or "blocked" only if no meaningful autonomous path remains. Return {action, summary}.`, {
               brief: mission.brief, plan: mission.plan, blocker: mission.blocker,
               implementation: mission.events.findLast(event => event.message === 'Candidate captured')?.evidence,
               assurance: mission.assurance, acceptance: mission.acceptance, candidate: mission.candidate,
               completedWork: mission.events.filter(event => ['Candidate captured',
                 'Independent assessment recorded', 'Integrated current target branch',
                 'Checkpointed unfinished work before target integration'].includes(event.message))
-            }, { record: (message, evidence) => record(mission, 'Mission Owner', message, evidence) });
-            if (['retry', 'engineering', 'assurance', 'blocked'].includes(investigation?.action) &&
-                nonempty(investigation.summary)) {
-              record(mission, 'Mission Owner', 'Investigated execution failure', investigation);
-            } else {
-              record(mission, 'Mission Owner', 'Failure investigation produced no viable decision', {
-                action: 'blocked', summary: 'Mission Owner returned an incomplete recovery decision.'
+            });
+            if (!['retry', 'engineering', 'assurance', 'blocked'].includes(investigation?.action) ||
+                !nonempty(investigation.summary)) throw new Error('Mission Owner returned an incomplete recovery decision');
+            record(mission, 'Mission Owner', 'Investigated execution failure', investigation);
+            if (investigation.action !== 'blocked' && recoveryAttempts <= 2) {
+              mission.recovery = { action: investigation.action, guidance: investigation.summary };
+              mission.resumeRequested = true;
+              save(mission);
+              // Re-run through the established recovery/resume flow. It reconciles the
+              // preserved checkout and evidence rather than creating a fresh mission.
+              const retryController = new AbortController();
+              active.set(mission.id, retryController);
+              phase(mission, 'queued', 'Mission Owner', 'Continuing autonomously from preserved work', mission.recovery);
+              void execute(mission, retryController).finally(() => {
+                busy = false;
+                const next = list().reverse().find(item => item.status === 'queued');
+                if (next) start(next);
               });
+              return;
             }
           } catch (investigationError) {
             record(mission, 'Mission Owner', 'Failure investigation could not complete', {
