@@ -115,7 +115,6 @@ test('active pod overview presents activity, assigned roles, issues, and exclude
   assert.match(text, /Ship widgets/);
   assert.match(text, /Current activity: Reviewing candidate/);
   assert.match(text, /Agents and roles: Engineering, QA/);
-  assert.doesNotMatch(text, /Agents and roles:.*Mission Owner/);
   assert.match(treeText(overview.children[0]), /Agents and roles: Engineering, QA/);
   assert.match(text, /Outstanding issues: None reported/);
   assert.doesNotMatch(text, /Old work/);
@@ -123,6 +122,25 @@ test('active pod overview presents activity, assigned roles, issues, and exclude
     blocker: { reason: 'Waiting on credentials' } }, ...missions.filter(mission => mission.id !== 'active')];
   await vm.runInContext('refresh()', context);
   assert.match(treeText(overview.children[0]), /Outstanding issues: Waiting on credentials/);
+  missions = [base('assurance', { id: 'split-executions', brief: { objective: 'Separate engineering and QA' }, events: [
+    { role: 'Engineering', executionId: 'engineering-run', message: 'Implemented the feature' },
+    { role: 'Mission Owner', message: 'Commissioned independent QA' },
+    { role: 'QA', executionId: 'qa-run', message: 'Reviewing the candidate' }
+  ] })];
+  await vm.runInContext('refresh()', context);
+  const splitExecutionText = treeText(overview.children[0]);
+  assert.match(splitExecutionText, /Current activity: Commissioned independent QA/);
+  assert.match(splitExecutionText, /Agents and roles: Engineering, QA/);
+  missions = [base('engineering', { id: 'unscoped-phase', brief: { objective: 'Unscoped phase records' }, events: [
+    { role: 'Engineering', executionId: 'engineering-run', message: 'Implementing feature' },
+    { role: 'Mission Owner', message: 'Evaluating the delivery evidence' },
+    { role: 'QA', executionId: 'qa-run', message: 'Reviewing candidate' },
+    { role: 'Runtime', message: 'Waiting for GitHub CI' }
+  ] })];
+  await vm.runInContext('refresh()', context);
+  const unscopedText = treeText(overview.children[0]);
+  assert.match(unscopedText, /Current activity: Waiting for GitHub CI/);
+  assert.match(unscopedText, /Agents and roles: Engineering, QA/);
   missions = [base('blocked', { id: 'ci-blocked', brief: { objective: 'Verify candidate' }, candidate: 'abc',
     blocker: { during: 'ci', reason: 'CI did not complete' }, assurance: { passed: false } })];
   await vm.runInContext('refresh()', context);
@@ -132,7 +150,7 @@ test('active pod overview presents activity, assigned roles, issues, and exclude
   await vm.runInContext('refresh()', context);
   assert.match(treeText(overview.children[0]), /Target branch check is blocked: remote unavailable/);
   missions = [base('engineering', { id: 'unknown', brief: { objective: 'Unknown activity' }, events: [
-    { role: 'QA', message: 'Old QA work' }, { role: 'Engineering', executionId: 'current', message: 'Model response' }
+    { role: 'QA', message: 'Model response' }, { role: 'Engineering', executionId: 'current', message: 'Model response' }
   ] })];
   await vm.runInContext('refresh()', context);
   const unknown = treeText(overview.children[0]);

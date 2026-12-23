@@ -325,20 +325,21 @@
       add(card, 'h3', mission.brief?.objective ?? 'Delivery pod');
       add(card, 'p', 'Status: ' + mission.status);
       const events = mission.events ?? [];
-      const participantExecutionEvents = events.filter(event => event.executionId &&
-        ['Mission Owner', 'Product Owner', 'Engineering', 'QA'].includes(event.role) &&
+      // Mission status is the authoritative current phase; phase records are intentionally
+      // unscoped, while agent executions (notably Engineering and QA) are separate.
+      const latestPhase = events.findLast(event => event.role === 'Mission Owner' && event.message &&
         !['Model response', 'Reported delivery outcome', 'Recorded product guidance'].includes(event.message));
-      const currentExecutionId = participantExecutionEvents.findLast(() => true)?.executionId;
-      const executionEvents = events.filter(event => currentExecutionId && event.executionId === currentExecutionId);
-      const latestEvent = executionEvents.findLast(event => activityMessages.has(event.message)) ??
-        executionEvents.findLast(event =>
-          !['Model response', 'Reported delivery outcome', 'Recorded product guidance'].includes(event.message));
-      add(card, 'p', 'Current activity: ' + (latestEvent?.message ?? 'Unavailable'));
+      const latestActivity = events.findLast(event => activityMessages.has(event.message)) ?? latestPhase ??
+        events.findLast(event => event.role === 'Runtime' && event.message) ??
+        events.findLast(event => ['Mission Owner', 'Product Owner', 'Engineering', 'QA'].includes(event.role) &&
+          event.executionId && !['Model response', 'Reported delivery outcome', 'Recorded product guidance'].includes(event.message));
+      add(card, 'p', 'Current activity: ' + (latestActivity?.message ?? (['queued', 'briefing', 'inspection', 'planning', 'engineering', 'implementation', 'evaluation', 'assurance', 'publication', 'ci', 'merge', 'deployment', 'recovering'].includes(mission.status) && events.length === 0 ? mission.status : 'Unavailable')));
       const members = add(card, 'p');
       members.className = 'pod-members';
-      // Only execution records from the currently active execution can confirm participation.
-      // A mission phase or commissioned plan alone does not prove an agent is participating.
-      const participants = new Set(participantExecutionEvents.filter(event => event.executionId === currentExecutionId)
+      // Current participation is derived from this pod's event stream, not a last-execution
+      // heuristic: every role with operational evidence belongs to the active pod.
+      const participants = new Set(events.filter(event => ['Mission Owner', 'Product Owner', 'Engineering', 'QA'].includes(event.role) &&
+        event.executionId && !['Model response', 'Reported delivery outcome', 'Recorded product guidance'].includes(event.message))
         .map(event => event.role));
       members.textContent = 'Agents and roles: ' + (participants.size ? [...participants].join(', ') : 'Unavailable');
       const issues = [];
