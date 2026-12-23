@@ -102,18 +102,36 @@
     }
   }
 
+  function bareLink(text, start) {
+    const delimiters = { '(': ')', '[': ']', '{': '}' };
+    const open = [];
+    const quote = text[start - 1] === "'" ? "'" : undefined;
+    let end = start;
+    for (; end < text.length; end++) {
+      const character = text[end];
+      if (/[\s<>\x60"“”‘’]/.test(character) || character === quote) break;
+      if (delimiters[character]) open.push(delimiters[character]);
+      else if (')]}'.includes(character)) {
+        if (open.pop() !== character) break;
+      }
+    }
+    return text.slice(start, end).replace(/[.,;:!?]+$/, '');
+  }
+
   function renderReply(parent, text) {
-    const inline = /\x60([^\x60\n]+)\x60|\[([^\[\]\n]+)\]\(|(?<![\w@])((?:https?):\/\/[^\s<>\x60"]+)/gi;
+    const inline = /\x60([^\x60\n]+)\x60|\[([^\[\]\n]+)\]\(|(?<![\w@])(https?:\/\/)/gi;
     let offset = 0;
-    for (const match of text.matchAll(inline)) {
+    let match;
+    while ((match = inline.exec(text))) {
       if (match.index < offset) continue;
       if (match[3]) {
-        const candidate = match[3].slice(0, linkEnd(match[3], 0)).replace(/[.,;:!?}\]]+$/, '');
+        const candidate = bareLink(text, match.index);
         const url = externalUrl(candidate);
         if (!url) continue;
         parent.append(text.slice(offset, match.index));
         externalLink(parent, candidate, url);
         offset = match.index + candidate.length;
+        inline.lastIndex = offset;
         continue;
       }
       const start = match.index + match[0].length;
@@ -127,6 +145,7 @@
         else parent.append(text.slice(match.index, end + 1));
       }
       offset = match[1] ? end : end + 1;
+      inline.lastIndex = offset;
     }
     parent.append(text.slice(offset));
   }
