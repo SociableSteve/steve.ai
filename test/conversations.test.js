@@ -255,6 +255,11 @@ test('the Product Owner can resume the linked mission with the operator request 
   await f.send(thread.id, 'Please preserve the filters.');
   const blocked = await until(() => f.detail(thread.id), item => item.missions[0]?.status === 'blocked');
   const id = blocked.missions[0].id;
+  const store = missionStore(f.data);
+  const preserved = store.read(id);
+  preserved.recovery = { action: 'assurance', guidance: 'Continue the old plan.' };
+  store.save(preserved);
+  store.close();
   await f.send(thread.id, directive);
   const resumed = await until(() => f.detail(thread.id), item => item.status === 'failed' || item.missions[0]?.status === 'satisfied');
   assert.equal(resumed.status, 'ready', resumed.error?.message);

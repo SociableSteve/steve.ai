@@ -1097,7 +1097,10 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     delete mission.recoveredOnStartup;
     if (reply) reply.missionId = id;
     const operatorRequest = conversation?.messages.at(-2)?.text;
-    if (operatorRequest) mission.pendingOperatorRequest = operatorRequest;
+    if (operatorRequest) {
+      mission.pendingOperatorRequest = operatorRequest;
+      delete mission.recovery;
+    }
     mission.status = 'queued';
     record(mission, 'Runtime', 'Resume requested', {
       maxModelCalls: maxModelCalls ?? null, maxRunMs, operatorRequest
