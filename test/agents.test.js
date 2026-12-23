@@ -101,3 +101,15 @@ test('provider policy and transient responses are classified without retrying th
     fetch.mock.restore();
   }
 });
+
+test('truncated and malformed structured assessments have distinct provider finish reasons', async t => {
+  for (const finish_reason of ['length', 'stop']) {
+    const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({
+      choices: [{ finish_reason, message: { content: '{"verification":"' + 'x'.repeat(8000) } }]
+    }));
+    const agent = createAgents({ apiKey: 'test-key', model: 'gpt-6-luna' });
+    await assert.rejects(agent('QA', 'Assess the candidate.', {}, { record() {} }),
+      error => error.failure?.kind === 'structured-response' && error.failure.finishReason === finish_reason);
+    fetch.mock.restore();
+  }
+});
