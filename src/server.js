@@ -25,6 +25,16 @@ export function web(factory) {
       }).end(page);
       return;
     }
+    const detailMatch = /^\/api\/missions\/([^/]+)\/details$/.exec(request.url);
+    if (detailMatch) {
+      if (request.method !== 'GET') return json(405, { error: 'Method not allowed' });
+      try {
+        const mission = factory.detail ? factory.detail(decodeURIComponent(detailMatch[1])) : factory.list().find(item => item.id === decodeURIComponent(detailMatch[1]));
+        if (!mission) return json(404, { error: 'Mission not found' });
+        const { events = [] } = mission;
+        return json(200, { id: mission.id, events });
+      } catch (error) { return json(400, { error: error.message }); }
+    }
     const archiveMatch = /^\/api\/missions\/([^/]+)\/archive$/.exec(request.url);
     if (archiveMatch) {
       if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
@@ -37,11 +47,21 @@ export function web(factory) {
       try { return json(202, { id: factory.cancel(decodeURIComponent(cancelMatch[1])) }); }
       catch (error) { return json(400, { error: error.message }); }
     }
-    const missionListUrl = new URL(request.url, `http://${request.headers.host}`);
+    let missionListUrl;
+    try { missionListUrl = new URL(request.url, `http://${request.headers.host}`); }
+    catch { return json(400, { error: 'Invalid request URL' }); }
     if (missionListUrl.pathname !== '/api/missions') return json(404, { error: 'Not found' });
     if (request.method === 'GET') {
       const archived = missionListUrl.searchParams.get('archived') === 'true';
-      return json(200, factory.listVisible ? factory.listVisible(archived) : factory.list().filter(mission => (mission.archived === true) === archived));
+      const missions = factory.listSummaries ? factory.listSummaries(archived) :
+        (factory.listVisible ? factory.listVisible(archived) : factory.list().filter(mission => (mission.archived === true) === archived));
+      // Legacy factory implementations still receive the same strict allow-list projection.
+      return json(200, missions.map(mission => ({
+        id: mission.id, createdAt: mission.createdAt, updatedAt: mission.updatedAt, status: mission.status,
+        archived: mission.archived, brief: mission.brief, answer: mission.answer, outcome: mission.outcome,
+        blocker: mission.blocker, currentActivity: mission.currentActivity, progress: mission.progress,
+        resumeCount: mission.resumeCount, target: mission.target
+      })));
     }
     if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
     if (request.headers['content-type'] !== 'application/json' ||

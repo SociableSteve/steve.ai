@@ -31,10 +31,27 @@ export function createFactory({ data, repository, base, agent, remote,
   const list = () => all.all().map(row => JSON.parse(row.body));
   const terminalStatuses = new Set(['blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled']);
   const listVisible = (archived = false) => list().filter(mission => archived ? mission.archived === true : mission.archived !== true);
+  // Explicit projection keeps future mission fields from accidentally exposing execution payloads.
+  const summaryFields = [
+    'id', 'createdAt', 'updatedAt', 'status', 'archived', 'brief', 'answer', 'outcome',
+    'blocker', 'currentActivity', 'progress', 'resumeCount', 'target'
+  ];
+  const summary = mission => {
+    const projected = {};
+    for (const field of summaryFields) {
+      if (Object.hasOwn(mission, field)) projected[field] = mission[field];
+    }
+    const activity = mission.events?.findLast(event => event.message && !['Model response', 'Reported delivery outcome', 'Recorded product guidance'].includes(event.message));
+    if (activity) projected.currentActivity = activity.message;
+    return projected;
+  };
+  const listSummaries = (archived = false) => listVisible(archived).map(summary);
+  const detail = id => read(id);
   const read = (id) => JSON.parse(get.get(id)?.body ?? 'null');
   const save = (mission) => upsert.run(mission.id, JSON.stringify(mission));
 
   function record(mission, role, message, evidence, executionId) {
+    mission.currentActivity = message;
     mission.events.push({ at: new Date().toISOString(), role, message, evidence, ...(executionId && { executionId }) });
     save(mission);
   }
@@ -838,5 +855,5 @@ Return {action, summary}.`, {
     enqueue(mission);
     return mission.id;
   }
-  return { list, listVisible, archive, submit, resume, cancel, close: () => { if (targetPoll) clearInterval(targetPoll); db.close(); } };
+  return { list, listVisible, listSummaries, detail, archive, submit, resume, cancel, close: () => { if (targetPoll) clearInterval(targetPoll); db.close(); } };
 }

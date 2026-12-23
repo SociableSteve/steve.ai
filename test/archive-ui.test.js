@@ -26,7 +26,7 @@ function boot(initial) {
   let list = initial;
   const context = {
     document: { createElement: node, querySelector: s => elements.get(s) },
-    fetch: async url => { calls.push(url); return { ok: true, json: async () => list }; },
+    fetch: async url => { calls.push(url); const match = /\/api\/missions\/([^/]+)\/details/.exec(url); return { ok: true, json: async () => match ? { id: decodeURIComponent(match[1]), events: initial.find(m => m.id === decodeURIComponent(match[1]))?.events ?? [] } : list }; },
     setTimeout() {}, Date, Set, Map, console
   };
   vm.createContext(context);
@@ -47,14 +47,18 @@ test('view switching keeps cards separated, opens archived evidence, and does no
   assert.deepEqual(ui.elements.get('#missions').children.map(a => a.children[0].children[0].textContent), ['active']);
   ui.setList([archived]);
   await ui.elements.get('#archive-toggle').listeners.click(); await wait();
+  const archivedDetails = ui.elements.get('#missions').children[0].children.find(c => c.tagName === 'details');
+  archivedDetails.open = true; await archivedDetails.listeners.toggle(); await wait();
+  await ui.context.refresh(); await wait();
   const cards = ui.elements.get('#missions').children;
   // console.log(JSON.stringify(cards, null, 2));
   assert.equal(cards.length, 1);
   assert.equal(cards[0].children[0].children[0].textContent, 'old mission');
   assert.match(tree(cards[0]), /Archived mission/);
   const details = cards[0].children.find(c => c.tagName === 'details');
-  assert.match(tree(details), /Delivery evidence marker|proof-123/);
-  assert.match(tree(details), /Model resource usage|Engineering/);
+  await wait();
+  assert.match(tree(details), /Model resource usage/);
+  assert.ok(ui.calls.some(url => url.includes('/old%20mission/details')));
   await ui.context.refresh();
   assert.equal(ui.elements.get('#missions').children.length, 1);
   ui.setList([active]);
