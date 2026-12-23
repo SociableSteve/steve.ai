@@ -43,7 +43,7 @@ function setup() {
 function viewFrom(article) {
   const [header, summary] = article.children;
   const details = article.children.find(child => child.tagName === 'details');
-  return { status: header.children[1], activity: summary.children[0], progress: summary.children[1], issues: summary.children[2], details };
+  return { status: header.children[1], progress: summary.children[0], issues: summary.children[1], details };
 }
 function treeText(node) { return node.textContent + (node.children ?? []).map(treeText).join(' '); }
 const base = (status, extra = {}) => ({ id: 'mission', status, events: [], ...extra });
@@ -51,21 +51,24 @@ const base = (status, extra = {}) => ({ id: 'mission', status, events: [], ...ex
 test('mission summary maps lifecycle, blocked CI verification, and deployment issues accurately', () => {
   const { root, render } = setup();
   const cases = [
-    [base('engineering', { events: [{ message: 'Implementing feature' }] }), 'Implementing feature', 'Implementation in progress', 'None reported'],
-    [base('ci', { assurance: { passed: true } }), 'ci', 'Waiting for CI', 'None reported'],
-    [base('blocked', { blocker: { during: 'ci', reason: 'CI did not complete' }, candidate: 'abc', assurance: { passed: false } }), 'blocked', 'Candidate published; verification is unconfirmed and CI is blocked', 'CI did not complete'],
-    [base('blocked', { blocker: { during: 'ci', reason: 'CI did not complete' }, candidate: 'abc' }), 'blocked', 'Candidate published; verification is unconfirmed and CI is blocked', 'CI did not complete'],
-    [base('delivered', { deployment: { state: 'failed' } }), 'delivered · Deployment failed', 'Merged; deployment failed', 'Deployment failed'],
-    [base('blocked', { blocker: { during: 'assurance', reason: 'Evidence incomplete' }, candidate: 'abc' }), 'blocked', 'Candidate prepared; verification is outstanding', 'Evidence incomplete'],
-    [base('clarification'), 'clarification', 'Awaiting clarification', 'Awaiting clarification'],
-    [base('satisfied'), 'satisfied', 'Already satisfied; no changes needed', 'None reported']
+    [base('engineering', { currentActivity: 'Shell command' }), '', 'None reported'],
+    [base('implementation', { activeAgent: 'Engineering' }), '', 'None reported'],
+    [base('ci', { assurance: { passed: true } }), '', 'None reported'],
+    [base('ci', { currentActivity: 'Waiting for a required GitHub review' }), 'Waiting for required review', 'None reported'],
+    [base('blocked', { blocker: { during: 'ci', reason: 'CI did not complete' }, candidate: 'abc', assurance: { passed: false } }), 'Candidate published; verification is unconfirmed and CI is blocked', 'CI did not complete'],
+    [base('blocked', { blocker: { during: 'ci', reason: 'CI did not complete' }, candidate: 'abc' }), 'Candidate published; verification is unconfirmed and CI is blocked', 'CI did not complete'],
+    [base('delivered', { deployment: { state: 'failed' } }), '', 'Deployment failed'],
+    [base('blocked', { blocker: { during: 'assurance', reason: 'Evidence incomplete' }, candidate: 'abc' }), 'Candidate prepared; verification is outstanding', 'Evidence incomplete'],
+    [base('clarification'), '', 'Awaiting clarification'],
+    [base('satisfied'), '', 'None reported']
   ];
-  for (const [mission, activity, progress, issue] of cases) {
+  for (const [mission, progress, issue] of cases) {
     render(mission);
     const view = viewFrom(root.children[0]);
     assert.equal(view.status.textContent, mission.status === 'delivered' ? 'delivered · Deployment failed' : mission.status);
-    assert.equal(view.activity.textContent, `Current activity: ${mission.currentActivity ?? mission.status}`);
-    assert.equal(view.progress.textContent, `Delivery progress: ${progress}`);
+    assert.doesNotMatch(treeText(root.children[0]), /Current activity: Shell command|Delivery progress: Implementation in progress/);
+    assert.equal(view.progress.textContent, progress);
+    assert.equal(view.progress.hidden, !progress);
     assert.equal(view.issues.textContent, `Outstanding issues: ${issue}`);
   }
 });
@@ -99,7 +102,7 @@ test('mission summary remains compact and fetches scoped details only on demand'
   assert.match(treeText(details), /specific execution proof/);
   context.render({ ...mission, status: 'delivered' });
   assert.equal(root.children.length, 1);
-  assert.equal(viewFrom(root.children[0]).progress.textContent, 'Delivery progress: Delivered');
+  assert.equal(viewFrom(root.children[0]).progress.hidden, true);
   assert.equal(viewFrom(root.children[0]).details, details);
 });
 

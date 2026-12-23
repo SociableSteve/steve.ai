@@ -275,14 +275,6 @@
   const articles = new Map();
   // These are the terminal statuses defined by the mission lifecycle.
   const terminalStatuses = new Set(['blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled']);
-  const activityMessages = new Set([
-    'Request queued', 'Interpreting the request', 'Inspecting the configured repository',
-    'Commissioned the delivery pod', 'Candidate captured', 'Commissioned independent QA',
-    'Publishing the independently verified candidate', 'Waiting for GitHub CI',
-    'GitHub CI passed', 'Merging the verified PR', 'GitHub confirmed merge',
-    'Delivery merged. Deployment outcome recorded separately.', 'Execution interrupted. Workspaces and recorded evidence were retained.',
-    'Mission cancelled by request', 'Resume requested'
-  ]);
   function add(parent, tag, text) {
     const node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;
@@ -476,7 +468,7 @@
       view = {
         article, archived: mission.archived === true, actions, mission,
         title: add(header, 'h3'), status: add(header, 'p'), outcome: add(header, 'p'),
-        activity: add(summary, 'p'), progress: add(summary, 'p'), issues: add(summary, 'p'),
+        progress: add(summary, 'p'), issues: add(summary, 'p'),
         details, originalRequest, missionBrief, provider, pod, podRoles, usage, link: add(actions, 'a'), conversation: add(actions, 'a', 'Product Owner conversation'),
         resources: add(details, 'section'), replies,
         eventsShown: 0, detailPromise: null, detailError: null, detailLoaded: false
@@ -557,24 +549,7 @@
     view.status.textContent = [mission.status, deploymentState && deploymentState !== 'not-configured'
       ? 'Deployment ' + deploymentState : ''].filter(Boolean).join(' · ');
     const events = view.detail?.events ?? [];
-    const latestEvent = events.findLast(event => activityMessages.has(event.message)) ?? events.findLast(event =>
-      !['Model response', 'Reported delivery outcome', 'Recorded product guidance'].includes(event.message));
-    view.activity.textContent = 'Current activity: ' + (mission.currentActivity ?? latestEvent?.message ?? mission.status ?? 'Unavailable');
-    view.activity.hidden = mission.status === 'clarification';
-    const progressByStatus = {
-      queued: 'Queued', briefing: 'Briefing', inspection: 'Inspecting repository', planning: 'Planning',
-      engineering: 'Implementation in progress', implementation: 'Implementation in progress',
-      evaluation: 'Evaluating evidence', assurance: 'Independent verification in progress',
-      publication: 'Publishing verified candidate', ci: 'Waiting for CI', merge: 'Merging verified change',
-      deployment: 'Merged; deployment outcome pending', delivered: deploymentState === 'failed'
-        ? 'Merged; deployment failed' : deploymentState === 'unconfirmed'
-          ? 'Merged; deployment unconfirmed' : 'Delivered',
-      satisfied: 'Already satisfied; no changes needed', answered: 'Answered from repository',
-      blocked: 'Blocked during ' + (mission.blocker?.during ?? 'execution'),
-      interrupted: 'Interrupted during ' + (mission.blocker?.during ?? 'execution'),
-      cancelled: 'Cancelled', clarification: 'Awaiting clarification', recovering: 'Recovering execution'
-    };
-    let progress = progressByStatus[mission.status] ?? mission.status ?? 'Not yet reported';
+    let progress = '';
     if (mission.status === 'blocked' || mission.status === 'interrupted') {
       const during = mission.blocker?.during;
       if (during === 'deployment' || mission.merged || mission.mergeCommit) progress = 'Merged; deployment outcome needs attention';
@@ -586,8 +561,8 @@
       else if ((mission.candidate || assurance) && !assurance?.passed) progress = 'Candidate prepared; verification is outstanding';
     }
     if (mission.status === 'ci' && mission.currentActivity === 'Waiting for a required GitHub review') progress = 'Waiting for required review';
-    if (mission.pr?.url && ['publication', 'ci', 'merge'].includes(mission.status)) progress += ` · PR #${mission.pr.number}`;
-    view.progress.textContent = 'Delivery progress: ' + progress;
+    view.progress.textContent = progress;
+    view.progress.hidden = !progress;
     const blocker = mission.blocker?.reason ?? mission.blocker?.failure?.message;
     const openIssue = ['blocked', 'interrupted', 'clarification'].includes(mission.status) ||
       deploymentState === 'failed' || deploymentState === 'unconfirmed';
@@ -828,7 +803,7 @@
         add(card, 'h4', mission.brief.objective);
         add(card, 'p', 'Status: ' + mission.status);
         const latestActivity = mission.currentActivity;
-        add(card, 'p', 'Current activity: ' + (latestActivity ?? mission.status ?? 'Unavailable'));
+        if (latestActivity !== 'Shell command') add(card, 'p', 'Current activity: ' + (latestActivity ?? mission.status ?? 'Unavailable'));
         const assurance = mission.verification ?? mission.assurance;
         const unresolved = normalizedFindings(assurance?.passed ? [] : assurance?.findings);
         add(card, 'p', 'Unresolved QA findings: ' + (unresolved.length ? unresolved.join('; ') :
