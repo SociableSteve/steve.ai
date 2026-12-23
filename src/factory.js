@@ -166,6 +166,8 @@ An API policy or unclassified rejection always requires review and is never a re
     const signal = controller.signal;
     const git = (directory, ...args) => runGit(signal, directory, ...args);
     const resources = runState ?? { deadline, modelCalls: 0, failedAssessments: new Map() };
+    let currentReview = resources.currentReview;
+    delete resources.currentReview;
     let guidanceWorkspace;
     let loadedGuidance;
     let terminalDecision = false;
@@ -638,12 +640,14 @@ the resolution. Decide how best to verify the changes. Report any important beha
 not verify and why. Return {summary, verification, gaps}. The first two are strings and gaps
 is an array of strings about material unverified behavior. Use an empty array when there are no such gaps.`, {
             brief, guidance, previousAssurance, previousImplementation: implementation, recovery,
+            reviewFeedback: currentReview?.candidate === mission.candidate ? currentReview?.feedback : undefined,
             findings: { previousAssurance, recovery }
           }, engineering, {
             modelOverride: selected.model,
             validate: value => nonempty(value?.summary) && nonempty(value.verification) && strings(value.gaps)
               ? undefined : 'Engineering returned an incomplete implementation report'
           });
+          currentReview = undefined;
           await git(engineering, 'add', '--all');
           const resolving = mergeInProgress();
           if (resolving) await git(engineering, 'diff', '--cached', '--check');
@@ -929,6 +933,12 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
                 action: investigation.action === 'retry' ? retryAction : investigation.action,
                 guidance: investigation.summary, model: investigation.model, modelReason: investigation.modelReason
               };
+              if (mission.recovery.action === 'engineering' && failure.kind === 'github-review-changes') {
+                resources.currentReview = {
+                  candidate: mission.candidate,
+                  feedback: { reviews: failure.reviews, comments: failure.comments, truncated: failure.feedbackTruncated }
+                };
+              }
               mission.resumeRequested = true;
               phase(mission, 'recovering', 'Mission Owner', 'Continuing autonomously from preserved work', mission.recovery);
               return await execute(mission, controller, resources);

@@ -54,22 +54,24 @@ test('changes requested expose blocking review summaries and unresolved current 
       assert.equal(args[1], 'graphql');
       assert.deepEqual(args.slice(4, 10), ['-f', 'owner=example', '-f', 'name=workspace', '-F', 'number=1']);
       if (args[3].includes('nodes(ids:')) {
-        assert.deepEqual(args.slice(10), ['-f', 'ids[]=review', '-f', 'ids[]=comment']);
+        assert.deepEqual(args.slice(10), ['-f', 'ids[]=review', '-f', 'ids[]=comment', '-f', 'ids[]=thread']);
         return JSON.stringify({ data: {
-          repository: { pullRequest: { headRefOid: candidate, reviewDecision: 'CHANGES_REQUESTED' } },
-          nodes: [{ id: 'review', body: body.repeat(100) }, { id: 'comment', body }]
+          repository: { pullRequest: {
+            ...checked, reviewDecision: 'CHANGES_REQUESTED', latestOpinionatedReviews: { nodes: [blockingReview] }
+          } },
+          nodes: [{ id: 'review', body: body.repeat(100) }, { id: 'comment', body }, { id: 'thread', isResolved: false }]
         } });
       }
       assert.match(args[3], /latestOpinionatedReviews\(first:20,writersOnly:true\)/);
       const next = ++pages === 2;
       if (next) assert.deepEqual(args.slice(10), ['-f', 'after=next']);
       return JSON.stringify({ data: { repository: { pullRequest: {
-        headRefOid: candidate, reviewDecision: 'CHANGES_REQUESTED',
+        ...checked, reviewDecision: 'CHANGES_REQUESTED',
         latestOpinionatedReviews: { nodes: [blockingReview] },
         reviewThreads: {
           pageInfo: { hasNextPage: !next, endCursor: next ? null : 'next' },
           nodes: next ? [
-            { path: 'source.js', line: 20, comments: { nodes: [{ ...comment, author: { login: 'other-reviewer' } }, comment] } }
+            { id: 'thread', path: 'source.js', line: 20, comments: { nodes: [{ ...comment, author: { login: 'other-reviewer' } }, comment] } }
           ] : [
             { isResolved: true, comments: { nodes: [comment] } },
             { isOutdated: true, comments: { nodes: [comment] } }
@@ -97,7 +99,7 @@ test('review feedback read after approval does not trigger remediation', async (
       if (args[0] === 'pr') return JSON.stringify({
         ...checked, reviewDecision: ++views === 1 ? 'CHANGES_REQUESTED' : 'APPROVED'
       });
-      return JSON.stringify({ data: { repository: { pullRequest: { headRefOid: candidate, reviewDecision: 'APPROVED' } } } });
+      return JSON.stringify({ data: { repository: { pullRequest: { ...checked, reviewDecision: 'APPROVED' } } } });
     }
   });
   await remote.waitForChecks(1, branch, candidate);
