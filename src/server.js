@@ -25,14 +25,24 @@ export function web(factory) {
       }).end(page);
       return;
     }
+    const archiveMatch = /^\/api\/missions\/([^/]+)\/archive$/.exec(request.url);
+    if (archiveMatch) {
+      if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
+      try { return json(200, { id: factory.archive(decodeURIComponent(archiveMatch[1])) }); }
+      catch (error) { return json(400, { error: error.message }); }
+    }
     const cancelMatch = /^\/api\/missions\/([^/]+)\/cancel$/.exec(request.url);
     if (cancelMatch) {
       if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
       try { return json(202, { id: factory.cancel(decodeURIComponent(cancelMatch[1])) }); }
       catch (error) { return json(400, { error: error.message }); }
     }
-    if (request.url !== '/api/missions') return json(404, { error: 'Not found' });
-    if (request.method === 'GET') return json(200, factory.list());
+    const missionListUrl = new URL(request.url, `http://${request.headers.host}`);
+    if (missionListUrl.pathname !== '/api/missions') return json(404, { error: 'Not found' });
+    if (request.method === 'GET') {
+      const archived = missionListUrl.searchParams.get('archived') === 'true';
+      return json(200, factory.listVisible ? factory.listVisible(archived) : factory.list().filter(mission => (mission.archived === true) === archived));
+    }
     if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
     if (request.headers['content-type'] !== 'application/json' ||
         (request.headers.origin && request.headers.origin !== `http://${request.headers.host}`)) {
