@@ -248,7 +248,10 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       conversation.updatedAt = new Date().toISOString();
       conversation.error = { message: requiresReview ? (conversation.error?.message ?? error.message) :
         signal.aborted ? signal.reason.message : error.message, failure };
-      store.saveConversation(conversation);
+      store.appendConversationEvent(conversation.id, {
+        at: conversation.updatedAt, role: 'Runtime', message: 'Product Owner reply failed',
+        evidence: conversation.error, replyAttemptId, sourceMessageId
+      }, conversation);
     } finally {
       clearTimeout(timer);
       pending.delete(conversation.id);

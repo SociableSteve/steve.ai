@@ -53,7 +53,7 @@ async function readJson(request) {
   return payload;
 }
 
-export function web(factory, { exportDrainMs = 5000 } = {}) {
+export function web(factory, { exportDrainMs = 5000, exportIdleMs = 30_000 } = {}) {
   const exports = new Map();
   let shutdownTask;
   const server = createServer(async (request, response) => {
@@ -109,11 +109,16 @@ export function web(factory, { exportDrainMs = 5000 } = {}) {
             'Content-Disposition': `attachment; filename="steve-conversation-${name}.json"`
           });
           const controller = new AbortController();
+          const stopIdleDownload = () => controller.abort();
+          response.setTimeout(exportIdleMs, stopIdleDownload);
           const transfer = pipeline(Readable.from(conversationExport(log), { objectMode: false }), response,
             { signal: controller.signal });
           exports.set(transfer, controller);
           try { await transfer; }
-          finally { exports.delete(transfer); }
+          finally {
+            response.off('timeout', stopIdleDownload);
+            exports.delete(transfer);
+          }
           return;
         }
         if (posting) {

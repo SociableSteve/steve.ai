@@ -77,7 +77,7 @@ For each reply, the runtime can read up to three distinct configured-repository 
 
 The runtime keeps conversations, mission state, and sequenced mission events in SQLite. Mission Control reads summaries and requests details on demand. Run logs preserve individual model and shell events. Estimated usage is aggregated by run and agent role when token counts and model rates are available.
 
-Product Owner execution events are persisted as they occur and linked to the human message and reply attempt. The conversation export streams a fixed snapshot in bounded event batches whether a reply informs discussion, fails during execution, or commissions work. Graceful shutdown gives active downloads up to five seconds to finish before releasing their SQLite connection.
+Product Owner execution events are persisted as they occur and linked to the human message and reply attempt. A failed reply's reason stays in the log after a retry. The conversation export streams a fixed snapshot in bounded event batches. Idle downloads time out after 30 seconds. Graceful shutdown gives active downloads up to five seconds to finish before releasing their SQLite connection.
 
 ## Delivery coordination
 

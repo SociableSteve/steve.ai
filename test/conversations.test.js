@@ -29,10 +29,12 @@ const brief = {
   constraints: [], assumptions: []
 };
 
-test('shutdown drains active conversation exports and aborts stalled downloads at the deadline', async t => {
-  for (const stalled of [false, true]) {
+test('conversation export drains on shutdown and releases stalled downloads', { timeout: 5000 }, async t => {
+  for (const mode of ['complete', 'shutdown-timeout', 'idle-timeout']) {
+    const stalled = mode !== 'complete';
     let closed = false;
     let emitted = 0;
+    const iteratorReleased = Promise.withResolvers();
     const count = 160;
     const body = 'a'.repeat(96_000);
     const factory = {
@@ -40,10 +42,12 @@ test('shutdown drains active conversation exports and aborts stalled downloads a
         log: () => ({
           thread: { id: 'fixture', messages: [] },
           events: (function* () {
-            while (emitted < count) {
-              assert.equal(closed, false, 'SQLite must remain available while exports read more batches');
-              yield { sequence: ++emitted, body };
-            }
+            try {
+              while (emitted < count) {
+                assert.equal(closed, false, 'SQLite must remain available while exports read more batches');
+                yield { sequence: ++emitted, body };
+              }
+            } finally { iteratorReleased.resolve(); }
           })()
         })
       },
@@ -52,7 +56,12 @@ test('shutdown drains active conversation exports and aborts stalled downloads a
         closed = true;
       }
     };
-    const server = web(factory, { exportDrainMs: stalled ? 50 : 5000 }).listen(0, '127.0.0.1');
+    const server = web(factory, { exportDrainMs: stalled ? 100 : 5000,
+      exportIdleMs: mode === 'idle-timeout' ? 100 : 30_000 }).listen(0, '127.0.0.1');
+    t.after(() => {
+      server.closeAllConnections();
+      return server.shutdown();
+    });
     await once(server, 'listening');
     const request = get(`http://127.0.0.1:${server.address().port}/api/conversations/fixture/log`);
     t.after(() => request.destroy());
@@ -60,6 +69,14 @@ test('shutdown drains active conversation exports and aborts stalled downloads a
     assert.equal(response.statusCode, 200);
     if (stalled) response.on('error', () => {});
     assert.ok(emitted < count);
+    if (mode === 'idle-timeout') {
+      await iteratorReleased.promise;
+      assert.equal(closed, false);
+      assert.equal(response.complete, false);
+      assert.ok(emitted < count);
+      await server.shutdown();
+      continue;
+    }
     const shutdown = server.shutdown();
     assert.equal(closed, false);
     const received = stalled ? undefined : once(response, 'end');
@@ -71,6 +88,23 @@ test('shutdown drains active conversation exports and aborts stalled downloads a
     if (stalled) assert.ok(emitted < count);
     else assert.equal(emitted, count);
   }
+});
+
+test('a conversation event snapshot crosses batch boundaries without including later events', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'steve-conversation-export-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const store = missionStore(root);
+  try {
+    const id = 'snapshot';
+    store.saveConversation({ id, status: 'ready', messages: [] });
+    const events = Array.from({ length: 67 }, (_, index) => ({ message: 'Evidence', evidence: { index } }));
+    for (const event of events) store.appendConversationEvent(id, event);
+    const snapshot = store.conversationEvents(id);
+    const later = { message: 'More evidence' };
+    store.appendConversationEvent(id, later);
+    assert.deepEqual([...snapshot], events);
+    assert.deepEqual([...store.conversationEvents(id)], [...events, later]);
+  } finally { store.close(); }
 });
 
 async function fixture(t, agent, setupRemote) {
@@ -567,8 +601,9 @@ test('a safely interrupted PO reply resumes once without duplicating the user me
 
 test('retrying a recoverable reply keeps a single copy of the user message', async t => {
   let first = true;
-  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel }) => {
+  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel, record }) => {
     beforeModel();
+    record('Model request recorded');
     if (first) {
       first = false;
       throw new Error('Temporary failure');
@@ -585,6 +620,14 @@ test('retrying a recoverable reply keeps a single copy of the user message', asy
   assert.equal(delta.after, 1);
   assert.equal(delta.messages.length, 1);
   assert.equal(delta.messages[0].text, 'Recovered reply.');
+  const log = await (await fetch(`${f.origin}/api/conversations/${thread.id}/log`)).json();
+  const [firstAttempt, failure, retry] = log.events;
+  assert.equal(log.error, undefined);
+  assert.equal(failure.message, 'Product Owner reply failed');
+  assert.equal(failure.evidence.message, 'Temporary failure');
+  assert.equal(failure.replyAttemptId, firstAttempt.replyAttemptId);
+  assert.notEqual(failure.replyAttemptId, retry.replyAttemptId);
+  assert.ok(log.events.every(event => event.sourceMessageId === answered.messages[0].id));
 });
 
 test('a provider rejection received during shutdown remains blocked after restart', async t => {
