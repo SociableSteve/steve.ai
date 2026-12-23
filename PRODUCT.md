@@ -28,7 +28,7 @@ Provider failures in conversations and missions show the available HTTP status, 
 
 A running factory is configured for one GitHub repository and base branch. Its Product Owner and delivery pods work against that target. Existing conversations and missions retain their original target in the run history.
 
-Conversations keep separate histories and can be renamed. A conversation can commission multiple missions and links to each one it commissions. The mission record is authoritative for delivery status, and recoverable missions can be resumed from Mission Control.
+Conversations keep separate histories and can be renamed. A conversation can commission multiple missions and links to each one it commissions. The mission record is authoritative for delivery status. Recoverable missions can be resumed from Mission Control or by asking the Product Owner in the linked conversation.
 
 The initial release responds to human requests. Autonomous backlog selection and proactive mission commissioning are later capabilities; the architecture should not require a redesign to support them. The PO may already commission follow-up or recovery work necessary to fulfil an authorised request.
 

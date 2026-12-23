@@ -42,6 +42,8 @@ Independent conversations and delivery pods can run concurrently. A slow check o
 
 Use **Resume mission** to continue recoverable work from the preserved checkout, brief and history. Use **Retry reply** to retry a recoverable Product Owner response within its conversation. A provider policy rejection remains blocked for review.
 
+You can also ask the Product Owner to continue a recoverable mission linked in the conversation. It forwards your request to the existing delivery pod, which uses the preserved checkout and original brief.
+
 ## Repository guidance and engineering defaults
 
 Delivery agents use the committed root `AGENTS.md` from the configured base and consult scoped guidance in relevant subdirectories at the same revision. Repository guidance can set conventions and test commands within the mission brief. The review uses guidance from the base when a candidate also changes `AGENTS.md`. The mission log records the root file's revision when found. Files larger than 12,000 bytes are available to tool-enabled agents through Git.

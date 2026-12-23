@@ -314,6 +314,100 @@ test('a PO policy rejection preserves diagnostics, blocks replay, and leaves ano
   assert.equal(reopened.list().length, 0);
 });
 
+test('the Product Owner can resume an older linked mission explicitly requested by the operator', async t => {
+  let directive;
+  let engineeringCalls = 0;
+  const f = await fixture(t, async (role, instructions, input, { directory, beforeModel }) => {
+    beforeModel();
+    if (role === 'Product Owner' && instructions.includes('primary point of contact')) {
+      if (input.messages.at(-1).text === directive) {
+        const [mission] = input.missions;
+        assert.equal(mission.canResume, true);
+        assert.deepEqual(mission.brief, brief);
+        return { action: 'resume', text: 'I’ve resumed the filter mission.', missionId: mission.id };
+      }
+      if (input.messages.at(-1).text === 'How is my latest mission doing?') {
+        assert.equal(input.missions[0].id, 'latest-running-mission');
+        return { action: 'reply', text: 'Your latest mission is running.' };
+      }
+      return { action: 'commission', text: 'I’ve commissioned the filter mission.', brief };
+    }
+    if (role === 'Mission Owner' && input.blocker) return { action: 'blocked', summary: 'The first check could not run.' };
+    if (role === 'Mission Owner' && input.previousAction === 'resume') {
+      assert.equal(input.recovery.operatorRequest, directive);
+      return { action: 'engineering', summary: 'Verify the preserved checkout.' };
+    }
+    if (role === 'Mission Owner' && !input.previousAction) {
+      return { engineering: 'Verify the filter behavior', assurance: 'Verify the candidate independently' };
+    }
+    if (role === 'Engineering') {
+      if (++engineeringCalls === 1) throw new Error('The first check could not run.');
+      assert.equal(input.recovery.operatorRequest, directive);
+      assert.match(await readFile(join(directory, 'README.md'), 'utf8'), /Filters are preserved/);
+      return { summary: 'Filters are already preserved', verification: 'Read README', gaps: [] };
+    }
+    if (role === 'QA') return { passed: true, findings: 'Preserved filters are documented', verification: 'Read README', gaps: [] };
+    if (role === 'Mission Owner') return { action: 'ready', summary: 'The brief is verified' };
+    assert.equal(role, 'Product Owner');
+    return { accepted: true, reason: 'The brief is verified' };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'Please preserve the filters.');
+  const blocked = await until(() => f.detail(thread.id), item => item.missions[0]?.status === 'blocked');
+  const id = blocked.missions[0].id;
+  directive = `Continue mission ${id}: ${brief.objective}. Check the preserved verification note before retrying.`;
+  const store = missionStore(f.data);
+  const preserved = store.read(id);
+  preserved.recovery = { action: 'assurance', guidance: 'Continue the old plan.' };
+  store.save(preserved);
+  for (let index = 0; index < 12; index++) {
+    store.save({
+      id: `unrelated-${index}`, conversationId: thread.id, target: thread.target, status: 'blocked',
+      brief
+    });
+  }
+  store.save({ id: 'latest-running-mission', conversationId: thread.id, target: thread.target,
+    status: 'implementation', brief });
+  store.close();
+  await f.send(thread.id, 'How is my latest mission doing?');
+  const overview = await until(() => f.detail(thread.id), item => item.status === 'ready' && item.messages.length === 4);
+  assert.equal(overview.messages.at(-1).text, 'Your latest mission is running.');
+  await f.send(thread.id, directive);
+  const resumed = await until(() => f.detail(thread.id), item => item.status === 'failed' ||
+    item.missions.some(mission => mission.id === id && mission.status === 'satisfied'));
+  assert.equal(resumed.status, 'ready', resumed.error?.message);
+  assert.equal(resumed.messages.at(-1).missionId, id);
+  assert.equal(resumed.missions.length, 14);
+  assert.equal(resumed.missions.filter(item => item.id === id).length, 1);
+  assert.equal(engineeringCalls, 2);
+  const mission = f.factory.detail(id);
+  assert.equal(mission.brief.objective, brief.objective);
+  assert.equal(mission.pendingOperatorRequest, undefined);
+  assert.equal(mission.events.find(event => event.message === 'Resume requested').evidence.operatorRequest, directive);
+});
+
+test('a Product Owner resume decision cannot replay a mission blocked by provider policy', async t => {
+  const id = 'provider-rejected';
+  const f = await fixture(t, async (_role, _instructions, input, { beforeModel }) => {
+    beforeModel();
+    assert.equal(input.missions[0].canResume, false);
+    return { action: 'resume', text: 'Resume the mission', missionId: id };
+  });
+  const thread = await f.create();
+  const store = missionStore(f.data);
+  store.save({
+    id, conversationId: thread.id, target: thread.target, brief, status: 'blocked',
+    blocker: { reason: 'Provider policy rejection', failure: { kind: 'provider-policy' } }
+  });
+  store.close();
+  await f.send(thread.id, 'Resume the linked mission');
+  const reply = await until(() => f.detail(thread.id), item => item.status !== 'working');
+  assert.equal(reply.status, 'failed');
+  const mission = f.factory.detail(id);
+  assert.equal(mission.status, 'blocked');
+  assert.ok(!mission.events.some(event => event.message === 'Resume requested'));
+});
+
 test('older mission records migrate with all evidence and serve incremental history', async t => {
   const f = await fixture(t, async () => assert.fail('No model call expected'));
   await f.restart();
