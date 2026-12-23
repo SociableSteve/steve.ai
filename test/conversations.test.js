@@ -129,8 +129,10 @@ test('the Product Owner reads configured-repo issue references as conversation e
   const issue = { number: 34, title: 'Update filters', url: 'https://github.com/example/workspace/issues/34' };
   const f = await fixture(t, async (_role, _instructions, input, { beforeModel }) => {
     beforeModel();
-    assert.deepEqual(input.issues, [issue, { number: 51, unavailable: true }, { number: 72 }]);
-    return { action: 'reply', text: `Issue #34 is titled "${input.issues[0].title}".` };
+    const expected = input.messages.length === 1 ? [issue, { number: 51, unavailable: true }, { number: 72 }] :
+      [{ number: 75, unavailable: true }, issue, { number: 51, unavailable: true }];
+    assert.deepEqual(input.issues, expected);
+    return { action: 'reply', text: `Issue #34 is titled "${input.issues.find(item => item.number === 34).title}".` };
   }, async remote => {
     remote.issue = async (number, { signal }) => {
       signal.throwIfAborted();
@@ -150,9 +152,9 @@ Please explain ${issue.url}! Then #51 and [\`#72\`].`);
   assert.equal(reply.status, 'ready', reply.error?.message);
   assert.match(reply.messages.at(-1).text, /Update filters/);
   assert.deepEqual(lookups, [34, 51, 72]);
-  await f.send(thread.id, 'And what about its requirements?');
+  await f.send(thread.id, 'And how does it relate to `https://github.com/example/workspace/issues/75`?');
   await until(() => f.detail(thread.id), item => item.status === 'ready' && item.messages.length === 4);
-  assert.deepEqual(lookups, [34, 51, 72, 34, 51, 72]);
+  assert.deepEqual(lookups, [34, 51, 72, 75, 34, 51]);
   assert.deepEqual(f.factory.list(), []);
 });
 

@@ -57,15 +57,19 @@ function issueNumbers(message, repository) {
     const number = Number(rawNumber);
     if (Number.isSafeInteger(number) && number > 0) numbers.add(number);
   }
+  function addLink(destination) {
+    const url = URL.parse(destination.replace(/[.,;:!?)\]]+$/, ''));
+    const path = url?.origin === 'https://github.com' && issuePath.exec(url.pathname);
+    if (path) add(path[2], path[1]);
+  }
   marked.walkTokens(marked.lexer(message), token => {
     if (numbers.size >= 3 || linkedLabels.has(token)) return;
     if (token.type === 'link' || token.type === 'image') {
       // A link's destination decides its scope, regardless of how its label is formatted.
       marked.walkTokens(token.tokens ?? [], child => linkedLabels.add(child));
-      if (token.type !== 'link') return;
-      const url = URL.parse(token.href.replace(/[.,;:!?)\]]+$/, ''));
-      const path = url?.origin === 'https://github.com' && issuePath.exec(url.pathname);
-      if (path) add(path[2], path[1]);
+      if (token.type === 'link') addLink(token.href);
+    } else if (token.type === 'codespan' && /^https?:\/\//i.test(token.text)) {
+      addLink(token.text);
     } else if ((token.type === 'text' || token.type === 'codespan') && !token.tokens) {
       for (const [, repo, qualified, shorthand] of token.text.matchAll(shortReference)) {
         add(qualified ?? shorthand, repo);
