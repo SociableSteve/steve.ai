@@ -75,6 +75,8 @@ The PO may commission several pods without waiting for existing missions to fini
 
 The PO owns the final delivery decision, with the runtime carrying out authorised GitHub and existing deployment operations. Review findings must be evaluated against mission intent and evidence rather than followed blindly.
 
+When GitHub reports changes requested, the runtime supplies the Mission Owner with bounded summaries and current unresolved inline feedback from blocking reviewers. The pod can address findings within the brief and rerun independent QA on any changed candidate. Required GitHub review remains a merge gate.
+
 ## Repository guidance
 
 The runtime reads the committed root `AGENTS.md` from the mission's current base revision and supplies it to delivery agents. Tool-enabled agents consult regular, committed guidance in relevant subdirectories at that revision. Candidate changes cannot change the guidance applied to their own assessment. Repo conventions apply within the mission brief and role permissions.

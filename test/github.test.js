@@ -41,6 +41,35 @@ test('passing CI cannot advance while GitHub requires review', async () => {
   assert.equal(reads, 3);
 });
 
+test('changes requested expose blocking review summaries and unresolved current inline comments', async () => {
+  const url = checked.url + '#review';
+  const comment = { author: { login: 'reviewer' }, body: 'Handle the missing input', url };
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'],
+    async execute(_file, args) {
+      if (args[0] === 'pr') return JSON.stringify({ ...checked, reviewDecision: 'CHANGES_REQUESTED' });
+      assert.equal(args[1], 'graphql');
+      assert.deepEqual(args.slice(-6), ['-f', 'owner=example', '-f', 'name=workspace', '-F', 'number=1']);
+      return JSON.stringify({ data: { repository: { pullRequest: {
+        latestReviews: { nodes: [{ ...comment, state: 'CHANGES_REQUESTED' }] },
+        reviewThreads: { nodes: [
+          { path: 'source.js', line: 20, comments: { nodes: [comment] } },
+          { isResolved: true, comments: { nodes: [comment] } },
+          { isOutdated: true, comments: { nodes: [comment] } },
+          { comments: { nodes: [{ ...comment, author: { login: 'other-reviewer' } }] } }
+        ] }
+      } } } });
+    }
+  });
+  await assert.rejects(remote.waitForChecks(1, branch, candidate), error => {
+    assert.equal(error.failure.kind, 'github-review-changes');
+    const expected = { reviewer: 'reviewer', body: comment.body, url };
+    assert.deepEqual(error.failure.reviews, [expected]);
+    assert.deepEqual(error.failure.comments, [{ ...expected, path: 'source.js', line: 20 }]);
+    return true;
+  });
+});
+
 test('failed checks report the exact check that requires investigation', async () => {
   const broken = { name: 'browser', conclusion: 'FAILURE', detailsUrl: 'https://github.com/example/workspace/actions/runs/1' };
   const remote = github({

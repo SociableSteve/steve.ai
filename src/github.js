@@ -54,6 +54,41 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
   const failedCheckDetails = (rollup, { signal } = {}) => Promise.all(
     describeChecks(rollup).filter(check => unsuccessful.has(check.state)).slice(0, 4).map(check => addAnnotations(check, signal))
   );
+  async function reviewFeedback(number, signal) {
+    const [owner, name] = repository.split('/');
+    const query = `query($owner:String!,$name:String!,$number:Int!) {
+      repository(owner:$owner,name:$name) {
+        pullRequest(number:$number) {
+          latestReviews(first:20) { nodes { state author { login } body url } }
+          reviewThreads(first:25) { nodes {
+            isResolved isOutdated path line
+            comments(first:1) { nodes { author { login } body url } }
+          } }
+        }
+      }
+    }`;
+    try {
+      const response = await read(() => gh(['api', 'graphql', '-f', `query=${query}`,
+        '-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${number}`], signal), signal);
+      const pull = response.data?.repository?.pullRequest;
+      const summary = ({ author, body, url }) => ({
+        reviewer: author?.login, body: body?.slice(0, 1000).toWellFormed(), url
+      });
+      const reviews = (pull?.latestReviews?.nodes ?? []).filter(review => review.state === 'CHANGES_REQUESTED')
+        .slice(0, 5).map(summary);
+      const reviewers = new Set(reviews.map(review => review.reviewer).filter(Boolean));
+      const comments = (pull?.reviewThreads?.nodes ?? []).filter(thread => !thread.isResolved && !thread.isOutdated)
+        .flatMap(thread => {
+          const comment = thread.comments?.nodes?.[0];
+          if (!comment || !reviewers.has(comment.author?.login)) return [];
+          return [{ ...summary(comment), path: thread.path, line: thread.line }];
+        }).slice(0, 8);
+      return { reviews, comments };
+    } catch {
+      signal?.throwIfAborted();
+      return { feedbackUnavailable: true };
+    }
+  }
 
   async function assuranceRun(candidate, key, signal) {
     const query = new URLSearchParams({ check_name: assuranceCheck, filter: 'all', per_page: '100' });
@@ -105,7 +140,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           throw new Error('PR no longer targets the approved candidate and base');
         }
         if (current.reviewDecision === 'CHANGES_REQUESTED') {
-          throw failure('github-review-changes', 'PR review requests changes', { url: current.url });
+          throw failure('github-review-changes', 'PR review requests changes', {
+            url: current.url, ...await reviewFeedback(number, signal)
+          });
         }
         reviewRequired = current.reviewDecision === 'REVIEW_REQUIRED';
         rollup = describeChecks(current.statusCheckRollup);

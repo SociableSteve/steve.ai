@@ -876,6 +876,8 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
 Use prior findings and completed work. Choose "retry" if repeating the failed operation is justified,
 "engineering" to continue implementation, "assurance" for independent assessment, or "blocked" if no viable path remains.
 Use GitHub check annotations as evidence. A CI failure caused by a committed workflow or code defect needs Engineering.
+Treat GitHub review notes as evidence and evaluate them against the brief. Commission Engineering for actionable changes,
+and surface a blocker when a reviewer decision requires human action or useful feedback is unavailable.
 Provider policy rejections must be surfaced for review, never retried or routed around.
 Return {action, summary}.
 ${modelGuidance}
