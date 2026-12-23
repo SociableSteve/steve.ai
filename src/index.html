@@ -474,18 +474,18 @@
       'finish-reason': 'Content filter finish reason', refusal: 'Model refusal' };
     if (signalLabels[failure.policySignal]) add(parent, 'p', signalLabels[failure.policySignal]);
     if (advice) add(parent, 'p', advice);
-    if (failure.requestId && globalThis.navigator?.clipboard) {
+    if ((metadata.length || failure.requestId || signalLabels[failure.policySignal]) && globalThis.navigator?.clipboard) {
       const copy = add(parent, 'button', 'Copy diagnostic details');
       const status = add(parent, 'span');
       status.setAttribute('role', 'status');
       copy.addEventListener('click', async () => {
-        const detail = [heading, metadata.join(' · '), `Request ID ${failure.requestId}`,
+        const detail = [heading, metadata.join(' · '), failure.requestId && `Request ID ${failure.requestId}`,
           recordedAt && `Observed at ${recordedAt}`, signalLabels[failure.policySignal]].filter(Boolean).join('\n');
         try {
           await navigator.clipboard.writeText(detail);
           status.textContent = ' Copied.';
         } catch {
-          status.textContent = ' Could not copy. The request ID can be selected above.';
+          status.textContent = ' Could not copy. The diagnostic text can be selected above.';
         }
       });
     }

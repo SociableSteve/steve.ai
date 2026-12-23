@@ -236,8 +236,13 @@ test('Product Owner rejection details are copyable without replaying the prompt'
   thread.status = 'failed';
   thread.error = {
     message: 'The model returned an invalid response.',
-    failure: { kind: 'model-response', model: 'gpt-6-luna', requestId: 'req_invalid_envelope' }
+    failure: { kind: 'model-response', model: 'gpt-6-luna' }
   };
-  await page.getByText('req_invalid_envelope', { exact: true }).waitFor();
+  await page.getByText('Model execution details', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Copy diagnostic details' }).click();
+  await page.getByText('Copied.').waitFor();
+  const withoutRequestId = await page.evaluate(() => navigator.clipboard.readText());
+  assert.match(withoutRequestId, /gpt-6-luna/);
+  assert.doesNotMatch(withoutRequestId, /Request ID/);
   assert.equal(await page.getByRole('button', { name: 'Retry reply' }).count(), 1);
 });
