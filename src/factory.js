@@ -204,6 +204,7 @@ Describe the delivery approach and what QA should challenge. Return {engineering
       }
       const { plan } = mission;
       const currentBase = () => mission.integratedBase ?? mission.original;
+      const currentCandidate = () => git(engineering, 'rev-parse', 'HEAD');
       const mergeInProgress = () => existsSync(join(engineering, '.git', 'MERGE_HEAD'));
       const conflictPaths = async () => (await git(engineering, 'diff', '--name-only', '--diff-filter=U', '-z'))
         .split('\0').filter(Boolean);
@@ -235,6 +236,37 @@ Describe the delivery approach and what QA should challenge. Return {engineering
           });
         }
         return [];
+      }
+      async function reconcileCandidateForPublication() {
+        // The target can advance while a different mission is publishing. Reconcile this
+        // mission's verified commit in its own checkout; on an overlapping edit, commission
+        // Engineering to resolve and QA to verify the new candidate rather than blocking.
+        await git(engineering, 'fetch', '--no-tags', '--', remote.remote, `refs/heads/${base}`);
+        targetTip = await git(engineering, 'rev-parse', 'FETCH_HEAD');
+        if (await git(engineering, 'merge-base', currentBase(), targetTip) !== currentBase()) {
+          throw new Error('Target branch history changed non-fast-forward. Human investigation is required.');
+        }
+        const beforeReconcile = await currentCandidate();
+        const conflicts = await integrateTarget();
+        if (conflicts.length) {
+          mission.targetAdvance = { revision: targetTip, detectedAt: new Date().toISOString(), state: 'conflict' };
+          recovery = { candidate: await currentCandidate(), target: targetTip, conflicts, unfinished: true };
+          outcome = { action: 'engineering', summary: 'Resolve publication-time target conflicts without discarding either side.' };
+          record(mission, 'Runtime', 'Target integration needs conflict resolution', { target: targetTip, paths: conflicts });
+          return false;
+        }
+        if (await currentCandidate() !== beforeReconcile) {
+          mission.targetAdvance = { revision: targetTip, detectedAt: new Date().toISOString(), state: 'integrated' };
+          mission.candidate = await currentCandidate();
+          delete mission.assurance;
+          delete mission.acceptance;
+          save(mission);
+          record(mission, 'Runtime', 'Publication target advance integrated; independent verification required', {
+            target: targetTip, candidate: mission.candidate
+          });
+          return false;
+        }
+        return true;
       }
       let implementation = mission.events.findLast(event => event.message === 'Candidate captured')?.evidence;
       let assessmentFailure = mission.events.findLast(event =>
@@ -491,60 +523,87 @@ when the evidence supports readiness, including coverage of material behavior.`,
 
         outcome = await decide(action, recovery);
       }
-      const acceptance = await ask('Product Owner', `Make the final product decision using the brief and pod evidence.
+      async function obtainAcceptance() {
+        const acceptance = await ask('Product Owner', `Make the final product decision using the brief and pod evidence.
 Accept only when the brief is satisfied. Return {accepted, reason} as a boolean and a string.`, {
-        brief, outcome, assurance: mission.assurance
-      });
-      if (acceptance?.accepted !== true || !nonempty(acceptance.reason)) {
-        throw new Error(nonempty(acceptance?.reason) ? acceptance.reason : 'Product Owner did not accept delivery');
+          brief, outcome, assurance: mission.assurance
+        });
+        if (acceptance?.accepted !== true || !nonempty(acceptance.reason)) {
+          throw new Error(nonempty(acceptance?.reason) ? acceptance.reason : 'Product Owner did not accept delivery');
+        }
+        mission.acceptance = { briefId: mission.briefId, candidate: mission.candidate, reason: acceptance.reason };
+        record(mission, 'Product Owner', 'Accepted the candidate', mission.acceptance);
       }
-      mission.acceptance = { briefId: mission.briefId, candidate: mission.candidate, reason: acceptance.reason };
-      record(mission, 'Product Owner', 'Accepted the candidate', mission.acceptance);
-
+      await obtainAcceptance();
       requireEvidence();
       async function requireCurrentBase() {
         if (mission.targetCheckBlocked) {
           throw new Error('Target branch checks repeatedly failed; delivery is paused until a fresh target check succeeds.');
         }
         const latest = await git(engineering, 'ls-remote', '--exit-code', remote.remote, `refs/heads/${base}`);
-        if (latest.split(/\s/)[0] !== currentBase()) {
-          throw new Error('Target branch advanced after verification. Resume to integrate the latest changes.');
+        return latest.split(/\s/)[0] === currentBase();
+      }
+      let releasePublication;
+      const precedingPublication = publicationLock;
+      publicationLock = new Promise(resolve => { releasePublication = resolve; });
+      await precedingPublication;
+      let publicationReleased = false;
+      try {
+        // Reconcile stale candidates locally before publication. The delivery lock below is
+        // narrow: only the final compare-and-publish/merge transaction is shared.
+        if (!await requireCurrentBase()) {
+          if (!await reconcileCandidateForPublication()) {
+            mission.recovery = { action: 'engineering', guidance: 'Review publication-time target reconciliation and any conflicts.' };
+            mission.resumeRequested = true;
+            save(mission);
+            releasePublication();
+            publicationReleased = true;
+            return await execute(mission, controller, resources);
+          }
         }
-      }
-      // Serialize target reconciliation with the delivery critical section. The poller may
-      // observe advances concurrently, but cannot change mission state between this final
-      // check and merge. Recheck after every awaited delivery boundary.
-      await requireCurrentBase();
-      if (await git(engineering, 'rev-parse', `${mission.candidate}^{tree}`) ===
-          await git(engineering, 'rev-parse', `${currentBase()}^{tree}`)) {
-        phase(mission, 'satisfied', 'Runtime', 'Verified that the configured base already satisfies the brief');
-        return;
-      }
-      checkTime();
-      phase(mission, 'publication', 'Runtime', 'Publishing the independently verified candidate');
-      await git(engineering, 'push', '--', remote.remote, `${mission.candidate}:refs/heads/${mission.branch}`);
-      checkTime();
-      await requireCurrentBase();
-      mission.pr = await remote.publish(mission);
-      checkTime();
-      await requireCurrentBase();
-      phase(mission, 'ci', 'Runtime', 'Waiting for GitHub CI', { url: mission.pr.url });
-      const checks = await remote.waitForChecks(mission.pr.number, mission.branch, mission.candidate);
-      record(mission, 'Runtime', 'GitHub CI passed', checks);
-      requireEvidence();
-      checkTime();
-      await requireCurrentBase();
-      checkTime();
-      mission.mergePending = true;
-      phase(mission, 'merge', 'Runtime', 'Merging the verified PR');
-      // The merge API receives a base-head precondition; remote implementations must reject
-      // if the approved base changed. A local check alone cannot close the network race.
-      mission.mergeCommit = await remote.merge(mission.pr.number, mission.candidate, currentBase(), {
-        reconciledActiveTarget: mission.targetAdvance?.state === 'integrated'
-      });
-      checkTime();
-      delete mission.mergePending;
-      await finishDelivery();
+        if (await git(engineering, 'rev-parse', `${mission.candidate}^{tree}`) ===
+            await git(engineering, 'rev-parse', `${currentBase()}^{tree}`)) {
+          phase(mission, 'satisfied', 'Runtime', 'Verified that the configured base already satisfies the brief');
+          return;
+        }
+        checkTime();
+        phase(mission, 'publication', 'Runtime', 'Publishing the independently verified candidate');
+        await git(engineering, 'push', '--', remote.remote, `${mission.candidate}:refs/heads/${mission.branch}`);
+        checkTime();
+        if (!await requireCurrentBase()) {
+          throw Object.assign(new Error('Target advanced during delivery; reconcile and verify the new candidate'), {
+            failure: { kind: 'stale-base' }
+          });
+        }
+        mission.pr = await remote.publish(mission);
+        checkTime();
+        if (!await requireCurrentBase()) {
+          throw Object.assign(new Error('Target advanced during delivery; reconcile and verify the new candidate'), {
+            failure: { kind: 'stale-base' }
+          });
+        }
+        phase(mission, 'ci', 'Runtime', 'Waiting for GitHub CI', { url: mission.pr.url });
+        const checks = await remote.waitForChecks(mission.pr.number, mission.branch, mission.candidate);
+        record(mission, 'Runtime', 'GitHub CI passed', checks);
+        requireEvidence();
+        checkTime();
+        if (!await requireCurrentBase()) {
+          throw Object.assign(new Error('Target advanced during delivery; reconcile and verify the new candidate'), {
+            failure: { kind: 'stale-base' }
+          });
+        }
+        checkTime();
+        mission.mergePending = true;
+        phase(mission, 'merge', 'Runtime', 'Merging the verified PR');
+        // The merge API receives a base-head precondition; remote implementations must reject
+        // if the approved base changed. A local check alone cannot close the network race.
+        mission.mergeCommit = await remote.merge(mission.pr.number, mission.candidate, currentBase(), {
+          reconciledActiveTarget: mission.targetAdvance?.state === 'integrated'
+        });
+        checkTime();
+        delete mission.mergePending;
+        await finishDelivery();
+      } finally { if (!publicationReleased) releasePublication(); }
     } catch (error) {
       const cancelled = mission.cancelRequested === true;
       delete mission.cancelRequested;
@@ -604,17 +663,22 @@ Return {action, summary}.`, {
         clearTimeout(deadlineTimer);
         active.delete(mission.id);
         activeMissions.delete(mission.id);
+        // Active missions are launched immediately; queued work is reserved for capacity policy.
+        const next = list().reverse().find(item => queued.has(item.id));
+        if (next) start(next);
         targetCheckFailures.delete(mission.id);
         if (!active.size && targetPoll) { clearInterval(targetPoll); targetPoll = undefined; }
       }
     }
   }
 
-  // A single asynchronous pod is sufficient for this increment.
-  let busy = false;
+  // Each mission owns its own controller, workspace, and resource ledger.
+  const queued = new Set();
   const active = new Map();
   const activeMissions = new Map();
   let checkingTargets = false;
+  // Shared target publication is serialized; implementation, QA and reconciliation remain per-mission.
+  let publicationLock = Promise.resolve();
   let targetPoll;
   const targetCheckFailures = new Map();
   const maxTargetCheckFailures = 3;
@@ -661,13 +725,13 @@ Return {action, summary}.`, {
     }
   }
   function start(mission) {
+    queued.delete(mission.id);
     if (mission.cancelRequested) {
       delete mission.cancelRequested;
       mission.blocker = { during: 'queued', reason: 'Mission cancelled by request' };
       phase(mission, 'cancelled', 'Runtime', 'Mission cancelled by request', mission.blocker);
       return;
     }
-    busy = true;
     const controller = new AbortController();
     active.set(mission.id, controller);
     activeMissions.set(mission.id, mission);
@@ -681,15 +745,11 @@ Return {action, summary}.`, {
       targetPoll.unref();
     }
     phase(mission, 'queued', 'Runtime', 'Request queued');
-    void execute(mission, controller).finally(() => {
-      busy = false;
-      const next = list().reverse().find(item => item.status === 'queued');
-      if (next) start(next);
-    });
+    void execute(mission, controller);
   }
   function enqueue(mission) {
-    if (busy) phase(mission, 'queued', 'Runtime', 'Request queued');
-    else start(mission);
+    queued.delete(mission.id);
+    start(mission);
   }
   function submit(text, id) {
     if (!nonempty(text) || text.length > 20_000) throw new Error('Enter a request of up to 20,000 characters');
@@ -698,6 +758,8 @@ Return {action, summary}.`, {
       throw new Error('This mission is not awaiting a reply');
     }
     mission.messages.push({ role: 'Human', text: text.trim() });
+    // Each submit owns a distinct controller, execution budget, pod, and workspace.
+    // Do not serialize implementation or QA behind unrelated active missions.
     enqueue(mission);
     return mission.id;
   }
@@ -710,7 +772,8 @@ Return {action, summary}.`, {
     record(mission, 'Runtime', 'Cancellation requested');
     const controller = active.get(id);
     if (controller) controller.abort(new Error('Mission cancelled by request'));
-    else if (mission.status === 'queued') {
+    if (!controller && mission.status === 'queued' && queued.has(id)) {
+      queued.delete(id);
       delete mission.cancelRequested;
       mission.blocker = { during: 'queued', reason: 'Mission cancelled by request' };
       phase(mission, 'cancelled', 'Runtime', 'Mission cancelled by request', mission.blocker);
