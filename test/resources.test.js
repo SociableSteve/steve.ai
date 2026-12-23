@@ -108,3 +108,22 @@ test('partial token data derives a consistent total when input and output are av
   assert.match(text, /Cached input tokens/);
   assert.match(text, /1/);
 });
+
+test('failed attempts count once alongside recovery usage in the same execution', async () => {
+  const { document, add } = fakeDom();
+  const renderer = vm.runInNewContext(`${await usageRenderer()}; renderResources`, { document, add });
+  const section = document.createElement('section');
+  const execution = { role: 'Engineering', executionId: 'exec-recovered' };
+  renderer(section, [
+    { ...execution, message: 'Model transport failed', evidence: {} },
+    { ...execution, message: 'Model response', evidence: { usage: { prompt_tokens: 4, completion_tokens: 3 } } },
+    { ...execution, message: 'Model output rejected', evidence: { kind: 'structured-response' } },
+    { ...execution, message: 'Model response', evidence: { usage: { prompt_tokens: 8, completion_tokens: 2 } } }
+  ]);
+  const rows = section.children.find(child => child.tagName === 'table').children[1].children;
+  const cells = row => row.children.map(cell => cell.textContent);
+  assert.deepEqual(cells(rows[0]), ['Mission total', '3', ...Array(4).fill('Unavailable')]);
+  assert.deepEqual(cells(rows[2]), ['↳ Execution 1', '3', ...Array(4).fill('Unavailable')]);
+  assert.deepEqual(cells(rows[4]), ['↳ Request 2', '1', '4', '0', '3', '7']);
+  assert.deepEqual(cells(rows[5]), ['↳ Request 3', '1', '8', '0', '2', '10']);
+});

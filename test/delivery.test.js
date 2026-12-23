@@ -107,6 +107,11 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
         assert.equal(Object.hasOwn(input.findings ?? {}, 'assessmentFailure'), false);
         assert.equal(Object.hasOwn(input, 'assessmentFailure'), false);
         assert.ok(!readOnly);
+        if (recoveryFailureType === 'unclassified') {
+          throw Object.assign(new Error('Provider rejection body could not be read'), { failure: {
+            kind: 'model-transport', stage: 'response-body', httpStatus: 400, rejectionUnclassified: true
+          } });
+        }
         if (recoveryFailureType === 'policy') {
           throw Object.assign(new Error('Provider flagged the request'), { failure: {
             kind: 'provider-policy', code: 'invalid_prompt', requestId: 'req_simulated'
@@ -768,9 +773,20 @@ test('a provider policy rejection is recorded and cannot trigger an automatic or
   const mission = await waitFor(factory, id, ['blocked']);
   assert.equal(mission.blocker.failure.kind, 'provider-policy');
   assert.equal(mission.blocker.failure.requestId, 'req_simulated');
-  assert.equal(calls.filter(role => role === 'Engineering').length, 1);
+  assert.deepEqual(calls, ['Product Owner', 'Mission Owner', 'Engineering']);
   assert.throws(() => factory.resume(id), /requires review/);
-  assert.ok(!calls.includes('Publish'));
+});
+
+test('an unclassified provider rejection is retained and does not commission a replay', async t => {
+  const { factory, calls, url } = await fixture(t, {
+    recoverAutonomously: true, recoveryFailureType: 'unclassified'
+  });
+  const id = await submit(url);
+  const mission = await waitFor(factory, id, ['blocked']);
+  assert.equal(mission.blocker.failure.kind, 'model-transport');
+  assert.equal(mission.blocker.failure.httpStatus, 400);
+  assert.equal(mission.blocker.failure.rejectionUnclassified, true);
+  assert.deepEqual(calls, ['Product Owner', 'Mission Owner', 'Engineering']);
 });
 
 test('a transient provider failure is passed to the Mission Owner and recovery keeps the work', async (t) => {

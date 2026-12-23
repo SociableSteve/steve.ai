@@ -117,7 +117,8 @@ test('truncated and malformed structured assessments have distinct provider fini
     }));
     const agent = createAgents({ apiKey: 'test-key', model: 'gpt-6-luna' });
     await assert.rejects(agent('QA', 'Assess the candidate.', {}, { record() {} }),
-      error => error.failure?.kind === 'structured-response' && error.failure.finishReason === finish_reason);
+      error => error.failure?.kind === (finish_reason === 'length' ? 'truncated-response' : 'structured-response') &&
+        error.failure.finishReason === finish_reason && !error.failure.recoveryScheduled);
     fetch.mock.restore();
   }
 });
@@ -148,4 +149,153 @@ test('rejection after a tool call records accumulated context without copying to
   assert.equal(diagnostic.messagesByRole.tool.jsonBytes, Buffer.byteLength(JSON.stringify(sentToolMessage)));
   assert.equal(diagnostic.lastToolResult.sentOutputBytes, Buffer.byteLength(JSON.parse(sentToolMessage.content).output));
   assert.doesNotMatch(JSON.stringify(diagnostic), /diagnostic-probe|nonexistent-factory-test-workspace/);
+});
+
+const tool = (id, args, name = 'shell') => ({ id, type: 'function', function: { name, arguments: args } });
+const completion = (finish_reason, message, tokens = 1) => Response.json({
+  usage: { prompt_tokens: 10, completion_tokens: tokens, total_tokens: 10 + tokens },
+  choices: [{ finish_reason, message }]
+});
+
+function execution(t, steps, executeShell, validate) {
+  const requests = [];
+  const events = [];
+  let modelCalls = 0;
+  t.mock.method(globalThis, 'fetch', async (url, { body }) => {
+    const step = steps[requests.length];
+    requests.push(JSON.parse(body));
+    assert.ok(step, 'Unexpected model request');
+    return step();
+  });
+  const agent = createAgents({ apiKey: 'fixture', model: 'test-model', executeShell });
+  return {
+    requests, events, modelCalls: () => modelCalls,
+    run: (role, directory) => agent(role, 'Return {ok}.', {}, {
+      directory, validate, beforeModel: () => modelCalls++,
+      record: (message, evidence) => events.push({ message, evidence })
+    })
+  };
+}
+
+test('truncated tool output preserves prior shell results and never executes partial or apparently complete calls', async t => {
+  const commands = [];
+  const run = execution(t, [
+    () => completion('tool_calls', { tool_calls: [tool('saved', '{"command":"save work"}')] }),
+    () => completion('length', { tool_calls: [
+      tool('partial', '{"command":"unfinished'), tool('complete', '{"command":"do not run"}')
+    ] }, 4000),
+    () => completion('stop', { content: '{"ok":true}' })
+  ], async (_, command) => { commands.push(command); return 'work saved'; });
+  assert.deepEqual(await run.run('Engineering', '/fixture'), { ok: true });
+  assert.deepEqual(commands, ['save work']);
+  assert.deepEqual(run.requests[2].messages.slice(0, -1), run.requests[1].messages);
+  assert.match(run.requests[2].messages.at(-1).content, /cut off/);
+  assert.equal(run.requests[2].max_completion_tokens, run.requests[1].max_completion_tokens);
+  assert.equal(run.modelCalls(), 3);
+  const responses = run.events.filter(event => event.message === 'Model response');
+  assert.deepEqual(responses.map(event => event.evidence.usage.completion_tokens), [1, 4000, 1]);
+  assert.equal(run.events.find(event => event.message === 'Model output rejected').evidence.kind, 'truncated-response');
+});
+
+test('invalid tool calls get paired corrective results while valid siblings and failed shell commands are reported once', async t => {
+  const commands = [];
+  const run = execution(t, [
+    () => completion('tool_calls', { tool_calls: [
+      tool('malformed', '{"command":'), tool('wrong-type', '{"command":42}'),
+      tool('extra', '{"command":"x","extra":true}'), tool('unknown', '{"command":"x"}', 'other'),
+      tool('nonzero', '{"command":"check work"}'), tool('success', '{"command":"save work"}')
+    ] }),
+    () => completion('stop', { content: '{"ok":true}' })
+  ], async (_, command) => {
+    commands.push(command);
+    if (command === 'check work') throw Object.assign(new Error('Check returned 1'), { code: 1 });
+    return 'saved';
+  });
+  await run.run('QA', '/fixture');
+  assert.deepEqual(commands, ['check work', 'save work']);
+  const [, , assistant, ...results] = run.requests[1].messages;
+  assert.deepEqual(results.map(result => result.tool_call_id), assistant.tool_calls.map(call => call.id));
+  assert.deepEqual(results.map(result => JSON.parse(result.content).kind),
+    [...Array(4).fill('invalid-tool-arguments'), 'tool-execution', undefined]);
+  assert.equal(run.events.find(event => event.evidence.kind === 'tool-execution').evidence.code, 1);
+});
+
+test('malformed and non-object reports are corrected on the same execution for roles without tools', async t => {
+  const run = execution(t, [
+    () => completion('stop', { content: '[]' }),
+    () => completion('stop', { content: '{"ok":true}' }),
+    () => completion('stop', { content: '{"ok":' }),
+    () => completion('stop', { content: '{"ok":true}' })
+  ]);
+  for (const role of ['Product Owner', 'Mission Owner']) assert.deepEqual(await run.run(role), { ok: true });
+  assert.equal(run.modelCalls(), 4);
+  assert.deepEqual(run.requests[1].messages.slice(0, -1), run.requests[0].messages);
+  assert.deepEqual(run.requests[3].messages.slice(0, -1), run.requests[2].messages);
+});
+
+test('a failed connection is retried with preserved context and counted as an attempted request', async t => {
+  const run = execution(t, [
+    () => { throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } }); },
+    () => completion('stop', { content: '{"ok":true}' })
+  ]);
+  assert.deepEqual(await run.run('Mission Owner'), { ok: true });
+  assert.deepEqual(run.requests[0], run.requests[1]);
+  assert.equal(run.modelCalls(), 2);
+  assert.equal(run.events[0].evidence.kind, 'model-transport');
+  assert.equal(run.events[0].evidence.recoveryScheduled, true);
+});
+
+test('a body read failure and an invalid HTTP success envelope are distinct', async t => {
+  const headers = { 'x-request-id': 'fixture-request' };
+  const run = execution(t, [
+    () => new Response(new ReadableStream({ start(controller) { controller.error(new TypeError('disconnected')); } }), { headers }),
+    () => new Response('invalid JSON envelope', { headers })
+  ]);
+  await assert.rejects(run.run('Mission Owner'), error =>
+    error.failure.kind === 'model-transport' && error.failure.stage === 'response-body' &&
+    error.failure.requestId === 'fixture-request');
+  await assert.rejects(run.run('Product Owner'), error =>
+    error.failure.kind === 'model-response' && error.failure.requestId === 'fixture-request');
+  assert.equal(run.modelCalls(), 2);
+});
+
+test('a policy refusal takes precedence over tool calls and truncation', async t => {
+  const run = execution(t, [
+    () => completion('content_filter', { tool_calls: [tool('blocked', '{"command":"never run"}')] }),
+    () => completion('length', { refusal: 'rejected', tool_calls: [tool('blocked', '{"command":"never run"}')] })
+  ], async () => assert.fail('A rejected command ran'));
+  for (const role of ['Engineering', 'QA']) {
+    await assert.rejects(run.run(role, '/fixture'), error => error.failure.kind === 'provider-policy');
+  }
+  assert.equal(run.modelCalls(), 2);
+});
+
+test('a valid JSON report with missing fields is corrected using existing verification evidence', async t => {
+  const run = execution(t, [
+    () => completion('tool_calls', { tool_calls: [tool('check', '{"command":"verify"}')] }),
+    () => completion('stop', { content: '{}' }),
+    () => completion('stop', { content: '{"passed":true}' })
+  ], async () => 'verification evidence',
+  value => typeof value.passed === 'boolean' ? undefined : 'QA returned an incomplete assessment');
+  assert.deepEqual(await run.run('QA', '/fixture'), { passed: true });
+  assert.deepEqual(run.requests[2].messages.slice(0, -1), run.requests[1].messages);
+  assert.match(run.requests[2].messages.at(-1).content, /incomplete assessment/);
+  assert.equal(run.events.filter(event => event.message === 'Shell command').length, 1);
+});
+
+test('unreadable HTTP rejection retains its status and forbids automatic recovery', async t => {
+  const run = execution(t, [
+    () => new Response(new ReadableStream({ start(controller) { controller.error(new TypeError('disconnected')); } }),
+      { status: 400, headers: { 'x-request-id': 'unread-rejection' } }),
+    () => new Response('invalid error envelope', { status: 403 }),
+    () => Response.json({ error: {} }, { status: 400 })
+  ]);
+  await assert.rejects(run.run('Engineering', '/fixture'), error =>
+    error.failure.kind === 'model-transport' && error.failure.rejectionUnclassified &&
+    error.failure.httpStatus === 400 && error.failure.requestId === 'unread-rejection');
+  await assert.rejects(run.run('QA', '/fixture'), error =>
+    error.failure.kind === 'provider-request' && error.failure.rejectionUnclassified && error.failure.httpStatus === 403);
+  await assert.rejects(run.run('Product Owner'), error =>
+    error.failure.kind === 'provider-request' && error.failure.rejectionUnclassified && error.failure.httpStatus === 400);
+  assert.equal(run.modelCalls(), 3);
 });
