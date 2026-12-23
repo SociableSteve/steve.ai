@@ -579,8 +579,9 @@ test('factory startup resumes a recoverable mission and keeps a recorded policy 
 
 test('a safely interrupted PO reply resumes once without duplicating the user message', async t => {
   let calls = 0;
-  const f = await fixture(t, async (_role, _instructions, input, { beforeModel, signal }) => {
+  const f = await fixture(t, async (_role, _instructions, input, { beforeModel, requestStarted, signal }) => {
     beforeModel();
+    requestStarted({ model: 'fixture', turn: 1 });
     calls++;
     assert.equal(input.messages.length, 1);
     if (calls === 1) await delay(10_000, null, { signal, ref: false });
@@ -589,6 +590,9 @@ test('a safely interrupted PO reply resumes once without duplicating the user me
   const thread = await f.create();
   await f.send(thread.id, 'What would improve this workflow?');
   assert.equal((await f.detail(thread.id)).status, 'working');
+  const pending = await until(() => f.factory.conversation.log(thread.id), item => [...item.events].some(event =>
+    event.message === 'Model request started'));
+  assert.equal(pending.thread.status, 'working');
   const factory = await f.restart();
   const recovered = await until(() => factory.conversation.get(thread.id), item => item.status === 'ready');
   assert.equal(recovered.messages.length, 2);
@@ -596,6 +600,12 @@ test('a safely interrupted PO reply resumes once without duplicating the user me
   assert.equal(recovered.messages[1].text, 'Recovered the Product Owner reply.');
   assert.equal(calls, 2);
   assert.deepEqual(factory.conversation.get(thread.id, 1).messages, recovered.messages.slice(1));
+  const [first, interrupted, retry] = [...factory.conversation.log(thread.id).events];
+  assert.deepEqual(first.evidence, { model: 'fixture', turn: 1 });
+  assert.equal(first.replyAttemptId, interrupted.replyAttemptId);
+  assert.equal(interrupted.message, 'Product Owner reply interrupted');
+  assert.equal(interrupted.evidence.message, 'The factory stopped.');
+  assert.notEqual(retry.replyAttemptId, first.replyAttemptId);
   assert.deepEqual(factory.list(), []);
 });
 

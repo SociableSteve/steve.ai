@@ -79,6 +79,18 @@ test('interrupted Product Owner shell work remains visible in the execution reco
   assert.ok(!events.some(event => event.message === 'Shell command'));
 });
 
+test('an opted-in request start contains only the model and turn and precedes fetch', async t => {
+  const started = [];
+  t.mock.method(globalThis, 'fetch', async () => {
+    assert.deepEqual(started, [{ model: 'gpt-6-luna', turn: 1 }]);
+    return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
+  });
+  const agent = createAgents({ apiKey: 'test-key', model: 'gpt-6-luna' });
+  await agent('Product Owner', 'Read the report.', { secret: 'before fetch' }, {
+    record() {}, requestStarted: evidence => started.push(evidence)
+  });
+});
+
 
 test('tool-enabled agents continue without a configured turn cap', async (t) => {
   let requests = 0;

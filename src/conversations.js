@@ -185,6 +185,12 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
           if (maxModelCalls !== undefined && calls >= maxModelCalls) throw new Error('The Product Owner response reached the model call limit.');
           calls++;
         },
+        requestStarted(evidence) {
+          store.appendConversationEvent(conversation.id, {
+            at: new Date().toISOString(), role: 'Product Owner', message: 'Model request started', evidence, executionId,
+            replyAttemptId, sourceMessageId
+          });
+        },
         record(message, evidence) {
           const event = { at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
             replyAttemptId, sourceMessageId };
@@ -240,10 +246,17 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       const failure = reviewRequired(error.failure) || (!storedFailure && error.failure)
         ? diagnostics(error.failure, observed?.at ?? storedFailure?.receivedAt) : storedFailure;
       const requiresReview = reviewRequired(failure);
-      if (closed && !requiresReview) return;
       // A failure starting a commissioned mission can occur after the reply and
       // queued mission committed together. Leave that pair for runtime recovery.
       if (reply && store.readConversation(conversation.id)?.messages.at(-1)?.id === reply.id) return;
+      if (closed && !requiresReview) {
+        store.appendConversationEvent(conversation.id, {
+          at: new Date().toISOString(), role: 'Runtime', message: 'Product Owner reply interrupted',
+          evidence: { message: error.name === 'AbortError' && signal.aborted ? signal.reason.message : error.message, failure },
+          replyAttemptId, sourceMessageId
+        });
+        return;
+      }
       conversation.status = requiresReview ? 'blocked' : 'failed';
       conversation.updatedAt = new Date().toISOString();
       conversation.error = { message: requiresReview ? (conversation.error?.message ?? error.message) :
