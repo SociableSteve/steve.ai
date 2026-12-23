@@ -348,7 +348,8 @@
       ['Actively executing', mission => ['briefing', 'inspection', 'planning', 'engineering', 'implementation', 'evaluation', 'assurance', 'publication', 'ci', 'merge', 'deployment', 'recovering'].includes(mission.status)],
       ['Blocked', mission => ['blocked', 'interrupted'].includes(mission.status)],
       ['Queued', mission => mission.status === 'queued'],
-      ['Completed', mission => ['delivered', 'satisfied', 'answered'].includes(mission.status)]
+      ['Completed', mission => ['delivered', 'satisfied', 'answered'].includes(mission.status)],
+      ['Awaiting clarification', mission => mission.status === 'clarification']
     ];
     activePods.replaceChildren();
     let count = 0;
@@ -370,10 +371,7 @@
         add(card, 'p', 'Current activity: ' + (latestActivity?.message ?? 'Unavailable'));
         const latestQA = events.findLast(event => event.role === 'QA' && event.evidence?.findings);
         const findings = latestQA?.evidence?.findings ?? mission.assurance?.findings;
-        let unresolved = [];
-        if (mission.assurance?.passed === false && findings) {
-          unresolved = Array.isArray(findings) ? findings : [findings];
-        }
+        const unresolved = findings == null ? [] : Array.isArray(findings) ? findings : [findings];
         add(card, 'p', 'Unresolved QA findings: ' + (unresolved.length ? unresolved.join('; ') :
           mission.assurance?.passed === false ? 'Unreported' : 'None reported'));
         const issues = [];
