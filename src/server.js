@@ -25,6 +25,12 @@ export function web(factory) {
       }).end(page);
       return;
     }
+    const cancelMatch = /^\/api\/missions\/([^/]+)\/cancel$/.exec(request.url);
+    if (cancelMatch) {
+      if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
+      try { return json(202, { id: factory.cancel(decodeURIComponent(cancelMatch[1])) }); }
+      catch (error) { return json(400, { error: error.message }); }
+    }
     if (request.url !== '/api/missions') return json(404, { error: 'Not found' });
     if (request.method === 'GET') return json(200, factory.list());
     if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });

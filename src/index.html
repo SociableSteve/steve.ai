@@ -41,7 +41,7 @@
   const outcome = document.querySelector('#outcome');
   const articles = new Map();
   // These are the terminal statuses defined by the mission lifecycle.
-  const terminalStatuses = new Set(['blocked', 'delivered', 'satisfied', 'answered', 'interrupted']);
+  const terminalStatuses = new Set(['blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled']);
   function add(parent, tag, text) {
     const node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;
@@ -109,6 +109,26 @@
     if (mission.pr?.url?.startsWith('https://github.com/')) {
       view.link.href = mission.pr.url;
       view.link.textContent = 'Pull request #' + mission.pr.number;
+    }
+    if (['queued', 'briefing', 'inspection', 'planning', 'engineering', 'assurance', 'publication', 'ci', 'merge', 'deployment'].includes(mission.status)) {
+      if (!view.replies.querySelector('[data-cancel]')) {
+        const button = add(view.replies, 'button', 'Cancel mission');
+        button.dataset.cancel = '';
+        button.addEventListener('click', async () => {
+          button.disabled = true;
+          error.textContent = '';
+          try {
+            const response = await fetch(`/api/missions/${encodeURIComponent(mission.id)}/cancel`, { method: 'POST' });
+            if (!response.ok) throw new Error((await response.json()).error);
+            await refresh();
+          } catch (failure) {
+            error.textContent = failure.message;
+            button.disabled = false;
+          }
+        });
+      }
+    } else if (mission.status === 'cancelled') {
+      view.replies.replaceChildren();
     }
     if (mission.status === 'clarification' && !view.replies.querySelector('form')) {
       view.replies.replaceChildren();
