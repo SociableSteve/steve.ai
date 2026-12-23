@@ -4,9 +4,11 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { chromium } from 'playwright-core';
 import { createAgents } from '../src/agents.js';
 import { web } from '../src/server.js';
+
+process.env.PLAYWRIGHT_BROWSERS_PATH ??= '0';
+const { chromium } = await import('playwright-core');
 
 const command = `node <<'NODE'
 const assert = require('node:assert/strict');
@@ -80,10 +82,11 @@ test('Engineering and QA independently exercise a browser on isolated loopback',
 
 test('conversation citations and failed checks render as safe, usable links', async t => {
   const github = 'https://github.com/example/repo/actions/runs/123/job/456';
+  const source = 'https://github.com/example/repo/blob/main/src/foo(bar).js';
   const thread = {
     id: 'thread', status: 'ready', title: 'CI investigation', messages: [
       { role: 'Human', text: '[A human message](https://example.com)' },
-      { role: 'Product Owner', text: `See [failed check](${github}) and \`report-ci\`. [Unsafe](javascript:alert) <img src=x>` }
+      { role: 'Product Owner', text: `See [failed check](${github}) and \`report-ci\`. [Source](${source}). [Unsafe](javascript:alert) <img src=x>` }
     ]
   };
   const mission = {
@@ -113,7 +116,8 @@ test('conversation citations and failed checks render as safe, usable links', as
   assert.equal(await citation.getAttribute('href'), github);
   assert.equal(await citation.getAttribute('rel'), 'noopener noreferrer');
   assert.equal(await page.locator('#transcript code').innerText(), 'report-ci');
-  assert.equal(await page.locator('#transcript a').count(), 1);
+  assert.equal(await page.getByRole('link', { name: 'Source' }).getAttribute('href'), source);
+  assert.equal(await page.locator('#transcript a').count(), 2);
   assert.equal(await page.locator('#transcript img').count(), 0);
   await page.getByRole('link', { name: 'Missions', exact: true }).click();
   const checks = page.getByRole('list', { name: 'Failed GitHub checks' });
