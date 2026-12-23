@@ -79,6 +79,13 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     remote: `https://github.com/${repository}.git`,
     ...(assuranceWorkflow && { publishAssurance }),
     lookup: view,
+    async issue(number, { signal } = {}) {
+      if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid issue number');
+      const issue = await read(() => gh(['issue', 'view', String(number), '--repo', repository,
+        '--json', 'number,title,body,state,url'], signal), signal);
+      return { number: issue.number, title: issue.title, state: issue.state, url: issue.url,
+        body: issue.body?.slice(0, 8000).toWellFormed(), truncated: issue.body?.length > 8000 };
+    },
     failedCheckDetails,
     hasFailedChecks(current, { assuranceKey } = {}) {
       return failedChecks(describeChecks(current.statusCheckRollup)).some(check => !assuranceKey || check.name !== assuranceCheck);
