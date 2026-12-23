@@ -23,7 +23,7 @@ function fakeDom() {
 function render(rows) {
   const { document } = fakeDom();
   const section = document.createElement('section');
-  const source = `const resourceFields = [['Prompt tokens','prompt_tokens'], ['Completion tokens','completion_tokens'], ['Total tokens','total_tokens']];\n${rows}`;
+  const source = `const resourceFields = [['Input tokens','prompt_tokens'], ['Cached input tokens','cached_tokens'], ['Output tokens','completion_tokens'], ['Total tokens','total_tokens']];\n${rows}`;
   return vm.runInNewContext(`${source}; renderResources`, { document })(section, rows === undefined ? [] : rows);
 }
 
@@ -40,6 +40,8 @@ test('resource aggregation is consistent across mission, role, and execution row
   const text = JSON.stringify(section);
   assert.ok(text.includes('Mission total'));
   assert.ok(text.includes('Engineering'));
+  assert.ok(text.includes('Cached input tokens'));
+  assert.ok(text.includes('Request 1'));
   assert.ok(text.includes('QA'));
   assert.ok(text.includes('10'));
   assert.ok(text.includes('8'));
@@ -55,4 +57,35 @@ test('missing and partial usage are explicitly unavailable, including after data
   const content = JSON.stringify(section);
   assert.match(content, /Unavailable/);
   assert.match(content, /Engineering/);
+});
+
+
+test('model requests group by agent execution and cached/input/output/total sums reconcile', async () => {
+  const { document, add } = fakeDom();
+  const renderer = vm.runInNewContext(`${await usageRenderer()}; renderResources`, { document, add });
+  const section = document.createElement('section');
+  renderer(section, [
+    { role: 'Engineering', executionId: 'exec-a', message: 'Model response', evidence: { usage: { prompt_tokens: 10, cached_tokens: 4, completion_tokens: 3, total_tokens: 13 } } },
+    { role: 'Engineering', executionId: 'exec-a', message: 'Model response', evidence: { usage: { prompt_tokens: 5, cached_tokens: 2, completion_tokens: 2, total_tokens: 7 } } },
+    { role: 'Engineering', executionId: 'exec-b', message: 'Model response', evidence: { usage: { prompt_tokens: 1, cached_tokens: 0, completion_tokens: 4, total_tokens: 5 } } }
+  ]);
+  const text = JSON.stringify(section);
+  assert.match(text, /2 executions/);
+  assert.match(text, /Execution 1/);
+  assert.match(text, /Request 2/);
+  assert.match(text, /16/); // total input
+  assert.match(text, /9/); // total output
+  assert.match(text, /25/); // consistent total
+});
+
+test('partial token data derives a consistent total when input and output are available', async () => {
+  const { document, add } = fakeDom();
+  const renderer = vm.runInNewContext(`${await usageRenderer()}; renderResources`, { document, add });
+  const section = document.createElement('section');
+  renderer(section, [{ role: 'QA', executionId: 'qa-1', message: 'Model response', evidence: { usage: {
+    prompt_tokens: 6, completion_tokens: 2, cached_tokens: 1
+  } } }]);
+  const text = JSON.stringify(section);
+  assert.match(text, /8/);
+  assert.match(text, /8/); // total is derived from input plus output
 });

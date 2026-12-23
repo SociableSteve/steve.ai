@@ -31,8 +31,8 @@ export function createFactory({ data, repository, base, agent, remote,
   const read = (id) => JSON.parse(get.get(id)?.body ?? 'null');
   const save = (mission) => upsert.run(mission.id, JSON.stringify(mission));
 
-  function record(mission, role, message, evidence) {
-    mission.events.push({ at: new Date().toISOString(), role, message, evidence });
+  function record(mission, role, message, evidence, executionId) {
+    mission.events.push({ at: new Date().toISOString(), role, message, evidence, ...(executionId && { executionId }) });
     save(mission);
   }
 
@@ -77,9 +77,10 @@ export function createFactory({ data, repository, base, agent, remote,
         : role === 'Mission Owner'
           ? 'Engineering retains authority to edit tracked files within the brief. QA-only restrictions and statements in prior reports do not change Engineering authority.'
           : '';
+      const executionId = randomUUID();
       const result = await agent(role, `${authority}\n${instructions}`, input, {
         directory, readOnly, beforeModel, signal,
-        record: (message, evidence) => record(mission, role, message, evidence)
+        record: (message, evidence) => record(mission, role, message, evidence, executionId)
       }).catch(error => {
         error.failure = { kind: role === 'QA' ? 'qa-execution' : 'agent-execution', ...error.failure, role };
         throw error;
