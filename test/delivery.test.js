@@ -389,6 +389,17 @@ test('resume reconciles an already merged PR without publishing or merging again
   assert.equal(calls.filter(role => role === 'Merge').length, 1);
 });
 
+test('cancelled missions remain terminal after startup recovery', async (t) => {
+  const { factory, url, restart } = await fixture(t, { slowBriefing: true });
+  const id = await submit(url);
+  await waitFor(factory, id, ['briefing']);
+  await fetch(`${url}/api/missions/${id}/cancel`, { method: 'POST' });
+  await waitFor(factory, id, ['cancelled']);
+  const recovered = restart().list().find(item => item.id === id);
+  assert.equal(recovered.status, 'cancelled');
+  assert.match(recovered.blocker.reason, /cancelled by request/);
+});
+
 test('an external cancellation aborts active model work and is exposed over HTTP', async (t) => {
   const { factory, url } = await fixture(t, { slowBriefing: true });
   const id = await submit(url);

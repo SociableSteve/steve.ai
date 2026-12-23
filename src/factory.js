@@ -42,7 +42,7 @@ export function createFactory({ data, repository, base, agent, remote,
   }
 
   for (const mission of list()) {
-    if (!['clarification', 'blocked', 'delivered', 'satisfied', 'answered', 'interrupted'].includes(mission.status)) {
+    if (!['clarification', 'blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled'].includes(mission.status)) {
       const reason = 'Execution interrupted. Workspaces and recorded evidence were retained.';
       mission.blocker = { during: mission.status, reason };
       phase(mission, 'interrupted', 'Runtime', reason, mission.blocker);
