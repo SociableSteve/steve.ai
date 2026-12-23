@@ -93,7 +93,11 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const signal = controller.signal;
     let calls = 0;
     const messages = conversation.messages.slice(-24).map(({ role, text, missionId }) => ({ role, text, missionId }));
-    const linked = listMissions(conversation.id).slice(0, 12);
+    const available = listMissions(conversation.id);
+    const request = messages.at(-1).text.toLowerCase();
+    const mentioned = available.filter(mission => [mission.id, mission.pr?.url, mission.brief?.objective]
+      .some(value => value?.length >= 8 && request.includes(value.toLowerCase())));
+    const linked = [...new Set([...mentioned, ...available.filter(canResumeMission), ...available])].slice(0, 12);
     const missions = linked.map(mission => {
       const { id, status, brief, blocker, outcome, pr } = mission;
       const canResume = canResumeMission(mission);

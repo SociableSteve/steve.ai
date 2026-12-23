@@ -218,8 +218,8 @@ test('a PO policy rejection preserves diagnostics, blocks replay, and leaves ano
   assert.equal(reopened.list().length, 0);
 });
 
-test('the Product Owner can resume the linked mission with the operator request and no duplicate commission', async t => {
-  const directive = 'Continue the blocked filter mission. Check the preserved verification note before retrying.';
+test('the Product Owner can resume an older linked mission explicitly requested by the operator', async t => {
+  let directive;
   let engineeringCalls = 0;
   const f = await fixture(t, async (role, instructions, input, { directory, beforeModel }) => {
     beforeModel();
@@ -255,16 +255,25 @@ test('the Product Owner can resume the linked mission with the operator request 
   await f.send(thread.id, 'Please preserve the filters.');
   const blocked = await until(() => f.detail(thread.id), item => item.missions[0]?.status === 'blocked');
   const id = blocked.missions[0].id;
+  directive = `Continue the blocked filter mission ${id}. Check the preserved verification note before retrying.`;
   const store = missionStore(f.data);
   const preserved = store.read(id);
   preserved.recovery = { action: 'assurance', guidance: 'Continue the old plan.' };
   store.save(preserved);
+  for (let index = 0; index < 12; index++) {
+    store.save({
+      id: `unrelated-${index}`, conversationId: thread.id, target: thread.target, status: 'blocked',
+      brief: { ...brief, objective: `Different change ${index}` }
+    });
+  }
   store.close();
   await f.send(thread.id, directive);
-  const resumed = await until(() => f.detail(thread.id), item => item.status === 'failed' || item.missions[0]?.status === 'satisfied');
+  const resumed = await until(() => f.detail(thread.id), item => item.status === 'failed' ||
+    item.missions.some(mission => mission.id === id && mission.status === 'satisfied'));
   assert.equal(resumed.status, 'ready', resumed.error?.message);
   assert.equal(resumed.messages.at(-1).missionId, id);
-  assert.deepEqual(resumed.missions.map(item => item.id), [id]);
+  assert.equal(resumed.missions.length, 13);
+  assert.equal(resumed.missions.filter(item => item.id === id).length, 1);
   assert.equal(engineeringCalls, 2);
   const mission = f.factory.detail(id);
   assert.equal(mission.brief.objective, brief.objective);
