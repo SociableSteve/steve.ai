@@ -43,8 +43,9 @@ test('passing CI cannot advance while GitHub requires review', async () => {
 
 test('changes requested expose blocking review summaries and unresolved current inline comments', async () => {
   const url = checked.url + '#review';
-  const comment = { author: { login: 'reviewer' }, body: 'Handle the missing input', url };
-  const blockingReview = { ...comment, state: 'CHANGES_REQUESTED' };
+  const comment = { id: 'comment', author: { login: 'reviewer' }, url };
+  const blockingReview = { ...comment, id: 'review', state: 'CHANGES_REQUESTED' };
+  const body = 'Handle the missing input';
   let pages = 0;
   const remote = github({
     repository: 'example/workspace', base: 'main', checks: ['test'],
@@ -52,6 +53,13 @@ test('changes requested expose blocking review summaries and unresolved current 
       if (args[0] === 'pr') return JSON.stringify({ ...checked, reviewDecision: 'CHANGES_REQUESTED' });
       assert.equal(args[1], 'graphql');
       assert.deepEqual(args.slice(4, 10), ['-f', 'owner=example', '-f', 'name=workspace', '-F', 'number=1']);
+      if (args[3].includes('nodes(ids:')) {
+        assert.deepEqual(args.slice(10), ['-f', 'ids[]=review', '-f', 'ids[]=comment']);
+        return JSON.stringify({ data: {
+          repository: { pullRequest: { headRefOid: candidate, reviewDecision: 'CHANGES_REQUESTED' } },
+          nodes: [{ id: 'review', body: body.repeat(100) }, { id: 'comment', body }]
+        } });
+      }
       assert.match(args[3], /latestOpinionatedReviews\(first:20,writersOnly:true\)/);
       const next = ++pages === 2;
       if (next) assert.deepEqual(args.slice(10), ['-f', 'after=next']);
@@ -72,10 +80,10 @@ test('changes requested expose blocking review summaries and unresolved current 
   });
   await assert.rejects(remote.waitForChecks(1, branch, candidate), error => {
     assert.equal(error.failure.kind, 'github-review-changes');
-    const expected = { reviewer: 'reviewer', body: comment.body, url };
-    assert.deepEqual(error.failure.reviews, [expected]);
+    const expected = { reviewer: 'reviewer', body, url };
+    assert.deepEqual(error.failure.reviews, [{ ...expected, body: body.repeat(100).slice(0, 1000) }]);
     assert.deepEqual(error.failure.comments, [{ ...expected, path: 'source.js', line: 20 }]);
-    assert.equal(error.failure.feedbackTruncated, false);
+    assert.equal(error.failure.feedbackTruncated, true);
     return true;
   });
   assert.equal(pages, 2);

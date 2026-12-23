@@ -60,20 +60,24 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       repository(owner:$owner,name:$name) {
         pullRequest(number:$number) {
           headRefOid reviewDecision
-          latestOpinionatedReviews(first:20,writersOnly:true) { pageInfo { hasNextPage } nodes { state author { login } body url } }
+          latestOpinionatedReviews(first:20,writersOnly:true) { pageInfo { hasNextPage } nodes { id state author { login } url } }
           reviewThreads(first:25,after:$after) {
             pageInfo { hasNextPage endCursor }
             nodes {
               isResolved isOutdated path line
-              comments(first:5) { pageInfo { hasNextPage } nodes { author { login } body url } }
+              comments(first:5) { pageInfo { hasNextPage } nodes { id author { login } url } }
             }
           }
         }
       }
     }`;
-    const summary = ({ author, body, url }) => ({
-      reviewer: author?.login, body: body?.slice(0, 1000).toWellFormed(), url
-    });
+    const details = `query($owner:String!,$name:String!,$number:Int!,$ids:[ID!]!) {
+      repository(owner:$owner,name:$name) { pullRequest(number:$number) { headRefOid reviewDecision } }
+      nodes(ids:$ids) { id ... on PullRequestReview { body } ... on PullRequestReviewComment { body } }
+    }`;
+    const pullArgs = ['-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${number}`];
+    const matching = pull => pull.headRefOid === candidate && pull.reviewDecision === 'CHANGES_REQUESTED';
+    const summary = ({ id, author, url }) => ({ id, reviewer: author?.login, url });
     let reviews = [];
     let comments = [];
     let after;
@@ -81,11 +85,11 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     try {
       for (let page = 0; page < 3; page++) {
         const response = await read(() => gh(['api', 'graphql', '-f', `query=${query}`,
-          '-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${number}`,
+          ...pullArgs,
           ...(after ? ['-f', `after=${after}`] : [])], signal), signal);
         const pull = response.data?.repository?.pullRequest;
         if (!pull) return { feedbackUnavailable: true };
-        if (pull.headRefOid !== candidate || pull.reviewDecision !== 'CHANGES_REQUESTED') return { changed: true };
+        if (!matching(pull)) return { changed: true };
         const blocking = pull.latestOpinionatedReviews.nodes.filter(review => review.state === 'CHANGES_REQUESTED');
         reviews = blocking.slice(0, 5).map(summary);
         const reviewers = new Set(blocking.map(review => review.author?.login).filter(Boolean));
@@ -101,7 +105,24 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         after = pull.reviewThreads.pageInfo.hasNextPage ? pull.reviewThreads.pageInfo.endCursor : undefined;
         if (!after || comments.length >= 8) break;
       }
-      return { reviews, comments: comments.slice(0, 8), feedbackTruncated: truncated || comments.length > 8 || Boolean(after) };
+      truncated ||= comments.length > 8 || Boolean(after);
+      comments = comments.slice(0, 8);
+      const selected = [...reviews, ...comments];
+      const bodies = new Map();
+      for (let index = 0; index < selected.length; index += 2) {
+        const ids = selected.slice(index, index + 2).flatMap(item => ['-f', `ids[]=${item.id}`]);
+        const { data } = await read(() => gh(['api', 'graphql', '-f', `query=${details}`, ...pullArgs, ...ids], signal), signal);
+        const pull = data?.repository?.pullRequest;
+        if (!pull) return { feedbackUnavailable: true };
+        if (!matching(pull)) return { changed: true };
+        for (const item of data.nodes ?? []) if (item) bodies.set(item.id, item.body);
+      }
+      function withBody({ id, ...item }) {
+        const body = bodies.get(id);
+        truncated ||= body?.length > 1000 || !bodies.has(id);
+        return { ...item, body: body?.slice(0, 1000).toWellFormed() };
+      }
+      return { reviews: reviews.map(withBody), comments: comments.map(withBody), feedbackTruncated: truncated };
     } catch {
       signal?.throwIfAborted();
       return { feedbackUnavailable: true };
@@ -149,10 +170,12 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       let rollup = [];
       let missing = requiredChecks;
       let reviewRequired;
+      let recheckingReview = false;
       let reportedReviewWait = false;
       do {
         if (targetAdvanced?.()) throw failure('stale-base-during-ci', 'The target advanced during CI. Integrate and verify again.');
         const current = await view(number, { signal });
+        recheckingReview = false;
         if (current.headRefOid !== candidate || current.headRefName !== branch ||
             current.baseRefName !== base || current.isCrossRepository || current.state !== 'OPEN') {
           throw new Error('PR no longer targets the approved candidate and base');
@@ -160,7 +183,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         if (current.reviewDecision === 'CHANGES_REQUESTED') {
           const feedback = await reviewFeedback(number, candidate, signal);
           if (feedback.changed) {
-            await delay(Math.min(pollMs, Math.max(0, deadline - Date.now())), undefined, { signal });
+            recheckingReview = true;
             continue;
           }
           throw failure('github-review-changes', 'PR review requests changes', { url: current.url, ...feedback });
@@ -187,6 +210,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         }
         await delay(Math.min(pollMs, Math.max(0, deadline - Date.now())), undefined, { signal });
       } while (Date.now() < deadline);
+      if (recheckingReview) throw failure('github-review-recheck-timeout', 'Timed out rechecking a changed GitHub review decision', { number });
       if (reviewRequired && !missing.length && rollup.every(check => successful.has(check.state))) {
         throw failure('github-review-required', 'GitHub still requires a PR review', { number });
       }

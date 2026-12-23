@@ -17,6 +17,10 @@ const assessmentEvents = new Set(['Independent assessment failed to complete',
 const requiresReview = failure => failure?.kind === 'provider-policy' || failure?.rejectionUnclassified === true;
 const stopRecovery = failure => requiresReview(failure) || failure?.retryDeferred ||
   ['provider-request', 'provider-quota', 'github-review-required', 'assurance-no-progress'].includes(failure?.kind);
+function historicalFailure(failure) {
+  if (failure?.kind !== 'github-review-changes') return failure;
+  return { kind: failure.kind, during: failure.during, url: failure.url };
+}
 const cleanGitEnv = {
   ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_TERMINAL_PROMPT: '0'
@@ -150,8 +154,9 @@ An API policy or unclassified rejection always requires review and is never a re
   async function execute(mission, controller, runState) {
     const resumed = mission.resumeRequested === true;
     const autonomousRecovery = Boolean(mission.recovery);
-    const previousBlocker = mission.blocker ?? mission.events.findLast(event =>
+    const savedBlocker = mission.blocker ?? mission.events.findLast(event =>
       event.role === 'Runtime' && event.evidence?.during)?.evidence;
+    const previousBlocker = savedBlocker && { ...savedBlocker, failure: historicalFailure(savedBlocker.failure) };
     delete mission.resumeRequested;
     if (resumed) delete mission.blocker;
     const deadline = runState?.deadline ?? performance.now() + maxRunMs;
@@ -537,7 +542,8 @@ For an engineering or assurance action, you may optionally include {model, model
               record(mission, 'Runtime', 'Could not refresh GitHub check evidence for the preserved candidate');
             }
           }
-          reusePublishedCandidate = mission.recoveredOnStartup === true && !autonomousRecovery &&
+          reusePublishedCandidate = (mission.recoveredOnStartup === true || previousBlocker?.failure?.kind === 'github-review-changes') &&
+            !autonomousRecovery &&
             previousBlocker?.during === 'ci' && Boolean(mission.pr?.number) && !unfinished &&
             baseBeforeIntegration === currentBase() && targetTip === currentBase() && evidenceApplies();
           if (reusePublishedCandidate) {
@@ -909,11 +915,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
               completedWork: mission.events.filter(event => ['Candidate captured', 'Independent assessment recorded',
                 'Integrated current target branch'].includes(event.message)).slice(-6),
               previousFailures: mission.events.filter(event => event.message === 'Execution failure detected')
-                .slice(-6).map(event => {
-                  const failure = event.evidence.failure;
-                  if (failure?.kind !== 'github-review-changes') return failure;
-                  return { kind: failure.kind, during: failure.during, url: failure.url };
-                })
+                .slice(-6).map(event => historicalFailure(event.evidence.failure))
             }, undefined, {
               validate: value => nonempty(value?.summary) &&
                 ['retry', 'engineering', 'assurance', 'blocked'].includes(value.action)
