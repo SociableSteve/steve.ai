@@ -36,11 +36,12 @@ function reviewRequired(failure) {
   return failure?.kind === 'provider-policy' || failure?.rejectionUnclassified === true;
 }
 
-function diagnostics(failure = {}) {
-  const { kind, httpStatus, code, requestId, model, turn, bodyBytes, policySignal, receivedAt, rejectionUnclassified } = failure;
-  return { kind, httpStatus, code, requestId, model,
+function diagnostics(failure, at) {
+  const { kind, httpStatus, code, requestId, model, turn, bodyBytes, policySignal, receivedAt, rejectionUnclassified,
+    parameter, stage } = failure;
+  return { kind, httpStatus, code, requestId, model, role: 'Product Owner', parameter, stage,
     turn: turn ?? failure.request?.turn, bodyBytes: bodyBytes ?? failure.request?.bodyBytes,
-    policySignal, receivedAt, rejectionUnclassified };
+    policySignal, receivedAt: receivedAt ?? at, rejectionUnclassified };
 }
 
 export function conversations({ store, agent, repository, base, maxModelCalls, maxRunMs, recoverOnStartup, inspect, commission, listMissions }) {
@@ -106,9 +107,10 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
           calls++;
         },
         record(message, evidence) {
-          turnEvents.push({ at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId });
+          const at = new Date().toISOString();
+          turnEvents.push({ at, role: 'Product Owner', message, evidence, executionId });
           if (reviewRequired(evidence)) {
-            conversation.error = { message: 'The provider rejected this Product Owner request.', failure: diagnostics(evidence) };
+            conversation.error = { message: 'The provider rejected this Product Owner request.', failure: diagnostics(evidence, at) };
             store.saveConversation(conversation);
           }
         }
@@ -139,8 +141,11 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       if (decision.action === 'commission') commission(complete, reply, decision.brief, turnEvents);
       else store.saveConversation(complete);
     } catch (error) {
-      const failure = reviewRequired(error.failure) ? diagnostics(error.failure) :
-        conversation.error?.failure ?? (error.failure ? diagnostics(error.failure) : undefined);
+      const observed = turnEvents.findLast(event => event.evidence?.kind === error.failure?.kind &&
+        event.evidence?.requestId === error.failure?.requestId);
+      const storedFailure = conversation.error?.failure;
+      const failure = reviewRequired(error.failure) || (!storedFailure && error.failure)
+        ? diagnostics(error.failure, observed?.at ?? storedFailure?.receivedAt) : storedFailure;
       const requiresReview = reviewRequired(failure);
       if (closed && !requiresReview) return;
       // A failure starting a commissioned mission can occur after the reply and

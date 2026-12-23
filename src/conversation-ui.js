@@ -52,14 +52,8 @@
     errorBox.replaceChildren();
     if (!message) return;
     add(errorBox, 'p', message);
-    const values = failure ? [
-      failure.httpStatus && `HTTP ${failure.httpStatus}`, failure.code, failure.model,
-      failure.turn && `Turn ${failure.turn}`, failure.requestId && `Request ID ${failure.requestId}`
-    ].filter(Boolean) : [];
-    if (values.length) add(errorBox, 'p', values.join(' · '));
-    if (failure?.kind === 'provider-policy') {
-      add(errorBox, 'p', 'The provider did not identify the exact trigger. Use the request ID when asking OpenAI to investigate.');
-    }
+    const rejection = providerRejection(failure);
+    if (rejection) renderProviderDetails(errorBox, rejection);
     if (canRetry) {
       const id = selectedId;
       const button = add(errorBox, 'button', 'Retry reply');

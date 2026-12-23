@@ -195,7 +195,8 @@ test('a PO policy rejection preserves diagnostics, blocks replay, and leaves ano
     beforeModel();
     calls++;
     if (input.messages.at(-1).text === 'Continue this conversation') {
-      const failure = { kind: 'provider-policy', code: 'invalid_prompt', requestId: 'req_conv_test', httpStatus: 400 };
+      const failure = { kind: 'provider-policy', code: 'invalid_prompt', requestId: 'req_conv_test', httpStatus: 400,
+        parameter: 'messages', policySignal: 'error-code' };
       record('Model request rejected', { ...failure, request: { turn: 1, bodyBytes: 800 } });
       throw Object.assign(new Error('Provider rejected the request'), { failure: { ...failure, turn: 1, bodyBytes: 800 } });
     }
@@ -207,6 +208,9 @@ test('a PO policy rejection preserves diagnostics, blocks replay, and leaves ano
   assert.equal(failed.error.failure.requestId, 'req_conv_test');
   assert.equal(failed.error.failure.turn, 1);
   assert.equal(failed.error.failure.bodyBytes, 800);
+  assert.equal(failed.error.failure.parameter, 'messages');
+  assert.equal(failed.error.failure.policySignal, 'error-code');
+  assert.ok(Number.isFinite(Date.parse(failed.error.failure.receivedAt)));
   assert.throws(() => f.factory.conversation.submit(thread.id, 'Try again'), /requires review/);
   assert.equal(calls, 1);
   const independent = await f.create();

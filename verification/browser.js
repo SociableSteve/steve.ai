@@ -168,3 +168,35 @@ test('run log search and role filters retain the complete downloadable history',
   await page.getByLabel('Agent or runtime').selectOption('');
   assert.equal(await history.locator('li').count(), 3);
 });
+
+test('Product Owner rejection details are copyable without replaying the prompt', async t => {
+  const thread = {
+    id: 'rejected', status: 'blocked', title: 'Provider rejection',
+    messages: [{ role: 'Human', text: 'Check the current release' }],
+    error: {
+      message: 'The provider rejected this Product Owner request.',
+      failure: {
+        kind: 'provider-policy', code: 'invalid_prompt', requestId: 'req_test_copy', httpStatus: 400,
+        model: 'gpt-6-luna', parameter: 'messages', policySignal: 'error-code', receivedAt: '2026-12-23T20:00:00.000Z'
+      }
+    }
+  };
+  const server = web({
+    conversation: { list: () => [thread], get: (_id, after) => ({ ...thread, messages: thread.messages.slice(after) }) }
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ permissions: ['clipboard-read', 'clipboard-write'] });
+  await page.goto(`http://127.0.0.1:${server.address().port}/#conversation/rejected`);
+  await page.getByRole('button', { name: 'Copy diagnostic details' }).click();
+  await page.getByText('Copied.').waitFor();
+  const clipboard = await page.evaluate(() => navigator.clipboard.readText());
+  assert.match(clipboard, /HTTP 400 · invalid_prompt/);
+  assert.match(clipboard, /Parameter messages/);
+  assert.match(clipboard, /req_test_copy/);
+  assert.match(clipboard, /2026-12-23T20:00:00.000Z/);
+  assert.doesNotMatch(clipboard, /Check the current release/);
+  assert.equal(await page.getByRole('button', { name: 'Retry reply' }).count(), 0);
+});

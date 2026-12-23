@@ -378,14 +378,9 @@
     })();
     return view.detailPromise;
   }
-  function rejectionInfo(mission) {
-    const blocker = mission.blocker;
-    const investigation = blocker?.investigationFailure;
-    const rejection = [investigation, blocker].find(item => item?.failure &&
-      (item.failure.kind?.startsWith('provider-') || item.failure.rejectionUnclassified ||
-        item.failure.kind === 'transient' && item.failure.httpStatus));
-    if (!rejection) return null;
-    const failure = rejection.failure;
+  function providerRejection(failure) {
+    if (!failure || !(failure.kind?.startsWith('provider-') || failure.rejectionUnclassified ||
+        failure.kind === 'transient' && failure.httpStatus)) return null;
     const heading = failure.kind === 'provider-policy' ? 'Provider policy rejection' :
       failure.rejectionUnclassified ? 'Unclassified provider rejection' :
       failure.kind === 'transient' ? 'Temporary provider failure' :
@@ -400,10 +395,7 @@
       : failure.parameter ? 'Check the rejected setting against the configured model’s supported options.' : '';
     return { heading, failure, advice, review: failure.kind === 'provider-policy' || failure.rejectionUnclassified };
   }
-  function renderRejection(parent, rejection, events) {
-    parent.replaceChildren();
-    if (!rejection) return;
-    parent.className = 'provider-note';
+  function renderProviderDetails(parent, rejection, events = []) {
     const { heading, failure, advice } = rejection;
     add(parent, 'h4', heading);
     const event = events.findLast(item => item.evidence && item.evidence.kind === failure.kind &&
@@ -414,6 +406,8 @@
     const metadata = [
       failure.httpStatus && `HTTP ${failure.httpStatus}`, failure.code,
       failure.role, failure.model, turn && `Turn ${turn}`,
+      failure.parameter && `Parameter ${failure.parameter}`,
+      failure.stage === 'response-body' && 'Response body could not be read',
       requestBytes && `${requestBytes.toLocaleString()} request bytes`,
       recordedAt && new Date(recordedAt).toLocaleString()
     ].filter(Boolean);
@@ -432,7 +426,7 @@
       status.setAttribute('role', 'status');
       copy.addEventListener('click', async () => {
         const detail = [heading, metadata.join(' · '), `Request ID ${failure.requestId}`,
-          signalLabels[failure.policySignal]].filter(Boolean).join('\n');
+          recordedAt && `Observed at ${recordedAt}`, signalLabels[failure.policySignal]].filter(Boolean).join('\n');
         try {
           await navigator.clipboard.writeText(detail);
           status.textContent = ' Copied.';
@@ -631,8 +625,13 @@
     view.outcome.textContent = (mission.status === 'clarification' ? mission.currentActivity : null) ?? mission.answer ?? mission.outcome?.summary ??
       (typeof recordedResult === 'string' ? recordedResult : null) ?? deliveryEvent?.message ?? '';
     view.outcome.hidden = !view.outcome.textContent;
-    const rejection = rejectionInfo(mission);
-    renderRejection(view.provider, rejection, events);
+    const rejection = providerRejection(mission.blocker?.investigationFailure?.failure) ??
+      providerRejection(mission.blocker?.failure);
+    view.provider.replaceChildren();
+    if (rejection) {
+      view.provider.className = 'provider-note';
+      renderProviderDetails(view.provider, rejection, events);
+    }
     if (view.details.dataset.initialized !== 'true') {
       view.details.open = false;
       view.details.dataset.initialized = 'true';
