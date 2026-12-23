@@ -78,6 +78,23 @@ test('model requests group by agent execution and cached/input/output/total sums
   assert.match(text, /25/); // consistent total
 });
 
+test('inconsistent provider totals are derived from input plus output and missing cache is zero', async () => {
+  const { document, add } = fakeDom();
+  const renderer = vm.runInNewContext(`${await usageRenderer()}; renderResources`, { document, add });
+  const section = document.createElement('section');
+  renderer(section, [
+    { role: 'Engineering', executionId: 'exec-a', message: 'Model response', evidence: { usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 99 } } },
+    { role: 'Engineering', executionId: 'exec-a', message: 'Model response', evidence: { usage: { prompt_tokens: 5, cached_tokens: 2, completion_tokens: 2, total_tokens: 1 } } }
+  ]);
+  const table = section.children.find(child => child.tagName === 'table');
+  const rows = table.children[1].children;
+  const values = row => row.children.slice(2).map(cell => cell.textContent);
+  assert.deepEqual(values(rows[0]), ['15', '2', '5', '20']);
+  assert.deepEqual(values(rows[2]), ['15', '2', '5', '20']);
+  assert.deepEqual(values(rows[3]), ['10', '0', '3', '13']);
+  assert.deepEqual(values(rows[4]), ['5', '2', '2', '7']);
+});
+
 test('partial token data derives a consistent total when input and output are available', async () => {
   const { document, add } = fakeDom();
   const renderer = vm.runInNewContext(`${await usageRenderer()}; renderResources`, { document, add });
@@ -88,4 +105,6 @@ test('partial token data derives a consistent total when input and output are av
   const text = JSON.stringify(section);
   assert.match(text, /8/);
   assert.match(text, /8/); // total is derived from input plus output
+  assert.match(text, /Cached input tokens/);
+  assert.match(text, /1/);
 });

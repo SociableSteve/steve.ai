@@ -199,8 +199,11 @@
     const valid = (usage, key) => Number.isFinite(usage[key]) && usage[key] >= 0;
     const sum = usages => resourceFields.map(([, key]) => {
       if (!usages.length) return null;
+      if (key === 'cached_tokens') {
+        return usages.every(usage => valid(usage, 'cached_tokens') || usage.cached_tokens == null)
+          ? usages.reduce((total, usage) => total + (valid(usage, 'cached_tokens') ? usage.cached_tokens : 0), 0) : null;
+      }
       if (key === 'total_tokens') {
-        if (usages.every(usage => valid(usage, key))) return usages.reduce((total, usage) => total + usage[key], 0);
         const components = usages.map(usage => valid(usage, 'prompt_tokens') && valid(usage, 'completion_tokens')
           ? usage.prompt_tokens + usage.completion_tokens : null);
         return components.every(value => value !== null) ? components.reduce((a, b) => a + b, 0) : null;
