@@ -16,6 +16,15 @@ const git = (directory, ...args) => run('git', [
   '-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=!gh auth git-credential', ...args
 ], { cwd: directory, env: cleanGitEnv });
 
+export class MissionRequestError extends Error {}
+class MissionStorageBusyError extends Error {}
+
+export function isDatabaseBusy(error) {
+  // SQLite extended result codes retain the primary code in the low byte.
+  return error instanceof MissionStorageBusyError ||
+    (error?.code === 'ERR_SQLITE_ERROR' && [5, 6].includes(error.errcode & 0xff));
+}
+
 export function createFactory({ data, repository, base, agent, remote,
   maxModelCalls, maxRunMs = 30 * 60_000 }) {
   if ((maxModelCalls !== undefined && (!Number.isSafeInteger(maxModelCalls) || maxModelCalls < 1)) ||
@@ -23,11 +32,21 @@ export function createFactory({ data, repository, base, agent, remote,
     throw new Error('Invalid mission resource limits');
   }
   mkdirSync(data, { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(join(data, 'missions.sqlite'));
-  db.exec('CREATE TABLE IF NOT EXISTS mission (id TEXT PRIMARY KEY, body TEXT NOT NULL)');
-  const all = db.prepare('SELECT body FROM mission ORDER BY rowid DESC');
-  const get = db.prepare('SELECT body FROM mission WHERE id = ?');
-  const upsert = db.prepare('INSERT INTO mission VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET body = excluded.body');
+  const db = new DatabaseSync(join(data, 'missions.sqlite'), { timeout: 250 });
+  let all, get, upsert;
+  try {
+    // One factory owns the writes. WAL allows external readers to hold snapshots
+    // without preventing the factory from committing its next checkpoint.
+    db.exec('PRAGMA journal_mode = WAL');
+    db.exec('CREATE TABLE IF NOT EXISTS mission (id TEXT PRIMARY KEY, body TEXT NOT NULL)');
+    all = db.prepare('SELECT body FROM mission ORDER BY rowid DESC');
+    get = db.prepare('SELECT body FROM mission WHERE id = ?');
+    upsert = db.prepare('INSERT INTO mission VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET body = excluded.body');
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  let closed = false;
   const list = () => all.all().map(row => JSON.parse(row.body));
   const terminalStatuses = new Set(['blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled']);
   const listVisible = (archived = false) => list().filter(mission => archived ? mission.archived === true : mission.archived !== true);
@@ -47,12 +66,16 @@ export function createFactory({ data, repository, base, agent, remote,
   };
   const listSummaries = (archived = false) => listVisible(archived).map(summary);
   const detail = id => read(id);
-  const read = (id) => JSON.parse(get.get(id)?.body ?? 'null');
+  const read = (id) => typeof id === 'string' ? JSON.parse(get.get(id)?.body ?? 'null') : null;
   const save = (mission) => upsert.run(mission.id, JSON.stringify(mission));
 
-  function record(mission, role, message, evidence, executionId) {
+  function appendEvent(mission, role, message, evidence, executionId) {
     mission.currentActivity = message;
     mission.events.push({ at: new Date().toISOString(), role, message, evidence, ...(executionId && { executionId }) });
+  }
+
+  function record(mission, role, message, evidence, executionId) {
+    appendEvent(mission, role, message, evidence, executionId);
     save(mission);
   }
 
@@ -61,12 +84,28 @@ export function createFactory({ data, repository, base, agent, remote,
     record(mission, role, message, evidence);
   }
 
-  for (const mission of list()) {
-    if (!['clarification', 'blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled'].includes(mission.status)) {
-      const reason = 'Execution interrupted. Workspaces and recorded evidence were retained.';
-      mission.blocker = { during: mission.status, reason };
-      phase(mission, 'interrupted', 'Runtime', reason, mission.blocker);
+  function hasPolicyBlocker(blocker) {
+    return stopRecovery(blocker?.failure) ||
+      stopRecovery(blocker?.investigationFailure?.failure) ||
+      /flagged as potentially violating|usage policy/i.test(blocker?.reason ?? '');
+  }
+
+  function interruptedBlocker(mission, reason) {
+    if (hasPolicyBlocker(mission.blocker)) return mission.blocker;
+    return { ...mission.blocker, during: mission.status, reason };
+  }
+
+  try {
+    for (const mission of list()) {
+      if (mission.status !== 'clarification' && !terminalStatuses.has(mission.status)) {
+        const reason = 'Execution interrupted. Workspaces and recorded evidence were retained.';
+        mission.blocker = interruptedBlocker(mission, reason);
+        phase(mission, 'interrupted', 'Runtime', reason, mission.blocker);
+      }
     }
+  } catch (error) {
+    db.close();
+    throw error;
   }
 
   async function execute(mission, controller, runState) {
@@ -101,7 +140,15 @@ export function createFactory({ data, repository, base, agent, remote,
       try {
         const result = await agent(role, `${authority}\n${instructions}`, input, {
           directory, readOnly, beforeModel, signal, validate,
-          record: (message, evidence) => record(mission, role, message, evidence, executionId)
+          record: (message, evidence) => {
+            if (stopRecovery(evidence)) {
+              const rejection = { reason: message, failure: { ...evidence, role, executionId } };
+              mission.blocker = mission.blocker
+                ? { ...mission.blocker, investigationFailure: rejection }
+                : { during: mission.status, ...rejection };
+            }
+            record(mission, role, message, evidence, executionId);
+          }
         });
         checkTime();
         const issue = validate?.(result);
@@ -648,6 +695,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         await finishDelivery();
       } finally { if (!publicationReleased) releasePublication(); }
     } catch (error) {
+      if (closed || error.code === 'ERR_SQLITE_ERROR') throw error;
       const cancelled = mission.cancelRequested === true;
       delete mission.cancelRequested;
       const reason = cancelled || signal.reason?.message === 'Mission cancelled by request'
@@ -712,9 +760,6 @@ Return {action, summary}.`, {
         clearTimeout(deadlineTimer);
         active.delete(mission.id);
         activeMissions.delete(mission.id);
-        // Active missions are launched immediately; queued work is reserved for capacity policy.
-        const next = list().reverse().find(item => queued.has(item.id));
-        if (next) start(next);
         targetCheckFailures.delete(mission.id);
         if (!active.size && targetPoll) { clearInterval(targetPoll); targetPoll = undefined; }
       }
@@ -722,10 +767,11 @@ Return {action, summary}.`, {
   }
 
   // Each mission owns its own controller, workspace, and resource ledger.
-  const queued = new Set();
   const active = new Map();
   const activeMissions = new Map();
   let checkingTargets = false;
+  const pendingInterruptions = new Map();
+  let interruptionTimer;
   // Shared target publication is serialized; implementation, QA and reconciliation remain per-mission.
   let publicationLock = Promise.resolve();
   let targetPoll;
@@ -760,7 +806,7 @@ Return {action, summary}.`, {
           });
         }
       } catch (error) {
-        if (error.name !== 'AbortError') {
+        if (!isDatabaseBusy(error) && !closed && error.name !== 'AbortError') {
           const failures = (targetCheckFailures.get(id) ?? 0) + 1;
           targetCheckFailures.set(id, failures);
           record(mission, 'Runtime', 'Target advance check failed', { reason: error.message, consecutiveFailures: failures });
@@ -773,49 +819,78 @@ Return {action, summary}.`, {
       }
     }
   }
-  function start(mission) {
-    queued.delete(mission.id);
-    if (mission.cancelRequested) {
-      delete mission.cancelRequested;
-      mission.blocker = { during: 'queued', reason: 'Mission cancelled by request' };
-      phase(mission, 'cancelled', 'Runtime', 'Mission cancelled by request', mission.blocker);
-      return;
+  function flushInterruptions() {
+    for (const [id, mission] of pendingInterruptions) {
+      try {
+        save(mission);
+        pendingInterruptions.delete(id);
+      } catch (error) {
+        if (isDatabaseBusy(error)) break;
+      }
     }
+    if (!pendingInterruptions.size) {
+      clearInterval(interruptionTimer);
+      interruptionTimer = undefined;
+    }
+  }
+
+  function interrupt(mission, error) {
+    if (closed) return;
+    const reason = 'Execution interrupted by a persistence failure. Workspaces and recorded evidence were retained.';
+    mission.blocker = interruptedBlocker(mission, reason);
+    mission.status = hasPolicyBlocker(mission.blocker) ? 'blocked' : 'interrupted';
+    appendEvent(mission, 'Runtime', reason, mission.blocker);
+    console.error('Could not persist mission execution', mission.id, error);
+    pendingInterruptions.set(mission.id, mission);
+    if (!interruptionTimer) {
+      interruptionTimer = setInterval(flushInterruptions, 1_000);
+      interruptionTimer.unref();
+    }
+  }
+
+  function requirePersisted(id) {
+    if (pendingInterruptions.has(id)) {
+      throw new MissionStorageBusyError('Mission storage is temporarily unavailable');
+    }
+  }
+
+  function start(mission) {
+    // Durably queue the work before registering a controller or starting an agent.
+    phase(mission, 'queued', 'Runtime', 'Request queued');
     const controller = new AbortController();
     active.set(mission.id, controller);
     activeMissions.set(mission.id, mission);
     if (!targetPoll) {
-      targetPoll = setInterval(async () => {
+      targetPoll = setInterval(() => {
         if (checkingTargets) return;
         checkingTargets = true;
-        try { await reconcileActiveTargets(); }
-        finally { checkingTargets = false; }
+        void reconcileActiveTargets().catch(error => {
+          if (!closed && !isDatabaseBusy(error)) console.error('Could not persist target reconciliation', error);
+        }).finally(() => { checkingTargets = false; });
       }, 1_000);
       targetPoll.unref();
     }
-    phase(mission, 'queued', 'Runtime', 'Request queued');
-    void execute(mission, controller);
+    void execute(mission, controller).catch(error => interrupt(mission, error));
   }
-  function enqueue(mission) {
-    queued.delete(mission.id);
-    start(mission);
-  }
+
   function submit(text, id) {
-    if (!nonempty(text) || text.length > 20_000) throw new Error('Enter a request of up to 20,000 characters');
+    if (!nonempty(text) || text.length > 20_000) throw new MissionRequestError('Enter a request of up to 20,000 characters');
+    requirePersisted(id);
     const mission = id ? read(id) : { id: randomUUID(), target: { repository, base }, messages: [], events: [] };
     if (!mission || (id && mission.status !== 'clarification')) {
-      throw new Error('This mission is not awaiting a reply');
+      throw new MissionRequestError('This mission is not awaiting a reply');
     }
     mission.messages.push({ role: 'Human', text: text.trim() });
     // Each submit owns a distinct controller, execution budget, pod, and workspace.
     // Do not serialize implementation or QA behind unrelated active missions.
-    enqueue(mission);
+    start(mission);
     return mission.id;
   }
   function archive(id) {
+    requirePersisted(id);
     const mission = read(id);
     if (!mission || !terminalStatuses.has(mission.status)) {
-      throw new Error('Only terminal missions can be archived');
+      throw new MissionRequestError('Only terminal missions can be archived');
     }
     if (mission.archived !== true) {
       mission.archived = true;
@@ -824,36 +899,41 @@ Return {action, summary}.`, {
     return id;
   }
   function cancel(id) {
-    const mission = read(id);
-    if (!mission || !['queued', 'briefing', 'inspection', 'planning', 'engineering', 'assurance', 'publication', 'ci', 'merge', 'deployment'].includes(mission.status)) {
-      throw new Error('Only queued or active missions can be cancelled');
+    requirePersisted(id);
+    const mission = activeMissions.get(id);
+    if (!mission || !['queued', 'briefing', 'inspection', 'planning', 'engineering', 'implementation', 'assurance', 'publication', 'ci', 'merge', 'deployment'].includes(mission.status)) {
+      throw new MissionRequestError('Only queued or active missions can be cancelled');
     }
-    mission.cancelRequested = true;
-    record(mission, 'Runtime', 'Cancellation requested');
-    const controller = active.get(id);
-    if (controller) controller.abort(new Error('Mission cancelled by request'));
-    if (!controller && mission.status === 'queued' && queued.has(id)) {
-      queued.delete(id);
-      delete mission.cancelRequested;
-      mission.blocker = { during: 'queued', reason: 'Mission cancelled by request' };
-      phase(mission, 'cancelled', 'Runtime', 'Mission cancelled by request', mission.blocker);
-    }
+    const cancellation = { ...mission, cancelRequested: true, events: [...mission.events] };
+    record(cancellation, 'Runtime', 'Cancellation requested');
+    Object.assign(mission, cancellation);
+    active.get(id).abort(new Error('Mission cancelled by request'));
     return id;
   }
   function resume(id) {
+    requirePersisted(id);
     const mission = read(id);
     if (!mission || !['blocked', 'interrupted'].includes(mission.status)) {
-      throw new Error('Only blocked or interrupted missions can be resumed');
+      throw new MissionRequestError('Only blocked or interrupted missions can be resumed');
     }
-    if (mission.blocker?.failure?.kind === 'provider-policy' ||
-        mission.blocker?.investigationFailure?.failure?.kind === 'provider-policy' ||
-        /flagged as potentially violating|usage policy/i.test(mission.blocker?.reason ?? '')) {
-      throw new Error('Provider policy rejection requires review before this mission can continue');
+    if (hasPolicyBlocker(mission.blocker)) {
+      throw new MissionRequestError('Provider policy rejection requires review before this mission can continue');
     }
+    delete mission.cancelRequested;
     mission.resumeRequested = true;
-    record(mission, 'Runtime', 'Resume requested', { maxModelCalls: maxModelCalls ?? null, maxRunMs });
-    enqueue(mission);
+    appendEvent(mission, 'Runtime', 'Resume requested', { maxModelCalls: maxModelCalls ?? null, maxRunMs });
+    start(mission);
     return mission.id;
   }
-  return { list, listVisible, listSummaries, detail, archive, submit, resume, cancel, close: () => { if (targetPoll) clearInterval(targetPoll); db.close(); } };
+  function close() {
+    if (closed) return;
+    closed = true;
+    clearInterval(targetPoll);
+    clearInterval(interruptionTimer);
+    flushInterruptions();
+    for (const controller of active.values()) controller.abort(new Error('Factory closed'));
+    db.close();
+  }
+
+  return { list, listVisible, listSummaries, detail, archive, submit, resume, cancel, close };
 }

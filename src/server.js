@@ -3,21 +3,26 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createAgents } from './agents.js';
-import { createFactory } from './factory.js';
+import { createFactory, isDatabaseBusy, MissionRequestError } from './factory.js';
 import { github } from './github.js';
 
 const page = readFileSync(new URL('./index.html', import.meta.url));
 
+function sendJson(response, status, value, headers) {
+  const body = JSON.stringify(value);
+  response.writeHead(status, {
+    'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...headers
+  }).end(body);
+}
+
 export function web(factory) {
-  return createServer(async (request, response) => {
-    const address = response.socket.localPort;
+  async function handle(request, response) {
+    const address = response.socket?.localPort;
     if (![`127.0.0.1:${address}`, `localhost:${address}`].includes(request.headers.host)) {
       response.writeHead(403).end();
       return;
     }
-    const json = (status, value) => response.writeHead(status, {
-      'Content-Type': 'application/json', 'Cache-Control': 'no-store'
-    }).end(JSON.stringify(value));
+    const json = (status, value) => sendJson(response, status, value);
     if (request.method === 'GET' && request.url === '/') {
       response.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8', 'X-Frame-Options': 'DENY',
@@ -28,24 +33,21 @@ export function web(factory) {
     const detailMatch = /^\/api\/missions\/([^/]+)\/details$/.exec(request.url);
     if (detailMatch) {
       if (request.method !== 'GET') return json(405, { error: 'Method not allowed' });
-      try {
-        const mission = factory.detail ? factory.detail(decodeURIComponent(detailMatch[1])) : factory.list().find(item => item.id === decodeURIComponent(detailMatch[1]));
-        if (!mission) return json(404, { error: 'Mission not found' });
-        const { events = [] } = mission;
-        return json(200, { id: mission.id, events });
-      } catch (error) { return json(400, { error: error.message }); }
+      const id = decodeURIComponent(detailMatch[1]);
+      const mission = factory.detail ? factory.detail(id) : factory.list().find(item => item.id === id);
+      if (!mission) return json(404, { error: 'Mission not found' });
+      const { events = [] } = mission;
+      return json(200, { id: mission.id, events });
     }
     const archiveMatch = /^\/api\/missions\/([^/]+)\/archive$/.exec(request.url);
     if (archiveMatch) {
       if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
-      try { return json(200, { id: factory.archive(decodeURIComponent(archiveMatch[1])) }); }
-      catch (error) { return json(400, { error: error.message }); }
+      return json(200, { id: factory.archive(decodeURIComponent(archiveMatch[1])) });
     }
     const cancelMatch = /^\/api\/missions\/([^/]+)\/cancel$/.exec(request.url);
     if (cancelMatch) {
       if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
-      try { return json(202, { id: factory.cancel(decodeURIComponent(cancelMatch[1])) }); }
-      catch (error) { return json(400, { error: error.message }); }
+      return json(202, { id: factory.cancel(decodeURIComponent(cancelMatch[1])) });
     }
     let missionListUrl;
     try { missionListUrl = new URL(request.url, `http://${request.headers.host}`); }
@@ -68,22 +70,43 @@ export function web(factory) {
         (request.headers.origin && request.headers.origin !== `http://${request.headers.host}`)) {
       return json(415, { error: 'Expected a same-origin JSON request' });
     }
-    try {
-      let size = 0;
-      const chunks = [];
-      for await (const chunk of request) {
-        size += chunk.length;
-        if (size > 128_000) {
-          json(413, { error: 'Request too large' });
-          return;
-        }
-        chunks.push(chunk);
-      }
-      const { text, id, resume } = JSON.parse(Buffer.concat(chunks));
-      json(202, { id: resume === true ? factory.resume(id) : factory.submit(text, id) });
-    } catch (error) {
-      json(400, { error: error.message });
+    let size = 0;
+    const chunks = [];
+    for await (const chunk of request) {
+      size += chunk.length;
+      if (size > 128_000) return json(413, { error: 'Request too large' });
+      chunks.push(chunk);
     }
+    let body;
+    try { body = JSON.parse(Buffer.concat(chunks)); }
+    catch { return json(400, { error: 'Invalid JSON request' }); }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return json(400, { error: 'Expected a JSON request object' });
+    }
+    const { text, id, resume } = body;
+    return json(202, { id: resume === true ? factory.resume(id) : factory.submit(text, id) });
+  }
+
+  return createServer((request, response) => {
+    void handle(request, response).catch(error => {
+      if (response.destroyed) return;
+      if (response.headersSent) {
+        response.destroy();
+        return;
+      }
+      try {
+        if (isDatabaseBusy(error)) {
+          sendJson(response, 503, { error: 'Mission storage is busy. Try again shortly.' }, { 'Retry-After': '1' });
+        } else if (error instanceof MissionRequestError || error instanceof URIError) {
+          sendJson(response, 400, { error: error.message });
+        } else {
+          console.error('Factory request failed', error);
+          sendJson(response, 500, { error: 'Internal server error' });
+        }
+      } catch {
+        response.destroy();
+      }
+    });
   });
 }
 
