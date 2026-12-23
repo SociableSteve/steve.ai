@@ -111,10 +111,24 @@
     });
   }
   bind(request, outcome);
+  function originalRequestText(mission) {
+    const messages = Array.isArray(mission.messages) ? mission.messages : [];
+    const human = messages.find(message => message && typeof message === 'object' &&
+      typeof message.text === 'string' && typeof message.role === 'string' &&
+      message.role.toLowerCase() === 'human');
+    if (human) return human.text;
+    const request = messages.find(message => message && typeof message === 'object' &&
+      typeof message.role === 'string' && ['human', 'user', 'requester'].includes(message.role.toLowerCase()) &&
+      typeof (message.text ?? message.content) === 'string');
+    if (request) return request.text ?? request.content;
+    const content = messages.find(message => message && typeof message === 'object' && typeof message.content === 'string');
+    if (content) return content.content;
+    return messages.find(message => message && typeof message === 'object' && typeof message.text === 'string')?.text ??
+      messages.find(message => typeof message === 'string') ?? '';
+  }
   function missionTitle(mission) {
     const objective = typeof mission.brief?.objective === 'string' ? mission.brief.objective : '';
-    const requestText = mission.messages?.find(message => message.role === 'Human' && typeof message.text === 'string')?.text ??
-      mission.messages?.find(message => typeof message.text === 'string')?.text ?? '';
+    const requestText = originalRequestText(mission);
     const source = objective.trim() || requestText.trim();
     if (!source) return 'Mission';
     // Use the first meaningful sentence/line; keep the underlying content untouched.
@@ -171,8 +185,7 @@
       });
     }
     view.title.textContent = missionTitle(mission);
-    const originalText = mission.messages?.find(message => message.role === 'Human' && typeof message.text === 'string')?.text ??
-      mission.messages?.find(message => typeof message.text === 'string')?.text ?? '';
+    const originalText = originalRequestText(mission);
     view.originalRequest.replaceChildren();
     if (originalText) { add(view.originalRequest, 'h4', 'Original request'); add(view.originalRequest, 'p', originalText); }
     view.missionBrief.replaceChildren();

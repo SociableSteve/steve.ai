@@ -206,3 +206,21 @@ test('concise titles derive from objective or original request while details pre
   render(base('queued'));
   assert.equal(root.children[0].children[0].children[0].textContent, 'Mission');
 });
+
+test('original request is retained for role casing and legacy message shapes', () => {
+  const { root, render } = setup();
+  const request = 'Keep this original request exactly as entered.';
+  for (const messages of [
+    [{ role: 'human', text: request }],
+    [{ role: 'user', text: request }],
+    [{ role: 'Human', content: request }],
+    [{ role: 'user', content: request }],
+    [{ text: request }],
+    [request]
+  ]) {
+    render(base('queued', { messages }));
+    const article = root.children[0];
+    assert.equal(article.children[0].children[0].textContent, request);
+    assert.match(treeText(viewFrom(article).details), new RegExp(request.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')));
+  }
+});
