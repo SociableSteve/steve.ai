@@ -67,7 +67,7 @@ Provide actionable failures and enough persisted context for the responsible age
 
 The Product Owner inspects a configured base or a linked pull request in a read-only checkout. A linked PR is fetched from GitHub's retained PR head ref and checked against the reported head commit. The runtime retrieves bounded failure annotations for GitHub Actions jobs in the configured repository. Agents receive annotations as evidence in PR investigations and CI recovery. Engineering and QA can use optional offline Node.js and Rust toolchains.
 
-For each new human message, the runtime can read up to three distinct configured-repository issues referenced with an issue URL or `#number`. It supplies bounded issue details as evidence and marks failed lookups as unavailable. Issue lookups do not change the repository or start delivery on their own.
+For each reply, the runtime can read up to three distinct configured-repository issues referenced in recent human messages, starting with the latest turn. References can be issue URLs, qualified issue numbers, or `#number`. The runtime supplies bounded issue details as evidence and marks failed lookups as unavailable. Issue lookups do not change the repository or start delivery on their own.
 
 The runtime keeps conversations, mission state, and sequenced mission events in SQLite. Mission Control reads summaries and requests details on demand. Run logs preserve individual model and shell events. Estimated usage is aggregated by run and agent role when token counts and model rates are available.
 

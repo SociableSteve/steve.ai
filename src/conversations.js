@@ -47,8 +47,17 @@ function diagnostics(failure = {}) {
 
 function issueNumbers(message, repository) {
   const numbers = new Set();
-  const reference = /https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/(\d+)\b|(?:^|[\s(])#(\d+)\b/gi;
-  for (const [, repo, linkedNumber, shortNumber] of message.matchAll(reference)) {
+  const reference = /\[[^\]\n]*\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<>"\x60]+|([\w.-]+\/[\w.-]+)#(\d+)\b|(?<![\w/#])#(\d+)\b/gi;
+  const issuePath = /^\/([\w.-]+\/[\w.-]+)\/issues\/(\d+)\/?$/i;
+  for (const [raw, destination, qualifiedRepo, qualifiedNumber, shortNumber] of message.matchAll(reference)) {
+    let repo = qualifiedRepo;
+    let linkedNumber = qualifiedNumber;
+    if (destination || /^https?:\/\//i.test(raw)) {
+      const url = URL.parse((destination ?? raw).replace(/[.,;)\]]+$/, ''));
+      const path = url?.origin === 'https://github.com' && issuePath.exec(url.pathname);
+      if (!path) continue;
+      [, repo, linkedNumber] = path;
+    }
     if (repo && repo.toLowerCase() !== repository.toLowerCase()) continue;
     const number = Number(linkedNumber ?? shortNumber);
     if (Number.isSafeInteger(number) && number > 0) numbers.add(number);
@@ -130,7 +139,8 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     try {
       signal.throwIfAborted();
       if (lookupIssue) {
-        const numbers = issueNumbers(messages.at(-1).text, repository);
+        const numbers = [...new Set(messages.filter(message => message.role === 'Human').reverse()
+          .flatMap(message => issueNumbers(message.text, repository)))].slice(0, 3);
         if (numbers.length) input.issues = await Promise.all(numbers.map(async number => {
           try { return await lookupIssue(number, { signal }); }
           catch {
