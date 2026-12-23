@@ -179,8 +179,9 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
         assert.equal(await git(remote, 'rev-parse', branch), candidate);
         return [{ name: 'test', state: 'SUCCESS' }];
       },
-      async merge(number, candidate) {
+      async merge(number, candidate, expectedBase) {
         calls.push('Merge');
+        assert.equal(expectedBase, target);
         if (stale) throw new Error('Candidate SHA no longer matches PR head');
         await git(remote, 'update-ref', 'refs/heads/main', candidate, target);
         if (lostMergeResponse) {

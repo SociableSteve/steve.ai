@@ -490,11 +490,17 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
 
       requireEvidence();
       async function requireCurrentBase() {
+        if (mission.targetCheckBlocked) {
+          throw new Error('Target branch checks repeatedly failed; delivery is paused until a fresh target check succeeds.');
+        }
         const latest = await git(engineering, 'ls-remote', '--exit-code', remote.remote, `refs/heads/${base}`);
         if (latest.split(/\s/)[0] !== currentBase()) {
           throw new Error('Target branch advanced after verification. Resume to integrate the latest changes.');
         }
       }
+      // Serialize target reconciliation with the delivery critical section. The poller may
+      // observe advances concurrently, but cannot change mission state between this final
+      // check and merge. Recheck after every awaited delivery boundary.
       await requireCurrentBase();
       if (await git(engineering, 'rev-parse', `${mission.candidate}^{tree}`) ===
           await git(engineering, 'rev-parse', `${currentBase()}^{tree}`)) {
@@ -504,16 +510,24 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
       checkTime();
       phase(mission, 'publication', 'Runtime', 'Publishing the independently verified candidate');
       await git(engineering, 'push', '--', remote.remote, `${mission.candidate}:refs/heads/${mission.branch}`);
+      checkTime();
+      await requireCurrentBase();
       mission.pr = await remote.publish(mission);
+      checkTime();
+      await requireCurrentBase();
       phase(mission, 'ci', 'Runtime', 'Waiting for GitHub CI', { url: mission.pr.url });
       const checks = await remote.waitForChecks(mission.pr.number, mission.branch, mission.candidate);
       record(mission, 'Runtime', 'GitHub CI passed', checks);
       requireEvidence();
       checkTime();
       await requireCurrentBase();
+      checkTime();
       mission.mergePending = true;
       phase(mission, 'merge', 'Runtime', 'Merging the verified PR');
-      mission.mergeCommit = await remote.merge(mission.pr.number, mission.candidate);
+      // The merge API receives a base-head precondition; remote implementations must reject
+      // if the approved base changed. A local check alone cannot close the network race.
+      mission.mergeCommit = await remote.merge(mission.pr.number, mission.candidate, currentBase());
+      checkTime();
       delete mission.mergePending;
       await finishDelivery();
     } catch (error) {
@@ -583,6 +597,8 @@ Return {action, summary}.`, {
   let busy = false;
   const active = new Map();
   let targetPoll;
+  const targetCheckFailures = new Map();
+  const maxTargetCheckFailures = 3;
 
   async function reconcileActiveTargets() {
     // Only probe missions currently executing. Delivery itself keeps its stricter last-moment
@@ -596,6 +612,11 @@ Return {action, summary}.`, {
         const latest = await run('git', ['ls-remote', '--exit-code', remote.remote, `refs/heads/${base}`], {
           env: cleanGitEnv, timeout: 15_000
         });
+        targetCheckFailures.delete(id);
+        if (mission.targetCheckBlocked) {
+          mission.targetCheckBlocked = false;
+          save(mission);
+        }
         const revision = latest.split(/\s/)[0];
         if (!/^[0-9a-f]{40,64}$/i.test(revision) || revision === (mission.integratedBase ?? mission.original)) continue;
         if (!mission.targetAdvance || mission.targetAdvance.revision !== revision) {
@@ -610,7 +631,16 @@ Return {action, summary}.`, {
           controller.abort(new Error('Target branch advanced during delivery; integration and independent verification required'));
         }
       } catch (error) {
-        if (error.name !== 'AbortError') record(mission, 'Runtime', 'Target advance check failed', { reason: error.message });
+        if (error.name !== 'AbortError') {
+          const failures = (targetCheckFailures.get(id) ?? 0) + 1;
+          targetCheckFailures.set(id, failures);
+          record(mission, 'Runtime', 'Target advance check failed', { reason: error.message, consecutiveFailures: failures });
+          if (failures >= maxTargetCheckFailures) {
+            mission.targetCheckBlocked = true;
+            save(mission);
+            controller.abort(new Error('Target branch could not be checked repeatedly; delivery paused for safe reconciliation'));
+          }
+        }
       }
     }
   }

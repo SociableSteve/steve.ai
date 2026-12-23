@@ -46,8 +46,15 @@ export function github({ repository, base, checks, deploymentEnvironment,
       } while (Date.now() < deadline);
       throw new Error(`Timed out waiting for CI checks: ${checks.join(', ')}`);
     },
-    async merge(number, candidate) {
-      // Direct, SHA-conditional merge. GitHub enforces protected-branch requirements.
+    async merge(number, candidate, expectedBase) {
+      // Check the target immediately before merge and use GitHub's head-SHA precondition.
+      // This narrows the remote race; GitHub's PR merge operation then applies branch rules.
+      if (expectedBase) {
+        const current = JSON.parse(await api(`git/ref/heads/${encodeURIComponent(base)}`));
+        if (current.object?.sha !== expectedBase) {
+          throw new Error('Target branch advanced before merge; integrate and verify again.');
+        }
+      }
       const merged = JSON.parse(await gh([
         'api', '--method', 'PUT', `repos/${repository}/pulls/${number}/merge`,
         '-f', `sha=${candidate}`, '-f', 'merge_method=squash'
