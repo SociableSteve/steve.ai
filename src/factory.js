@@ -38,10 +38,11 @@ async function cloneBranch(signal, directory, workspace, remote, base) {
 }
 
 export function createFactory({ data, repository, base, agent, remote,
-  maxModelCalls, maxRunMs = 30 * 60_000, recoverOnStartup = true,
+  maxModelCalls, maxRunMs = 30 * 60_000, maxConcurrentMissions = Infinity, recoverOnStartup = true,
   model = defaultModel, models = {}, escalationModels = [], prices }) {
   if ((maxModelCalls !== undefined && (!Number.isSafeInteger(maxModelCalls) || maxModelCalls < 1)) ||
-      !Number.isSafeInteger(maxRunMs) || maxRunMs < 1 || maxRunMs > 2_147_483_647) {
+      !Number.isSafeInteger(maxRunMs) || maxRunMs < 1 || maxRunMs > 2_147_483_647 ||
+      (maxConcurrentMissions !== Infinity && (!Number.isSafeInteger(maxConcurrentMissions) || maxConcurrentMissions < 1))) {
     throw new Error('Invalid mission resource limits');
   }
   mkdirSync(data, { recursive: true, mode: 0o700 });
@@ -75,6 +76,8 @@ An API policy or unclassified rejection always requires review and is never a re
     return { model: configured };
   }
   const interrupted = [];
+  const queuedAtStartup = [];
+  let queueOrder = Date.now();
   const stopping = Object.assign(new Error('The factory stopped before this mission finished.'), { code: 'FACTORY_STOPPING' });
   let closing = false;
   const { list, read, save } = store;
@@ -140,12 +143,17 @@ An API policy or unclassified rejection always requires review and is never a re
       phase(mission, 'cancelled', 'Runtime', mission.blocker.reason, mission.blocker);
       continue;
     }
+    const sameTarget = mission.target?.repository === repository && mission.target?.base === base;
+    if (mission.status === 'queued' && Number.isSafeInteger(mission.queueOrder) && sameTarget) {
+      queuedAtStartup.push(mission);
+      queueOrder = Math.max(queueOrder, mission.queueOrder ?? 0);
+      continue;
+    }
     delete mission.cancelRequested;
     const reason = 'Execution interrupted. Workspaces and recorded evidence were retained.';
     if (!mission.resumeRequested || !mission.blocker) mission.blocker = { during: mission.status, reason };
     phase(mission, 'interrupted', 'Runtime', reason, mission.blocker);
-    if (recoverOnStartup && !mission.recoveredOnStartup &&
-        mission.target?.repository === repository && mission.target?.base === base) interrupted.push(mission);
+    if (recoverOnStartup && !mission.recoveredOnStartup && sameTarget) interrupted.push(mission);
   }
 
   async function execute(mission, controller, runState) {
@@ -947,6 +955,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         activeMissions.delete(mission.id);
         targetCheckFailures.delete(mission.id);
         if (!active.size) stopTargetPoll();
+        startNextMission();
       }
     }
   }
@@ -955,6 +964,13 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
   const active = new Map();
   const activeMissions = new Map();
   const runners = new Map();
+  const waitingMissions = new Map();
+  function startNextMission() {
+    if (closing || active.size >= maxConcurrentMissions || !waitingMissions.size) return;
+    const mission = waitingMissions.values().next().value;
+    waitingMissions.delete(mission.id);
+    start(mission);
+  }
   let checkingTargets = false;
   // Shared target publication is serialized; implementation, QA and reconciliation remain per-mission.
   let publicationLock = Promise.resolve();
@@ -1042,6 +1058,15 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       phase(mission, 'cancelled', 'Runtime', 'Mission cancelled by request', mission.blocker);
       return;
     }
+    if (active.size >= maxConcurrentMissions) {
+      if (mission.queueOrder === undefined) {
+        mission.queueOrder = queueOrder = Math.max(Date.now(), queueOrder + 1);
+        phase(mission, 'queued', 'Runtime', 'Waiting for an available delivery slot');
+      }
+      waitingMissions.set(mission.id, mission);
+      return;
+    }
+    delete mission.queueOrder;
     const controller = new AbortController();
     active.set(mission.id, controller);
     activeMissions.set(mission.id, mission);
@@ -1057,7 +1082,9 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     if (!alreadyQueued) phase(mission, 'queued', 'Runtime', 'Request queued');
     const runner = execute(mission, controller);
     runners.set(mission.id, runner);
-    const removeRunner = () => runners.delete(mission.id);
+    const removeRunner = () => {
+      if (runners.get(mission.id) === runner) runners.delete(mission.id);
+    };
     void runner.then(removeRunner, error => {
       removeRunner();
       console.error(`Mission ${mission.id} could not persist its runtime state: ${error.message}`);
@@ -1089,10 +1116,17 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     return id;
   }
   function cancel(id) {
-    const mission = activeMissions.get(id);
-    const controller = active.get(id);
+    const waiting = waitingMissions.get(id);
+    const mission = waiting ?? activeMissions.get(id);
     if (!mission || idleStatuses.has(mission.status)) throw new Error('Only queued or active missions can be cancelled');
     if (mission.mergePending || mission.mergeCommit) throw new Error('GitHub merge has started and cannot be cancelled');
+    if (waiting) {
+      waitingMissions.delete(id);
+      delete waiting.queueOrder;
+      phase(waiting, 'cancelled', 'Runtime', 'Mission cancelled by request');
+      return id;
+    }
+    const controller = active.get(id);
     if (!mission.cancelRequested) {
       mission.cancelRequested = true;
       record(mission, 'Runtime', 'Cancellation requested');
@@ -1175,7 +1209,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       start(mission);
     }
   });
-  if (interrupted.length) queueMicrotask(() => {
+  if (interrupted.length || queuedAtStartup.length) queueMicrotask(() => {
     if (closing) return;
     for (const mission of interrupted) {
       if (active.has(mission.id)) continue;
@@ -1184,6 +1218,8 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       record(mission, 'Runtime', 'Resuming preserved mission after restart');
       start(mission);
     }
+    const queuedOrder = mission => mission.queueOrder ?? (Date.parse(mission.createdAt) || 0);
+    for (const mission of queuedAtStartup.sort((left, right) => queuedOrder(left) - queuedOrder(right))) start(mission);
   });
   let shutdownTask;
   function shutdown() {

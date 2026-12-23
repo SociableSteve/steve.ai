@@ -22,6 +22,8 @@ Mission Control can search the visible mission list and filter it by delivery st
 
 Mission retrospectives can search event messages and evidence or filter by agent role. The downloadable log contains every recorded event.
 
+Provider failures in conversations and missions show the available HTTP status, provider code, request ID, timestamp, model and rejected parameter. Policy rejections that require review remain blocked and retain the diagnostic information.
+
 ## Product and mission scope
 
 A running factory is configured for one GitHub repository and base branch. Its Product Owner and delivery pods work against that target. Existing conversations and missions retain their original target in the run history.

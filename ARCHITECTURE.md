@@ -79,6 +79,8 @@ The PO may commission several pods without waiting for existing missions to fini
 
 An explicit direction in a conversation can resume a recoverable mission linked there. The runtime verifies the mission's current status and connection to that conversation, then saves the reply and queued resume together. The Mission Owner receives the operator's direction along with the retained checkout and original brief. A provider rejection requiring review stays blocked.
 
+When an operator configures a concurrency limit, work beyond the available delivery slots is stored as queued and admitted in order as slots free up. Waiting work does not consume an active run budget, persists across restarts, and can be cancelled before it starts.
+
 The PO owns the final delivery decision, with the runtime carrying out authorised GitHub and existing deployment operations. Review findings must be evaluated against mission intent and evidence rather than followed blindly.
 
 ## Repository guidance
