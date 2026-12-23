@@ -49,3 +49,23 @@ test('a rejected model request records actionable details without the API key', 
     }
   }]);
 });
+
+
+test('tool-enabled agents continue without a configured turn cap', async (t) => {
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    requests++;
+    if (requests < 23) return Response.json({ choices: [{ message: {
+      content: null, tool_calls: [{ id: `call-${requests}`, function: {
+        name: 'shell', arguments: '{"command":"true"}'
+      } }]
+    } }] });
+    return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
+  });
+  const agent = createAgents({ apiKey: 'test-key', model: 'test-model', endpoint: 'http://model.test' });
+  const result = await agent('Engineering', 'Work on the mission.', {}, {
+    directory: '/unused', record() {}, beforeModel() {}
+  });
+  assert.deepEqual(result, { ok: true });
+  assert.equal(requests, 23);
+});

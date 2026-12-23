@@ -16,8 +16,8 @@ const git = (directory, ...args) => run('git', [
 ], { cwd: directory, env: cleanGitEnv });
 
 export function createFactory({ data, repository, base, agent, remote,
-  maxModelCalls = 100, maxRunMs = 30 * 60_000 }) {
-  if (!Number.isSafeInteger(maxModelCalls) || maxModelCalls < 1 ||
+  maxModelCalls, maxRunMs = 30 * 60_000 }) {
+  if ((maxModelCalls !== undefined && (!Number.isSafeInteger(maxModelCalls) || maxModelCalls < 1)) ||
       !Number.isSafeInteger(maxRunMs) || maxRunMs < 1 || maxRunMs > 2_147_483_647) {
     throw new Error('Invalid mission resource limits');
   }
@@ -62,7 +62,7 @@ export function createFactory({ data, repository, base, agent, remote,
     }
     function beforeModel() {
       checkTime();
-      if (modelCalls >= maxModelCalls) throw new Error('Mission model call limit reached');
+      if (maxModelCalls !== undefined && modelCalls >= maxModelCalls) throw new Error('Mission model call limit reached');
       modelCalls++;
     }
     async function ask(role, instructions, input, directory, readOnly) {
@@ -245,7 +245,8 @@ target integration conflict must be reviewed by Engineering before it can become
 Return {action, summary} with the reason and concrete guidance for any follow-up.`, {
           brief, implementation, assurance: mission.assurance, assessmentFailure, productGuidance,
           previousAction, history, recovery, resources: {
-            modelCallsRemaining: maxModelCalls - modelCalls,
+            modelCallsRemaining: maxModelCalls === undefined ? null : maxModelCalls - modelCalls,
+            modelCallsUsed: modelCalls,
             secondsRemaining: Math.max(0, Math.floor((deadline - performance.now()) / 1000))
           }
         });
@@ -487,7 +488,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
       throw new Error('Only blocked or interrupted missions can be resumed');
     }
     mission.resumeRequested = true;
-    record(mission, 'Runtime', 'Resume requested', { maxModelCalls, maxRunMs });
+    record(mission, 'Runtime', 'Resume requested', { maxModelCalls: maxModelCalls ?? null, maxRunMs });
     enqueue(mission);
     return mission.id;
   }

@@ -57,15 +57,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const base = env.FACTORY_BASE || 'main';
   const model = env.FACTORY_MODEL || 'gpt-6-luna';
   const checks = (env.FACTORY_CHECKS || '').split(',').map(item => item.trim()).filter(Boolean);
-  const maxModelCalls = Number(env.FACTORY_MISSION_MODEL_CALLS ?? 100);
+  const maxModelCalls = env.FACTORY_MISSION_MODEL_CALLS === undefined ? undefined : Number(env.FACTORY_MISSION_MODEL_CALLS);
   const maxRunMs = Number(env.FACTORY_MISSION_RUN_SECONDS ?? 1800) * 1000;
-  const maxTurns = Number(env.FACTORY_AGENT_TURNS ?? 20);
+  const maxTurns = env.FACTORY_AGENT_TURNS === undefined ? Infinity : Number(env.FACTORY_AGENT_TURNS);
   const maxCompletionTokens = Number(env.FACTORY_COMPLETION_TOKENS ?? 4000);
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository ?? '') || repository.split('/').some(part =>
     ['.', '..'].includes(part)) || !/^[\w][\w./-]*$/.test(base) || !checks.length ||
     !env.OPENAI_API_KEY ||
-    ![maxTurns, maxCompletionTokens].every(value => Number.isSafeInteger(value) && value > 0)) {
-    throw new Error('Set FACTORY_REPOSITORY (owner/repo), FACTORY_CHECKS (comma-separated names) and OPENAI_API_KEY. Agent limits must be positive integers.');
+    ![maxTurns, maxCompletionTokens].every(value => Number.isSafeInteger(value) && value > 0) ||
+    (maxModelCalls !== undefined && (!Number.isSafeInteger(maxModelCalls) || maxModelCalls < 1))) {
+    throw new Error('Set FACTORY_REPOSITORY (owner/repo), FACTORY_CHECKS (comma-separated names) and OPENAI_API_KEY. Configured resource limits must be positive integers.');
   }
   const agent = createAgents({
     apiKey: env.OPENAI_API_KEY, model, maxTurns, maxCompletionTokens,
