@@ -832,6 +832,31 @@ test('archive is limited to terminal missions and preserves the complete mission
   assert.deepEqual(restarted.listVisible(true).find(mission => mission.id === id), archived);
 });
 
+test('active summary projection excludes nested and unknown execution payloads, including legacy list fallback', async t => {
+  const payload = {
+    id: 'leak-test', status: 'engineering', brief: { objective: 'Compact' },
+    events: [{ evidence: { usage: { tokens: 99 }, nested: { executionEvidence: 'secret' } } }],
+    resourceUsage: { cpu: 3 }, modelUsage: { completion_tokens: 7 },
+    arbitraryFutureField: { nested: [{ evidence: 'secret', resourceUsage: 'secret', executionHistory: 'secret' }] },
+    candidate: { evidence: 'not a summary field' }, assurance: { evidence: 'not a summary field' }
+  };
+  const summaryFactory = { listSummaries: () => [payload] };
+  const server = web(summaryFactory).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const result = await (await fetch(`http://127.0.0.1:${server.address().port}/api/missions`)).json();
+    assert.deepEqual(result, [{ id: 'leak-test', status: 'engineering', brief: { objective: 'Compact' } }]);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+
+  const legacy = { list: () => [payload] };
+  const fallback = web(legacy).listen(0, '127.0.0.1');
+  await once(fallback, 'listening');
+  try {
+    const result = await (await fetch(`http://127.0.0.1:${fallback.address().port}/api/missions`)).json();
+    assert.deepEqual(result, [{ id: 'leak-test', status: 'engineering', brief: { objective: 'Compact' } }]);
+  } finally { await new Promise(resolve => fallback.close(resolve)); }
+});
+
 test('mission listing exposes compact summaries and scoped detail API retains evidence', async t => {
   const { factory, url } = await fixture(t, { unchanged: true });
   const id = factory.submit('Please set the answer.');
@@ -842,10 +867,8 @@ test('mission listing exposes compact summaries and scoped detail API retains ev
   assert.ok(summaries.some(item => item.id === id && item.status));
   for (const summary of summaries) {
     assert.equal(Object.hasOwn(summary, 'events'), false);
-    for (const field of ['resourceUsage', 'modelUsage', 'executionHistory', 'implementation']) assert.equal(Object.hasOwn(summary, field), false);
-    assert.ok(!JSON.stringify(summary).includes('executionId'));
-    assert.ok(!JSON.stringify(summary).includes('usage'));
-    assert.ok(!JSON.stringify(summary).includes('evidence\":'));
+    const serialized = JSON.stringify(summary);
+    for (const token of ['resourceUsage', 'modelUsage', 'executionHistory', 'implementation', 'executionId', 'usage', 'evidence']) assert.equal(serialized.includes(token), false);
   }
   assert.ok(summaries.find(item => item.id === id).currentActivity);
   const detailResponse = await fetch(`${url}/api/missions/${encodeURIComponent(id)}/details`);

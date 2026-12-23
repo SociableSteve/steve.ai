@@ -53,7 +53,15 @@ export function web(factory) {
     if (missionListUrl.pathname !== '/api/missions') return json(404, { error: 'Not found' });
     if (request.method === 'GET') {
       const archived = missionListUrl.searchParams.get('archived') === 'true';
-      return json(200, factory.listSummaries ? factory.listSummaries(archived) : (factory.listVisible ? factory.listVisible(archived) : factory.list().filter(mission => (mission.archived === true) === archived)).map(({ events, ...mission }) => mission));
+      const missions = factory.listSummaries ? factory.listSummaries(archived) :
+        (factory.listVisible ? factory.listVisible(archived) : factory.list().filter(mission => (mission.archived === true) === archived));
+      // Legacy factory implementations still receive the same strict allow-list projection.
+      return json(200, missions.map(mission => ({
+        id: mission.id, createdAt: mission.createdAt, updatedAt: mission.updatedAt, status: mission.status,
+        archived: mission.archived, brief: mission.brief, answer: mission.answer, outcome: mission.outcome,
+        blocker: mission.blocker, currentActivity: mission.currentActivity, progress: mission.progress,
+        resumeCount: mission.resumeCount, target: mission.target
+      })));
     }
     if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
     if (request.headers['content-type'] !== 'application/json' ||

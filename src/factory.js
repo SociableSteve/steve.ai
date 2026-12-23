@@ -31,10 +31,19 @@ export function createFactory({ data, repository, base, agent, remote,
   const list = () => all.all().map(row => JSON.parse(row.body));
   const terminalStatuses = new Set(['blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled']);
   const listVisible = (archived = false) => list().filter(mission => archived ? mission.archived === true : mission.archived !== true);
+  // Explicit projection keeps future mission fields from accidentally exposing execution payloads.
+  const summaryFields = [
+    'id', 'createdAt', 'updatedAt', 'status', 'archived', 'brief', 'answer', 'outcome',
+    'blocker', 'currentActivity', 'progress', 'resumeCount', 'target'
+  ];
   const summary = mission => {
-    const { events, implementation, executionHistory, resourceUsage, modelUsage, ...fields } = mission;
-    const activity = events?.findLast(event => event.message && !['Model response', 'Reported delivery outcome', 'Recorded product guidance'].includes(event.message));
-    return { ...fields, ...(activity && { currentActivity: activity.message }) };
+    const projected = {};
+    for (const field of summaryFields) {
+      if (Object.hasOwn(mission, field)) projected[field] = mission[field];
+    }
+    const activity = mission.events?.findLast(event => event.message && !['Model response', 'Reported delivery outcome', 'Recorded product guidance'].includes(event.message));
+    if (activity) projected.currentActivity = activity.message;
+    return projected;
   };
   const listSummaries = (archived = false) => listVisible(archived).map(summary);
   const detail = id => read(id);
