@@ -459,9 +459,48 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
       const reason = cancelled || signal.reason?.message === 'Mission cancelled by request'
         ? 'Mission cancelled by request'
         : signal.aborted ? 'Mission execution time limit reached' : error.message;
-      mission.blocker = { during: mission.status, reason };
+      const during = mission.status;
+      mission.blocker = { during, reason };
       const wasCancelled = cancelled || signal.reason?.message === 'Mission cancelled by request';
-      phase(mission, wasCancelled ? 'cancelled' : 'blocked', 'Runtime', reason, mission.blocker);
+      if (wasCancelled) {
+        phase(mission, 'cancelled', 'Runtime', reason, mission.blocker);
+      } else {
+        phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
+        // Preserve the established resume mechanism, but first give the Mission Owner the
+        // available failure context so the handoff is informed rather than automatic.
+        const canInvestigate = during !== 'evaluation' && mission.brief && mission.plan &&
+          !signal.aborted && maxModelCalls === undefined;
+        if (canInvestigate) {
+          try {
+            const investigation = await agent('Mission Owner', `Investigate this execution failure before any human handoff.
+Use the failure stage, cause, existing evidence, and preserved work to determine whether meaningful
+autonomous progress remains. Do not discard or restart completed work. Recommend exactly one action:
+"retry" when the failed operation is transient and safe to repeat, "engineering" to adjust or continue
+from the preserved candidate, "assurance" to continue independent review, or "blocked" only when no
+viable autonomous path remains. Include a concrete reason and guidance.
+Return {action, summary}.`, {
+              brief: mission.brief, plan: mission.plan, blocker: mission.blocker,
+              implementation: mission.events.findLast(event => event.message === 'Candidate captured')?.evidence,
+              assurance: mission.assurance, acceptance: mission.acceptance, candidate: mission.candidate,
+              completedWork: mission.events.filter(event => ['Candidate captured',
+                'Independent assessment recorded', 'Integrated current target branch',
+                'Checkpointed unfinished work before target integration'].includes(event.message))
+            }, { record: (message, evidence) => record(mission, 'Mission Owner', message, evidence) });
+            if (['retry', 'engineering', 'assurance', 'blocked'].includes(investigation?.action) &&
+                nonempty(investigation.summary)) {
+              record(mission, 'Mission Owner', 'Investigated execution failure', investigation);
+            } else {
+              record(mission, 'Mission Owner', 'Failure investigation produced no viable decision', {
+                action: 'blocked', summary: 'Mission Owner returned an incomplete recovery decision.'
+              });
+            }
+          } catch (investigationError) {
+            record(mission, 'Mission Owner', 'Failure investigation could not complete', {
+              reason: investigationError.message, blocker: mission.blocker
+            });
+          }
+        }
+      }
     } finally {
       clearTimeout(deadlineTimer);
       active.delete(mission.id);
