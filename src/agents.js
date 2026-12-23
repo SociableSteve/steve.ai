@@ -7,8 +7,9 @@ const browserInstructions = `For browser verification, use headless Chromium thr
 In a Node script, load require('/opt/factory/playwright').chromium and call chromium.launch().
 Each shell tool call runs a separate isolated process/environment and has its own loopback
 network. Filesystem edits in /work persist between calls during this mission, but processes,
-servers, and loopback connections do not. Each call receives a fresh, empty /tmp which is
-removed with that call's environment; do not use it to keep scripts between calls. For iterative
+servers, and loopback connections do not. /tmp is mounted as a temporary filesystem inside each call; its contents are not part of the
+shared checkout and must not be relied on to survive between calls. The tool does not promise a
+cross-call /tmp lifetime or cleanup point, so do not use it to keep scripts between calls. For iterative
 checks, save a reusable script in the mission checkout (for example, verification/agent-browser.cjs)
 and invoke it from each call. Start the app and run the browser checks in the same shell call,
 using a loopback URL; close the browser and server when done. Decide whether browser coverage
@@ -18,7 +19,7 @@ const shell = {
   type: 'function',
   function: {
     name: 'shell',
-    description: 'Run a command in a fresh isolated process under /work. Filesystem edits under /work persist across calls; processes and loopback networks do not. /tmp is fresh for each call and is not for preserving files. Save reusable browser test scripts in the mission checkout and run them in the same call as the app/server.',
+    description: 'Run a command in a fresh isolated process under /work. Filesystem edits under /work persist across calls; processes and loopback networks do not. /tmp is a per-call temporary mount; cross-call persistence or cleanup is not guaranteed. Save reusable browser test scripts in the mission checkout and run them in the same call as the app/server.',
     parameters: {
       type: 'object',
       properties: { command: { type: 'string' } },
