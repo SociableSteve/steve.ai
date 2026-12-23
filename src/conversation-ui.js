@@ -156,12 +156,14 @@
     }
     for (const mission of thread?.missions ?? []) {
       const label = mission.status === 'awaiting-review' ? 'Awaiting review' : mission.status;
-      for (const { link, badge, question } of missionRefs.get(mission.id) ?? []) {
+      const references = missionRefs.get(mission.id) ?? [];
+      for (const { link, badge, question } of references) {
         if (mission.objective && mission.objective !== link.textContent) link.textContent = mission.objective;
         if (label !== badge.textContent) badge.textContent = label;
         badge.dataset.status = mission.status;
-        question.textContent = mission.productQuestion ?? '';
-        question.hidden = !mission.productQuestion;
+        const visibleQuestion = question === references.at(-1).question ? mission.productQuestion : undefined;
+        question.textContent = visibleQuestion ?? '';
+        question.hidden = !visibleQuestion;
       }
     }
     if (nearBottom) content.scrollTop = content.scrollHeight;

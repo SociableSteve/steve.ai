@@ -3,6 +3,7 @@ import { marked } from 'marked';
 import { repositoryGuidanceInstructions } from './repository-guidance.js';
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
+const pendingQuestion = mission => mission.status === 'clarification' && !mission.archived && mission.productQuestion;
 
 export function validBrief(brief) {
   return text(brief?.objective) && ['requirements', 'acceptance', 'constraints', 'assumptions']
@@ -44,7 +45,7 @@ function validate(decision, missions, canInspect = false) {
   if (decision?.action === 'answer' && text(decision.text) &&
       missions.some(mission => mission.id === decision.missionId && mission.productQuestion)) return;
   if (decision?.action === 'commission' && text(decision.text) && validBrief(decision.brief)) return;
-  return 'Return a valid reply, complete commission, authorized resume, or repository inspection request if available';
+  return 'Return a valid reply, complete commission, authorized resume, product answer, or repository inspection request if available';
 }
 
 function reviewRequired(failure) {
@@ -158,14 +159,15 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const mentioned = available.filter(mission => mission.brief?.objective?.length >= 8 &&
       request.includes(mission.brief.objective.toLowerCase()));
     const recent = available.slice(0, 6);
-    const linked = [...new Set([...referenced, ...recent, ...mentioned, ...available.filter(canResumeMission), ...available])]
+    const linked = [...new Set([...referenced, ...available.filter(pendingQuestion), ...recent, ...mentioned,
+      ...available.filter(canResumeMission), ...available])]
       .slice(0, 12);
     const missions = linked.map(mission => {
-      const { id, status, brief, blocker, outcome, pr, productQuestion } = mission;
+      const { id, status, brief, blocker, outcome, pr } = mission;
       const canResume = canResumeMission(mission);
       return { id, status, objective: brief?.objective, blocker: blocker?.reason, outcome: outcome?.summary,
         canResume, ...(canResume && { brief }), ...(pr?.number && { pr: { number: pr.number, url: pr.url } }),
-        productQuestion: status === 'clarification' && !mission.archived ? productQuestion : undefined };
+        productQuestion: pendingQuestion(mission) || undefined };
     });
     const input = { repository, base, messages, missions };
     let reply;
@@ -227,7 +229,9 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       delete complete.error;
       if (decision.action === 'commission') commission(complete, reply, decision.brief, turnEvents);
       else if (decision.action === 'resume') resumeMission(complete, reply, decision.missionId, turnEvents);
-      else if (decision.action === 'answer') answerMission(complete, reply, decision.missionId, turnEvents);
+      else if (decision.action === 'answer') {
+        answerMission(complete, reply, linked.find(mission => mission.id === decision.missionId), turnEvents);
+      }
       else store.saveConversation(complete);
     } catch (error) {
       const observed = turnEvents.findLast(event => event.evidence?.kind === error.failure?.kind &&

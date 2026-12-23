@@ -351,7 +351,8 @@ test('the Product Owner can resume an older linked mission explicitly requested 
 
 test('a material product question can be answered from the linked conversation', async t => {
   const question = 'Should users keep filters after switching reports?';
-  const answer = 'Yes, keep the filters when switching reports.';
+  const answer = 'Yes.';
+  const decision = { question, guidance: answer };
   let engineeringCalls = 0;
   let qaCalls = 0;
   const f = await fixture(t, async (role, instructions, input, { beforeModel }) => {
@@ -365,7 +366,10 @@ test('a material product question can be answered from the linked conversation',
       return { action: 'commission', text: 'I’ve commissioned the filter mission.', brief };
     }
     if (role === 'Mission Owner') {
-      if (input.productGuidance === answer) return { action: 'ready', summary: 'The confirmed filter behavior is verified' };
+      if (input.productDecision) {
+        assert.deepEqual(input.productDecision, decision);
+        return { action: 'ready', summary: 'The confirmed filter behavior is verified' };
+      }
       if (input.previousAction) return { action: 'product', summary: 'Confirm whether filters are shared across reports.' };
       return { engineering: 'Check current behavior', assurance: 'Verify filters' };
     }
@@ -374,10 +378,11 @@ test('a material product question can be answered from the linked conversation',
       return { summary: 'The current behavior preserves filters', verification: 'Read README', gaps: [] };
     }
     if (role === 'QA') {
-      if (++qaCalls === 2) assert.equal(input.productGuidance, answer);
+      if (++qaCalls === 2) assert.deepEqual(input.productDecision, decision);
       return { passed: true, findings: 'Filters stay selected', verification: 'Read README', gaps: [] };
     }
     if (instructions.includes('Advise the Mission Owner')) return { question };
+    assert.deepEqual(input.productDecision, decision);
     return { accepted: true, reason: 'The original brief matches the product decision' };
   });
   const thread = await f.create();
@@ -385,12 +390,18 @@ test('a material product question can be answered from the linked conversation',
   const needsAnswer = await until(() => f.detail(thread.id), item => item.missions[0]?.status === 'clarification');
   const mission = needsAnswer.missions[0];
   assert.equal(mission.productQuestion, question);
+  const store = missionStore(f.data);
+  for (let n = 0; n < 13; n++) {
+    store.save({ id: `completed-${n}`, conversationId: thread.id, target: thread.target, status: 'satisfied', brief });
+  }
+  store.close();
   await f.send(thread.id, answer);
-  const complete = await until(() => f.detail(thread.id), item => item.status === 'failed' || item.missions[0]?.status === 'satisfied');
+  const complete = await until(() => f.detail(thread.id), item => item.status === 'failed' ||
+    item.missions.find(item => item.id === mission.id)?.status === 'satisfied');
   assert.equal(complete.status, 'ready', complete.error?.message);
-  assert.deepEqual(complete.missions.map(item => item.id), [mission.id]);
+  assert.equal(complete.missions.length, 14);
   assert.equal(complete.messages.at(-1).missionId, mission.id);
-  assert.equal(complete.missions[0].productQuestion, undefined);
+  assert.equal(complete.missions.find(item => item.id === mission.id).productQuestion, undefined);
   assert.equal(engineeringCalls, 1);
   assert.equal(qaCalls, 2);
 });
