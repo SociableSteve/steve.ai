@@ -141,6 +141,22 @@ test('active pod overview presents activity, assigned roles, issues, and exclude
   const unscopedText = treeText(overview.children[0]);
   assert.match(unscopedText, /Current activity: Waiting for GitHub CI/);
   assert.match(unscopedText, /Unresolved QA findings: None reported/);
+  missions = [base('engineering', { id: 'resolved-findings', brief: { objective: 'Reconcile QA results' },
+    assurance: { passed: true, findings: [] }, events: [
+      { role: 'QA', message: 'Independent QA reported material verification gaps', evidence: { findings: ['Old issue'] } },
+      { role: 'Engineering', message: 'Fixed old issue' },
+      { role: 'QA', message: 'Independent assessment recorded', evidence: { passed: true, findings: [] } }
+    ] })];
+  await vm.runInContext('refresh()', context);
+  assert.match(treeText(overview.children[0]), /Unresolved QA findings: None reported/);
+  assert.doesNotMatch(treeText(overview.children[0]), /Old issue/);
+  missions = [base('engineering', { id: 'new-findings', brief: { objective: 'Keep current finding' }, events: [
+    { role: 'QA', message: 'Independent assessment recorded', evidence: { passed: false, findings: ['Earlier issue'] } },
+    { role: 'QA', message: 'Independent QA reported material verification gaps', evidence: { passed: false, findings: ['Current issue'] } }
+  ] })];
+  await vm.runInContext('refresh()', context);
+  assert.match(treeText(overview.children[0]), /Unresolved QA findings: Current issue/);
+  assert.doesNotMatch(treeText(overview.children[0]), /Earlier issue/);
   missions = [base('blocked', { id: 'ci-blocked', brief: { objective: 'Verify candidate' }, candidate: 'abc',
     blocker: { during: 'ci', reason: 'CI did not complete' }, assurance: { passed: false } })];
   await vm.runInContext('refresh()', context);

@@ -344,6 +344,21 @@
     add(section, 'p', 'Usage is reported in model tokens. Missing or partial metrics are shown as unavailable.');
   }
   function renderActivePods(state) {
+    function normalizedFindings(value) {
+      if (value == null) return [];
+      return (Array.isArray(value) ? value : [value]).map(finding =>
+        typeof finding === 'string' ? finding : finding?.id ?? finding?.finding ?? finding?.text ?? finding?.description
+      ).filter(finding => typeof finding === 'string' && finding.length);
+    }
+    function unresolvedFindings(events, assurance) {
+      // QA assessment events are snapshots of the current findings; a later
+      // assessment supersedes the earlier set, including when it reports none.
+      const assessments = events.filter(event => event.role === 'QA' &&
+        ['Independent assessment recorded', 'Independent QA reported material verification gaps'].includes(event.message));
+      const latest = assessments.at(-1);
+      if (latest) return normalizedFindings(latest.evidence?.findings);
+      return normalizedFindings(assurance?.findings);
+    }
     const groups = [
       ['Actively executing', mission => ['briefing', 'inspection', 'planning', 'engineering', 'implementation', 'evaluation', 'assurance', 'publication', 'ci', 'merge', 'deployment', 'recovering'].includes(mission.status)],
       ['Blocked', mission => ['blocked', 'interrupted'].includes(mission.status)],
@@ -369,9 +384,7 @@
           events.findLast(event => event.role === 'Runtime' && event.message) ??
           events.findLast(event => event.executionId && event.message && event.message !== 'Model response');
         add(card, 'p', 'Current activity: ' + (latestActivity?.message ?? 'Unavailable'));
-        const latestQA = events.findLast(event => event.role === 'QA' && event.evidence?.findings);
-        const findings = latestQA?.evidence?.findings ?? mission.assurance?.findings;
-        const unresolved = findings == null ? [] : Array.isArray(findings) ? findings : [findings];
+        const unresolved = unresolvedFindings(events, mission.assurance);
         add(card, 'p', 'Unresolved QA findings: ' + (unresolved.length ? unresolved.join('; ') :
           mission.assurance?.passed === false ? 'Unreported' : 'None reported'));
         const issues = [];
