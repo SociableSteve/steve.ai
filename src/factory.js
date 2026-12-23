@@ -439,7 +439,8 @@ preserve the intent of the mission and the target changes. The runtime stages an
 the resolution. Decide how best to verify the changes. Report any important behavior you could
 not verify and why. Return {summary, verification, gaps}. The first two are strings and gaps
 is an array of strings about material unverified behavior. Use an empty array when there are no such gaps.`, {
-            brief, guidance, previousAssurance, previousImplementation: implementation, recovery
+            brief, guidance, previousAssurance, previousImplementation: implementation, recovery,
+            findings: { previousAssurance, assessmentFailure, recovery }
           }, engineering);
           if (!nonempty(implementation?.summary) || !nonempty(implementation.verification) || !strings(implementation.gaps)) {
             throw new Error('Engineering returned an incomplete implementation report');
@@ -488,6 +489,13 @@ This consultation does not revise the brief or accept the candidate. Return {gui
           assessmentFailure = undefined;
           assessedThisRun = true;
           const focus = attempt === 1 ? plan.assurance : guidance;
+          const evidence = {
+            implementation,
+            priorAssurance: mission.assurance,
+            assessmentFailure,
+            recovery,
+            previousAction: action
+          };
           phase(mission, 'assurance', 'Mission Owner', 'Commissioned independent QA', {
             attempt, candidate: mission.candidate, guidance: focus
           });
