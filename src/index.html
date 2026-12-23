@@ -5,7 +5,13 @@
 <title>steve.ai</title>
 <style>
   :root { color-scheme: light dark; font: 16px system-ui; }
+  * { box-sizing: border-box; }
   body { max-width: 52rem; margin: 3rem auto; padding: 0 1rem; }
+  main, article, form { min-width: 0; }
+  article { overflow-wrap: anywhere; }
+  .resources { max-width: 100%; overflow-x: auto; }
+  .resources table { min-width: 34rem; }
+  @media (max-width: 30rem) { body { margin: 1.25rem auto; } h1 { font-size: 2rem; } form, article { padding: .8rem; } }
   h1 { font-size: 2.4rem; letter-spacing: -.07em; }
   form, article { padding: 1.2rem; border: 1px solid GrayText; border-radius: .6rem; margin-bottom: 1rem; }
   label, textarea { display: block; }
@@ -15,6 +21,8 @@
   time { color: GrayText; }
   .answer { white-space: pre-wrap; overflow-wrap: anywhere; }
   summary { cursor: pointer; }
+  .mission-summary { margin: .6rem 0; }
+  .mission-summary p { margin: .25rem 0; }
   .resources { margin: 1rem 0; }
   .resources table { border-collapse: collapse; width: 100%; }
   .resources th, .resources td { text-align: left; padding: .4rem; border-bottom: 1px solid GrayText; }
@@ -42,6 +50,14 @@
   const articles = new Map();
   // These are the terminal statuses defined by the mission lifecycle.
   const terminalStatuses = new Set(['blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled']);
+  const activityMessages = new Set([
+    'Request queued', 'Interpreting the request', 'Inspecting the configured repository',
+    'Commissioned the delivery pod', 'Candidate captured', 'Commissioned independent QA',
+    'Publishing the independently verified candidate', 'Waiting for GitHub CI',
+    'GitHub CI passed', 'Merging the verified PR', 'GitHub confirmed merge',
+    'Delivery merged. Deployment outcome recorded separately.', 'Execution interrupted. Workspaces and recorded evidence were retained.',
+    'Mission cancelled by request', 'Resume requested'
+  ]);
   function add(parent, tag, text) {
     const node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;
@@ -78,10 +94,13 @@
     if (!view) {
       const article = document.createElement('article');
       const header = add(article, 'header');
+      const summary = add(article, 'section');
+      summary.className = 'mission-summary';
       const details = add(article, 'details');
       add(details, 'summary', 'Execution history and evidence');
       view = {
         title: add(header, 'h3'), status: add(header, 'p'), outcome: add(header, 'p'),
+        activity: add(summary, 'p'), progress: add(summary, 'p'), issues: add(summary, 'p'),
         details, answer: add(details, 'p'), link: add(details, 'a'), resources: add(details, 'section'), replies: add(details, 'div'),
         events: add(details, 'ol'), eventsShown: 0
       };
@@ -91,11 +110,50 @@
       view.answer.setAttribute('aria-live', 'polite');
       articles.set(mission.id, view);
     }
-    view.title.textContent = mission.brief?.objective ?? mission.messages[0].text;
+    view.title.textContent = mission.brief?.objective ?? mission.messages?.[0]?.text ?? 'Mission';
     view.status.textContent = [mission.status,
       mission.deployment ? 'Deployment ' + mission.deployment.state : ''].filter(Boolean).join(' · ');
-    const outcomeEvent = mission.events.findLast(event => event.message === 'Reported delivery outcome');
-    const deliveryEvent = mission.events.findLast(event => event.message === 'Delivery merged. Deployment outcome recorded separately.');
+    const events = mission.events ?? [];
+    const latestEvent = events.findLast(event => activityMessages.has(event.message)) ?? events.findLast(event =>
+      !['Model response', 'Reported delivery outcome', 'Recorded product guidance'].includes(event.message));
+    view.activity.textContent = 'Current activity: ' + (latestEvent?.message ?? mission.status ?? 'Unavailable');
+    const progressByStatus = {
+      queued: 'Queued', briefing: 'Briefing', inspection: 'Inspecting repository', planning: 'Planning',
+      engineering: 'Implementation in progress', implementation: 'Implementation in progress',
+      evaluation: 'Evaluating evidence', assurance: 'Independent verification in progress',
+      publication: 'Publishing verified candidate', ci: 'Waiting for CI', merge: 'Merging verified change',
+      deployment: 'Merged; deployment outcome pending', delivered: mission.deployment?.state === 'failed'
+        ? 'Merged; deployment failed' : mission.deployment?.state === 'unconfirmed'
+          ? 'Merged; deployment unconfirmed' : 'Delivered',
+      satisfied: 'Already satisfied; no changes needed', answered: 'Answered from repository',
+      blocked: 'Blocked during ' + (mission.blocker?.during ?? 'execution'),
+      interrupted: 'Interrupted during ' + (mission.blocker?.during ?? 'execution'),
+      cancelled: 'Cancelled', clarification: 'Awaiting clarification', recovering: 'Recovering execution'
+    };
+    let progress = progressByStatus[mission.status] ?? mission.status ?? 'Not yet reported';
+    if (mission.status === 'blocked' || mission.status === 'interrupted') {
+      const during = mission.blocker?.during;
+      if (during === 'deployment' || mission.mergeCommit) progress = 'Merged; deployment outcome needs attention';
+      else if (during === 'ci') progress = mission.assurance?.passed
+        ? 'Verified candidate published; CI is blocked'
+        : 'Candidate published; verification is unconfirmed and CI is blocked';
+      else if (during === 'merge') progress = 'Candidate verified; merge is blocked';
+      else if (during === 'publication') progress = 'Candidate verified; publication is blocked';
+      else if (mission.candidate && !mission.assurance?.passed) progress = 'Candidate prepared; verification is outstanding';
+    }
+    if (mission.pr?.url && ['publication', 'ci', 'merge'].includes(mission.status)) progress += ` · PR #${mission.pr.number}`;
+    view.progress.textContent = 'Delivery progress: ' + progress;
+    const blocker = mission.blocker?.reason ?? mission.blocker?.failure?.message;
+    const openIssue = ['blocked', 'interrupted', 'clarification'].includes(mission.status) ||
+      mission.deployment?.state === 'failed' || mission.deployment?.state === 'unconfirmed';
+    const issue = blocker ?? (['blocked', 'interrupted'].includes(mission.status) && mission.blocker?.during === 'ci' &&
+      mission.candidate && !mission.assurance?.passed ? 'Candidate verification is unconfirmed' :
+      mission.status === 'clarification' ? 'Awaiting clarification' :
+      mission.deployment?.state === 'failed' ? 'Deployment failed' :
+      mission.deployment?.state === 'unconfirmed' ? 'Deployment outcome unconfirmed' : 'Details unavailable');
+    view.issues.textContent = 'Outstanding issues: ' + (openIssue ? issue : 'None reported');
+    const outcomeEvent = events.findLast(event => event.message === 'Reported delivery outcome');
+    const deliveryEvent = events.findLast(event => event.message === 'Delivery merged. Deployment outcome recorded separately.');
     const recordedResult = outcomeEvent?.evidence?.summary ?? outcomeEvent?.evidence?.outcome?.summary ??
       outcomeEvent?.evidence?.result?.summary ?? outcomeEvent?.evidence?.outcome ?? outcomeEvent?.evidence?.result;
     view.outcome.textContent = mission.answer ?? mission.outcome?.summary ??
@@ -104,12 +162,15 @@
       view.details.open = !terminalStatuses.has(mission.status);
       view.details.dataset.initialized = 'true';
     }
-    renderResources(view.resources, mission.events);
+    renderResources(view.resources, events);
     if (view.answer.textContent !== (mission.answer ?? '')) view.answer.textContent = mission.answer ?? '';
     view.answer.hidden = !mission.answer;
     if (mission.pr?.url?.startsWith('https://github.com/')) {
       view.link.href = mission.pr.url;
       view.link.textContent = 'Pull request #' + mission.pr.number;
+    } else {
+      view.link.removeAttribute('href');
+      view.link.textContent = '';
     }
     if (['queued', 'briefing', 'inspection', 'planning', 'engineering', 'assurance', 'publication', 'ci', 'merge', 'deployment'].includes(mission.status)) {
       if (!view.replies.querySelector('[data-cancel]')) {
@@ -163,7 +224,7 @@
         !['queued', 'briefing', 'inspection', 'planning', 'engineering', 'assurance', 'publication', 'ci', 'merge', 'deployment'].includes(mission.status)) {
       view.replies.replaceChildren();
     }
-    for (const event of mission.events.slice(view.eventsShown)) {
+    for (const event of events.slice(view.eventsShown)) {
       const item = add(view.events, 'li');
       add(item, 'time', new Date(event.at).toLocaleTimeString() + ' ');
       item.append(event.role + ' · ' + event.message);
@@ -173,7 +234,7 @@
         add(details, 'pre', JSON.stringify(event.evidence, null, 2));
       }
     }
-    view.eventsShown = mission.events.length;
+    view.eventsShown = events.length;
   }
   const resourceFields = [
     ['Input tokens', 'prompt_tokens'], ['Cached input tokens', 'cached_tokens'],
