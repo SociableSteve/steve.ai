@@ -48,13 +48,13 @@ function diagnostics(failure = {}) {
 
 function issueNumbers(message, repository) {
   const numbers = new Set();
-  const reference = /\[[^\]\n]*\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<>"\x60]+|([\w.-]+\/[\w.-]+)#(\d+)\b|(?<![\w/#])#(\d+)\b/gi;
+  const reference = /\[[^\]\n]*\]\([ \t]*(?:<([^>\n]+)>|([^\s)]+))(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?[ \t]*\)|https?:\/\/[^\s<>"\x60]+|([\w.-]+\/[\w.-]+)#(\d+)\b|(?<![\w/#])#(\d+)\b/gi;
   const issuePath = /^\/([\w.-]+\/[\w.-]+)\/issues\/(\d+)\/?$/i;
-  for (const [raw, destination, qualifiedRepo, qualifiedNumber, shortNumber] of message.matchAll(reference)) {
+  for (const [raw, bracketed, destination, qualifiedRepo, qualifiedNumber, shortNumber] of message.matchAll(reference)) {
     let repo = qualifiedRepo;
     let linkedNumber = qualifiedNumber;
-    if (destination || /^https?:\/\//i.test(raw)) {
-      const url = URL.parse((destination ?? raw).replace(/[.,;)\]]+$/, ''));
+    if (bracketed || destination || /^https?:\/\//i.test(raw)) {
+      const url = URL.parse((bracketed ?? destination ?? raw).replace(/[.,;)\]]+$/, ''));
       const path = url?.origin === 'https://github.com' && issuePath.exec(url.pathname);
       if (!path) continue;
       [, repo, linkedNumber] = path;

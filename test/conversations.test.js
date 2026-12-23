@@ -141,7 +141,8 @@ test('the Product Owner reads configured-repo issue references as conversation e
     };
   });
   const thread = await f.create();
-  await f.send(thread.id, `What is [#14](https://github.com/other/repo/issues/14) about alongside other/repo#23,
+  await f.send(thread.id, `What are [#14](https://github.com/other/repo/issues/14),
+[#15](https://github.com/other/repo/issues/15 "Details"), [#16](<https://github.com/other/repo/issues/16>) and other/repo#23 about?
 https://example.com/docs#33 and ${issue.url}? Compare #34,#51 and [\`#72\`].`);
   const reply = await until(() => f.detail(thread.id), item => item.status !== 'working');
   assert.equal(reply.status, 'ready', reply.error?.message);
