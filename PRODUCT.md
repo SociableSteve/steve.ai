@@ -18,6 +18,8 @@ The human is a requestor and source of product direction, not a delivery coordin
 
 Product Owner replies link to cited sources. A blocked mission surfaces the failed GitHub check and any concise annotations alongside its blocker, with the full evidence available in its run log.
 
+Mission Control can search the visible mission list and filter it by delivery status. Links from conversations and shared mission URLs open the referenced mission even when it was filtered out.
+
 ## Product and mission scope
 
 A running factory is configured for one GitHub repository and base branch. Its Product Owner and delivery pods work against that target. Existing conversations and missions retain their original target in the run history.

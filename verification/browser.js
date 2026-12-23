@@ -129,3 +129,33 @@ test('conversation citations and failed checks render as safe, usable links', as
   assert.equal(await checks.getByRole('link').count(), 2);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
 });
+
+test('mission filters narrow the list and direct links reveal a filtered mission', async t => {
+  const missions = [
+    { id: 'building', status: 'implementation', brief: { objective: 'Build the report' } },
+    { id: 'broken', status: 'blocked', brief: { objective: 'Repair workflow' }, blocker: { reason: 'CI failed' } },
+    { id: 'done', status: 'delivered', brief: { objective: 'Ship CSV export' }, pr: { number: 24 } }
+  ];
+  const server = web({
+    listSummaries: () => missions,
+    history: id => ({ id, events: [] })
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
+  await page.getByRole('heading', { name: 'Repair workflow' }).waitFor();
+  await page.getByLabel('Filter missions by status').selectOption('attention');
+  assert.equal(await page.getByRole('article').count(), 1);
+  assert.equal(await page.getByRole('heading', { name: 'Repair workflow' }).count(), 1);
+  await page.getByLabel('Search missions').fill('#24');
+  await page.getByText('No missions match the current filters.').waitFor();
+  await page.getByLabel('Filter missions by status').selectOption('');
+  assert.equal(await page.getByRole('heading', { name: 'Ship CSV export' }).count(), 1);
+  await page.evaluate(() => { location.hash = '#mission-building'; });
+  await page.getByRole('heading', { name: 'Build the report' }).waitFor();
+  assert.equal(await page.getByLabel('Search missions').inputValue(), '');
+  assert.equal(await page.locator('#mission-building > details').evaluate(details => details.open), true);
+});

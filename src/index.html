@@ -58,6 +58,9 @@
   .mission-list { margin-top: 2rem; }
   .mission-toolbar { margin-bottom: .7rem; min-height: 2.5rem; }
   .mission-toolbar button { font-size: .82rem; }
+  .mission-filters { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; margin: .7rem 0; }
+  .mission-filters input, .mission-filters select { padding: .45rem .65rem; min-height: 36px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); background: var(--surface); font: inherit; }
+  .mission-filters input { flex: 1 1 12rem; min-width: 0; }
   .workspace-status { margin: 0 0 .65rem; }
   #missions { display: grid; gap: .75rem; }
   .empty { padding: 1.65rem 1.2rem; border: 1px dashed #b3bfd8; border-radius: var(--radius); color: var(--muted); }
@@ -231,6 +234,15 @@
       <h2 id="missions-heading">Missions</h2>
       <button id="archive-toggle" type="button" aria-pressed="false">View archived missions</button>
     </div>
+    <div class="mission-filters">
+      <input id="mission-search" type="search" aria-label="Search missions" placeholder="Search missions">
+      <select id="mission-filter" aria-label="Filter missions by status">
+        <option value="">All statuses</option>
+        <option value="attention">Needs attention</option>
+        <option value="active">In progress</option>
+        <option value="finished">Finished</option>
+      </select>
+    </div>
     <p id="workspace-status" class="workspace-status">Loading missions…</p>
     <p id="mission-empty" class="empty" hidden></p>
     <div id="missions"></div>
@@ -243,6 +255,8 @@
   const archiveToggle = document.querySelector('#archive-toggle');
   const workspaceStatus = document.querySelector('#workspace-status');
   const missionEmpty = document.querySelector('#mission-empty');
+  const missionSearch = document.querySelector('#mission-search');
+  const missionFilter = document.querySelector('#mission-filter');
   let showingArchived = false;
   let refreshVersion = 0;
   const activeStatuses = new Set(['queued', 'briefing', 'inspection', 'planning', 'engineering',
@@ -265,6 +279,44 @@
   const articles = new Map();
   // These are the terminal statuses defined by the mission lifecycle.
   const terminalStatuses = new Set(['blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled']);
+  function applyMissionFilters() {
+    const search = (missionSearch?.value ?? '').trim().toLowerCase();
+    const filter = missionFilter?.value;
+    let count = 0;
+    let active = 0;
+    for (const view of articles.values()) {
+      const { article, mission, title } = view;
+      const state = article.dataset.tone;
+      const category = state === 'attention' ? state :
+        activeStatuses.has(mission.status) || mission.status === 'awaiting-review' ? 'active' : 'finished';
+      const matchesStatus = !filter || category === filter;
+      const matchesSearch = !search || [
+        title.textContent, mission.status, mission.blocker?.reason, mission.pr?.number && `#${mission.pr.number}`
+      ].filter(Boolean).some(value => value.toLowerCase().includes(search));
+      article.hidden = !matchesStatus || !matchesSearch;
+      if (!article.hidden) {
+        count++;
+        if (category === 'active') active++;
+      }
+    }
+    if (missionEmpty) {
+      missionEmpty.hidden = count > 0;
+      missionEmpty.textContent = articles.size ? 'No missions match the current filters.' :
+        showingArchived ? 'No archived missions.' : 'No missions yet. Send a request to the Product Owner to get started.';
+    }
+    if (workspaceStatus) {
+      workspaceStatus.textContent = search || filter ? `${count} of ${articles.size} missions` : showingArchived
+        ? `${count} archived` : `${count} ${count === 1 ? 'mission' : 'missions'} · ${active} in progress`;
+    }
+  }
+  missionSearch?.addEventListener('input', applyMissionFilters);
+  missionFilter?.addEventListener('change', applyMissionFilters);
+  function revealMission(article) {
+    if (!article.hidden) return;
+    missionSearch.value = '';
+    missionFilter.value = '';
+    applyMissionFilters();
+  }
   function add(parent, tag, text) {
     const node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;
@@ -814,12 +866,7 @@
       }
     }
     state.reverse().forEach(mission => render(mission));
-    if (missionEmpty) {
-      missionEmpty.hidden = state.length > 0;
-      missionEmpty.textContent = archived ? 'No archived missions.' : 'No missions yet. Send a request above to get started.';
-    }
-    if (workspaceStatus) workspaceStatus.textContent = archived
-      ? `${state.length} archived` : `${state.length} ${state.length === 1 ? 'mission' : 'missions'} · ${state.filter(mission => activeStatuses.has(mission.status)).length} in progress`;
+    applyMissionFilters();
   }
   async function poll() {
     try {
