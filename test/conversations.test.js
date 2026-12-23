@@ -230,6 +230,44 @@ test('independent PO conversations retain context, and only an explicit commissi
   assert.equal(reopened.list().length, 1);
 });
 
+test('a replayed message ID commissions one mission while pending and after restart', async t => {
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  let commissions = 0;
+  const f = await fixture(t, async (role, instructions, input) => {
+    if (role === 'Product Owner' && instructions.includes('primary point of contact')) {
+      commissions++;
+      await release.promise;
+      return { action: 'commission', text: 'I’ve commissioned the delivery.', brief };
+    }
+    if (role === 'Product Owner') return { accepted: true, reason: 'The delivery matches the brief.' };
+    if (role === 'Engineering') return { summary: 'Filters are retained', verification: 'Read README', gaps: [] };
+    if (role === 'QA') return { passed: true, findings: 'Documented behavior matches', verification: 'Read README', gaps: [] };
+    if (input.previousAction) return { action: 'ready', summary: 'Existing behavior meets the brief.' };
+    return { engineering: 'Check the behavior.', assurance: 'Verify the README.' };
+  });
+  const thread = await f.create();
+  const endpoint = `/api/conversations/${thread.id}/messages`;
+  const request = { text: 'Please deliver the requested behavior.', requestId: 'f538d3b4-cc49-4024-8b0b-a6442c8366e9' };
+  assert.deepEqual(await f.post(endpoint, request), { id: thread.id });
+  assert.deepEqual(await f.post(endpoint, request), { id: thread.id });
+  const conflicting = await fetch(f.origin + endpoint, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...request, text: 'A different task' })
+  });
+  assert.equal(conflicting.status, 409);
+  release.resolve();
+  const complete = await until(() => f.detail(thread.id), item => item.missions[0]?.status === 'satisfied');
+  assert.equal(complete.messages[0].id, request.requestId);
+  assert.equal(complete.messages.length, 2);
+  assert.deepEqual(await f.post(endpoint, request), { id: thread.id });
+  const reopened = await f.restart();
+  assert.equal(reopened.conversation.submit(thread.id, request.text, request.requestId), thread.id);
+  assert.equal(reopened.list().length, 1);
+  assert.equal(commissions, 1);
+  assert.deepEqual(reopened.conversation.get(thread.id).messages, complete.messages);
+});
+
 test('renaming a conversation survives a concurrent Product Owner reply and a restart', async t => {
   let finishReply;
   const replyGate = new Promise(resolve => { finishReply = resolve; });

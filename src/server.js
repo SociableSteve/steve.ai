@@ -80,9 +80,10 @@ export function web(factory) {
       try {
         const id = decodeURIComponent(conversationMatch[1]);
         if (posting) {
-          const { text, title } = await readJson(request);
+          const { text, title, requestId } = await readJson(request);
           if (conversationMatch[2] === 'title') return json(200, factory.conversation.rename(id, title));
-          const idResult = conversationMatch[2] === 'retry' ? factory.conversation.retry(id) : factory.conversation.submit(id, text);
+          const idResult = conversationMatch[2] === 'retry'
+            ? factory.conversation.retry(id) : factory.conversation.submit(id, text, requestId);
           return json(202, { id: idResult });
         }
         const offset = historyOffset(url);
