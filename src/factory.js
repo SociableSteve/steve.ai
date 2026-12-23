@@ -72,7 +72,12 @@ export function createFactory({ data, repository, base, agent, remote,
     }
     async function ask(role, instructions, input, directory, readOnly) {
       checkTime();
-      const result = await agent(role, instructions, input, {
+      const authority = role === 'Engineering'
+        ? 'Engineering may edit tracked source and tests within the brief, including during remediation. QA restrictions apply only to QA.'
+        : role === 'Mission Owner'
+          ? 'Engineering retains authority to edit tracked files within the brief. QA-only restrictions and statements in prior reports do not change Engineering authority.'
+          : '';
+      const result = await agent(role, `${authority}\n${instructions}`, input, {
         directory, readOnly, beforeModel, signal,
         record: (message, evidence) => record(mission, role, message, evidence)
       }).catch(error => {
@@ -248,6 +253,8 @@ Describe the delivery approach and what QA should challenge. Return {engineering
 A QA pass is one input. Continue if work remains or the evidence is insufficient, including any material gaps.
 Choose "engineering" for outstanding implementation or engineering checks, "assurance" for another
 independent assessment on the same candidate, or "product" for consequential product guidance.
+An incomplete or malformed QA report is an execution failure, not a defect in the candidate.
+Request fresh independent assurance on the same candidate unless separate evidence warrants Engineering work.
 Choose "ready" only when the brief is satisfied and the current candidate has a passing
 independent assessment. Choose "blocked" when no useful action remains within delegated authority.
 On resume, use the preserved work and blocker to choose the next useful action. An unfinished checkout or
@@ -329,12 +336,12 @@ Return {action, summary} with the reason and concrete guidance for any follow-up
       }
       for (;;) {
         checkTime();
-        if (mission.targetAdvance?.state === 'pending' && targetTip !== mission.targetAdvance.revision) {
+        if (mission.targetAdvance?.state === 'pending') {
           // Fetching and merging is done by this serialized mission runner, never the polling task.
           await git(engineering, 'fetch', '--no-tags', '--', remote.remote, `refs/heads/${base}`);
           const fetched = await git(engineering, 'rev-parse', 'FETCH_HEAD');
           if (fetched !== mission.targetAdvance.revision) {
-            mission.targetAdvance = { ...mission.targetAdvance, state: 'superseded', latestFetched: fetched };
+            mission.targetAdvance = { ...mission.targetAdvance, latestFetched: fetched };
             record(mission, 'Runtime', 'Target advance notification was stale; fetched newer target revision', {
               notified: mission.targetAdvance.revision, fetched
             });
@@ -346,7 +353,7 @@ Return {action, summary} with the reason and concrete guidance for any follow-up
           const conflicts = await integrateTarget();
           if (conflicts.length) {
             mission.targetAdvance.state = 'conflict';
-            recovery = { candidate: await git(engineering, 'rev-parse', 'HEAD'), target: targetTip, conflicts };
+            recovery = { unfinished: true, candidate: await git(engineering, 'rev-parse', 'HEAD'), target: targetTip, conflicts };
             outcome = { action: 'engineering', summary: 'Resolve target integration conflicts without discarding either side.' };
           } else {
             mission.targetAdvance = { ...mission.targetAdvance, revision: targetTip, state: 'integrated' };
@@ -356,7 +363,9 @@ Return {action, summary} with the reason and concrete guidance for any follow-up
               target: targetTip, candidate: mission.candidate
             });
             recovery = { candidate: mission.candidate, target: targetTip, conflicts: [], integrated: true };
-            outcome = { action: 'assurance', summary: 'Independently verify the newly integrated target and candidate.' };
+            if (outcome.action !== 'engineering') {
+              outcome = { action: 'assurance', summary: 'Independently verify the newly integrated target and candidate.' };
+            }
           }
         }
         if (outcome.action === 'blocked') {
@@ -416,6 +425,9 @@ is an array of strings about material unverified behavior. Use an empty array wh
             }
           }
           mission.candidate = await git(engineering, 'rev-parse', 'HEAD');
+          if (mission.targetAdvance?.state === 'conflict' && currentBase() === targetTip) {
+            mission.targetAdvance = { ...mission.targetAdvance, revision: targetTip, state: 'integrated' };
+          }
           delete mission.assurance;
           delete mission.acceptance;
           recovery = undefined;
@@ -448,7 +460,7 @@ This consultation does not revise the brief or accept the candidate. Return {gui
             const assessment = await ask('QA', `Independently evaluate this exact candidate in /work against the brief.
 Inspect relevant changes and run your own checks. Consider the requested focus and reach your own conclusion.
 Do not edit tracked source files. Decide whether important user-facing behavior needs browser verification.
-Return {passed, findings, verification, gaps}. Use a boolean and two strings, followed by an array
+Return one concise JSON object {passed, findings, verification, gaps}. Summarize evidence; omit raw transcripts. Use a boolean and two strings, followed by an array
 of strings identifying material behavior you could not verify and why. Use an empty array when
 there are no material gaps. A lack of observed defects does not establish readiness. Only pass
 when the evidence supports readiness, including coverage of material behavior.`, {
@@ -526,7 +538,9 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
       phase(mission, 'merge', 'Runtime', 'Merging the verified PR');
       // The merge API receives a base-head precondition; remote implementations must reject
       // if the approved base changed. A local check alone cannot close the network race.
-      mission.mergeCommit = await remote.merge(mission.pr.number, mission.candidate, currentBase());
+      mission.mergeCommit = await remote.merge(mission.pr.number, mission.candidate, currentBase(), {
+        reconciledActiveTarget: mission.targetAdvance?.state === 'integrated'
+      });
       checkTime();
       delete mission.mergePending;
       await finishDelivery();
@@ -535,7 +549,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
       delete mission.cancelRequested;
       const reason = cancelled || signal.reason?.message === 'Mission cancelled by request'
         ? 'Mission cancelled by request'
-        : signal.aborted ? 'Mission execution time limit reached' : error.message;
+        : signal.aborted ? signal.reason.message : error.message;
       const during = mission.status;
       const failure = { kind: 'operation-execution', ...error.failure, during };
       mission.blocker = { during, reason, failure };
@@ -588,6 +602,8 @@ Return {action, summary}.`, {
       if (!runState) {
         clearTimeout(deadlineTimer);
         active.delete(mission.id);
+        activeMissions.delete(mission.id);
+        targetCheckFailures.delete(mission.id);
         if (!active.size && targetPoll) { clearInterval(targetPoll); targetPoll = undefined; }
       }
     }
@@ -596,6 +612,8 @@ Return {action, summary}.`, {
   // A single asynchronous pod is sufficient for this increment.
   let busy = false;
   const active = new Map();
+  const activeMissions = new Map();
+  let checkingTargets = false;
   let targetPoll;
   const targetCheckFailures = new Map();
   const maxTargetCheckFailures = 3;
@@ -605,13 +623,15 @@ Return {action, summary}.`, {
     // target check; a notification never authorizes skipping QA or other safeguards.
     for (const [id, controller] of active) {
       if (controller.signal.aborted) continue;
-      const mission = read(id);
+      const mission = activeMissions.get(id);
       if (!mission?.target || !mission.branch || !mission.original ||
-          !['engineering', 'assurance', 'evaluation', 'publication', 'ci', 'merge'].includes(mission.status)) continue;
+          !['implementation', 'assurance', 'evaluation', 'publication', 'ci', 'merge'].includes(mission.status)) continue;
       try {
-        const latest = await run('git', ['ls-remote', '--exit-code', remote.remote, `refs/heads/${base}`], {
-          env: cleanGitEnv, timeout: 15_000
+        const latest = await run('git', ['-c', 'credential.helper=!gh auth git-credential',
+          'ls-remote', '--exit-code', remote.remote, `refs/heads/${base}`], {
+          env: cleanGitEnv, timeout: 15_000, signal: controller.signal
         });
+        if (active.get(id) !== controller || controller.signal.aborted) continue;
         targetCheckFailures.delete(id);
         if (mission.targetCheckBlocked) {
           mission.targetCheckBlocked = false;
@@ -625,11 +645,6 @@ Return {action, summary}.`, {
             base, revision, previous: mission.integratedBase ?? mission.original
           });
         }
-        if (mission.status === 'publication' || mission.status === 'ci' || mission.status === 'merge') {
-          // Existing publication can race with a new target. Abort it and preserve its recorded
-          // candidate; resume will fetch/integrate and independently assess that exact revision.
-          controller.abort(new Error('Target branch advanced during delivery; integration and independent verification required'));
-        }
       } catch (error) {
         if (error.name !== 'AbortError') {
           const failures = (targetCheckFailures.get(id) ?? 0) + 1;
@@ -638,7 +653,7 @@ Return {action, summary}.`, {
           if (failures >= maxTargetCheckFailures) {
             mission.targetCheckBlocked = true;
             save(mission);
-            controller.abort(new Error('Target branch could not be checked repeatedly; delivery paused for safe reconciliation'));
+
           }
         }
       }
@@ -654,8 +669,14 @@ Return {action, summary}.`, {
     busy = true;
     const controller = new AbortController();
     active.set(mission.id, controller);
+    activeMissions.set(mission.id, mission);
     if (!targetPoll) {
-      targetPoll = setInterval(() => { void reconcileActiveTargets(); }, 1_000);
+      targetPoll = setInterval(async () => {
+        if (checkingTargets) return;
+        checkingTargets = true;
+        try { await reconcileActiveTargets(); }
+        finally { checkingTargets = false; }
+      }, 1_000);
       targetPoll.unref();
     }
     phase(mission, 'queued', 'Runtime', 'Request queued');

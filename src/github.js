@@ -46,13 +46,22 @@ export function github({ repository, base, checks, deploymentEnvironment,
       } while (Date.now() < deadline);
       throw new Error(`Timed out waiting for CI checks: ${checks.join(', ')}`);
     },
-    async merge(number, candidate, expectedBase) {
+    async merge(number, candidate, expectedBase, { reconciledActiveTarget = false } = {}) {
       // Check the target immediately before merge and use GitHub's head-SHA precondition.
       // This narrows the remote race; GitHub's PR merge operation then applies branch rules.
       if (expectedBase) {
         const current = JSON.parse(await api(`git/ref/heads/${encodeURIComponent(base)}`));
         if (current.object?.sha !== expectedBase) {
           throw new Error('Target branch advanced before merge; integrate and verify again.');
+        }
+      }
+      if (reconciledActiveTarget) {
+        // GitHub's SHA precondition only covers the PR head. Existing strict rules must
+        // enforce base freshness atomically for candidates reconciled during active delivery.
+        const rules = JSON.parse(await api(`rules/branches/${encodeURIComponent(base)}`));
+        if (!rules.some(rule => rule.type === 'required_status_checks' &&
+            rule.parameters?.strict_required_status_checks_policy === true)) {
+          throw new Error('Cannot confirm atomic target freshness for the reconciled PR under existing GitHub rules');
         }
       }
       const merged = JSON.parse(await gh([

@@ -18,7 +18,7 @@ async function waitFor(factory, id, statuses) {
   assert.fail(JSON.stringify(factory.list()));
 }
 
-async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false, interruptEngineering = false, recoverAutonomously = false, recoveryTargetNonFastForward = false, recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, maxModelCalls, maxRunMs, slowBriefing = false, lostMergeResponse = false, expectConflict = false } = {}) {
+async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false, interruptEngineering = false, recoverAutonomously = false, recoveryTargetNonFastForward = false, recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, maxModelCalls, maxRunMs, slowBriefing = false, lostMergeResponse = false, expectConflict = false, advanceDuringQa = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
   const remote = join(root, 'remote');
@@ -95,6 +95,8 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
       }
       if (role === 'Mission Owner') return { engineering: 'Update the answer', assurance: 'Read the answer from the candidate' };
       if (role === 'Engineering') {
+        assert.match(instructions, /may edit tracked source/);
+        assert.ok(!readOnly);
         if (recoveryFailureType === 'policy') {
           throw Object.assign(new Error('Provider flagged the request'), { failure: {
             kind: 'provider-policy', code: 'invalid_prompt', requestId: 'req_simulated'
@@ -143,7 +145,9 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
       if (recoverAutonomously && recoveryFailureType === 'qa' && qaDirectories.length === 1) {
         throw new Error('QA runner unavailable');
       }
-      if (qaDirectories.length === failingQaAttempt) throw new Error('QA process timed out');
+      if (qaDirectories.length === failingQaAttempt) throw Object.assign(new Error('QA process timed out'), {
+        failure: { kind: 'structured-response', finishReason: 'length' }
+      });
       assert.equal(await git(directory, 'rev-parse', 'HEAD'), input.candidate);
       assert.equal(await git(directory, 'remote'), '');
       assert.equal(input.implementation, undefined);
@@ -153,6 +157,20 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
         assert.equal(await readFile(join(directory, 'target.txt'), 'utf8'), 'Updated target\n');
       }
       const answer = (await readFile(join(directory, 'answer.txt'), 'utf8')).trim();
+      if (advanceDuringQa && qaDirectories.length === 1) {
+        await advanceTarget();
+        for (let n = 0; n < 100; n++) {
+          if (factory.list()[0].targetAdvance?.state === 'pending') break;
+          await delay(25);
+        }
+        assert.equal(factory.list()[0].targetAdvance?.state, 'pending');
+        // Advance again before the serialized runner consumes the notification.
+        await writeFile(join(seed, 'second.txt'), 'Second target revision\n');
+        await git(seed, 'add', '--all');
+        await git(seed, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'Advance again');
+        await git(seed, 'push', remote, 'main');
+        target = await git(remote, 'rev-parse', 'main');
+      }
       return { passed: answer === (unchanged ? '42' : '43'), findings: `Saw ${answer}`, verification: 'Read answer.txt',
         gaps: browserGap ? ['Could not verify form submission in Chromium'] : []
       };
@@ -596,4 +614,16 @@ test('a transient provider failure is passed to the Mission Owner and recovery k
   assert.equal(event.evidence.failure.kind, 'transient');
   assert.equal(event.evidence.failure.httpStatus, 503);
   assert.equal(await git(remote, 'show', 'main:preserved.txt'), 'Work before interruption');
+});
+
+test('active target reconciliation integrates the newest tip and obtains fresh QA', async t => {
+  const { factory, calls, git, remote, url } = await fixture(t, { advanceDuringQa: true });
+  const mission = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  assert.equal(mission.targetAdvance.state, 'integrated');
+  assert.equal(mission.targetAdvance.revision, mission.integratedBase);
+  assert.equal(await git(remote, 'show', 'main:second.txt'), 'Second target revision');
+  assert.equal(calls.filter(role => role === 'Engineering').length, 1);
+  assert.equal(calls.filter(role => role === 'QA').length, 2);
+  assert.equal(mission.assurance.candidate, mission.candidate);
 });
