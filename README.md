@@ -29,7 +29,7 @@ Open [the factory UI](http://127.0.0.1:3000). **Conversations** is the Product O
 - `FACTORY_RECOVER_ON_STARTUP` defaults to enabled. Set it to `false` to leave interrupted work for manual recovery. A safe interrupted mission or Product Owner reply gets one automatic recovery attempt before it needs attention.
 - `FACTORY_ASSURANCE_WORKFLOW` optionally names an existing trusted GitHub Actions workflow that publishes the `factory/independent-assurance` check and accepts `head`, `base`, `key`, `pull`, and `summary` inputs. The runtime dispatches it only for a published candidate with applicable independent QA and Product Owner acceptance. Enable it only on repositories that already use that workflow contract.
 - `FACTORY_RUST_TOOLCHAIN` optionally points to an installed Rust toolchain with `bin/rustc` and `bin/cargo`. Engineering and QA receive a read-only mount at `/opt/factory/rust`. An optional `cargo-config.toml` in that directory can point Cargo to dependencies vendored under the same mount. Cargo runs offline and writes build outputs to the shell call’s scratch directory.
-- `FACTORY_NODE_TOOLCHAIN` optionally points to a Node.js distribution with `bin/node` and `bin/npm`. Engineering and QA receive a read-only mount at `/opt/factory/node`. npm runs offline with a per-call scratch cache. Tasks that require dependencies should use dependencies already available in the checkout or verify installation in CI.
+- `FACTORY_NODE_TOOLCHAIN` optionally points to a Node.js distribution with `bin/node` and `bin/npm`. Agent checkouts receive a read-only mount at `/opt/factory/node`. npm runs offline with a per-call scratch cache. Tasks that require dependencies should use dependencies already available in the checkout or verify installation in CI.
 - `FACTORY_DEPLOYMENT_ENVIRONMENT` optionally names a GitHub deployment environment to observe for the merge commit. An unconfigured or unconfirmed deployment is reported separately from the merge.
 - `PORT` defaults to `3000`. The UI listens on loopback for the local operator.
 
@@ -40,6 +40,12 @@ Engineering and QA can each test local web flows with Playwright and headless Ch
 Independent conversations and delivery pods can run concurrently. A slow check on one PR does not hold up another mission's publication. The runtime rechecks the target before merging, reconciles changes in the mission's checkout and requests fresh independent QA when the candidate changes. Required GitHub reviews and checks still govern merge. If a merge response is lost, the runtime checks the exact verified PR before reporting delivery. On restart, a mission that was already waiting for CI can continue on the same approved commit when the checkout, brief and target still match.
 
 Use **Resume mission** to continue recoverable work from the preserved checkout, brief and history. Use **Retry reply** to retry a recoverable Product Owner response within its conversation. A provider policy rejection remains blocked for review.
+
+## Repository guidance and engineering defaults
+
+Delivery agents use the committed root `AGENTS.md` from the configured base and consult scoped guidance in relevant subdirectories at the same revision. Repository guidance can set conventions and test commands within the mission brief. The review uses guidance from the base when a candidate also changes `AGENTS.md`. The mission log records the root file's revision when found. Files larger than 12,000 bytes are available to tool-enabled agents through Git.
+
+Engineering defaults to focused test-driven development for behavior changes and proportionate checks for mechanical changes. The agents apply SOLID, DRY, clean code, and YAGNI within existing repository patterns and use relevant Twelve-Factor practices for deployable services. Independent QA checks acceptance criteria, regressions, and material gaps. User-facing changes also warrant accessibility and interaction checks.
 
 ## Provider rejections
 

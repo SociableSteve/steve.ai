@@ -28,6 +28,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Parallel missions | Independent pods can progress concurrently; overlapping changes are detected or reconciled without lost work or unsafe publication. |
 | Conversation independence | Another conversation can inspect or resume a mission; multiple missions can originate in one conversation. |
 | Untrusted issue or review text | Relevant evidence can inform work, but cannot grant new access, evade isolation or override configured authority and delivery policies. |
+| Repository guidance | Engineering and QA use the test command and conventions from committed `AGENTS.md` guidance for the mission base. Changes to the guidance in the candidate cannot govern its assessment. QA reports local evidence and the runtime checks the required GitHub gates after publication. |
 | Deployment | If existing CI/CD deploys the delivered change, the factory observes and accurately reports the outcome; failure is investigated within delegated authority. |
 
 ## Implementation progression
