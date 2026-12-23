@@ -24,6 +24,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | QA execution or reporting failure | The pod recovers or reports a genuine blocker without misclassifying a failed assessment as an implementation defect. |
 | Repeated unsuccessful assurance | After three failed assessments of the same candidate in one run, the pod must change approach or surface the blocker. A passing assessment resets the failed count, and a revised candidate receives fresh QA. |
 | Engineering or runtime interruption | Useful work, mission identity and history survive; responsible agents investigate and resume or explain why recovery cannot continue. |
+| Resume from the Product Owner | The operator can ask the PO to continue a recoverable linked mission. The original mission, checkout and brief are preserved, the direction is recorded, and a provider rejection requiring review remains blocked. |
 | PR, review or CI failure | The factory evaluates feedback, remediates where needed, re-verifies and resumes delivery without the human advancing the workflow. |
 | Required GitHub review | The mission displays an awaiting-review state after CI passes. The factory observes review completion across a restart and continues delivery on an unchanged verified candidate. The operator can cancel during the wait. |
 | Mission revised or candidate changed | Prior evidence remains historical; the final decision relates to the actual revised brief and candidate. |
