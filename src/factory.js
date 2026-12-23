@@ -1084,7 +1084,13 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       try {
         const pull = mission && await lookupMissionPull(mission, signal);
         const branch = pull?.headRefName ?? base;
-        await cloneBranch(signal, directory, workspace, remote.remote, branch);
+        await cloneBranch(signal, directory, workspace, remote.remote, base);
+        if (pull) {
+          const number = mission.pr.number;
+          if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid linked pull request number');
+          await runGit(signal, workspace, 'fetch', '--no-tags', '--', remote.remote, `refs/pull/${number}/head`);
+          await runGit(signal, workspace, 'checkout', '--detach', 'FETCH_HEAD');
+        }
         await runGit(signal, workspace, 'remote', 'remove', 'origin');
         const commit = await runGit(signal, workspace, 'rev-parse', 'HEAD');
         if (pull && pull.headRefOid !== commit) {

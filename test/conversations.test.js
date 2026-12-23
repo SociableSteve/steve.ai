@@ -77,7 +77,7 @@ async function fixture(t, agent, setupRemote) {
   };
 }
 
-test('a Product Owner follow-up inspects the linked pull request and its failed checks', async t => {
+test('a Product Owner inspects a linked pull request with a deleted head branch and its failed checks', async t => {
   const id = 'linked-mission';
   const branch = 'factory/linked-mission';
   const url = 'https://github.com/example/workspace/pull/9';
@@ -97,10 +97,12 @@ test('a Product Owner follow-up inspects the linked pull request and its failed 
     await writeFile(join(seed, 'README.md'), 'The workflow differs on the mission branch.\n');
     await git(seed, 'commit', '-am', 'Change README on mission branch');
     pull = {
-      number: 9, url, headRefName: branch, baseRefName: 'main', state: 'OPEN', isCrossRepository: false,
+      number: 9, url, headRefName: branch, baseRefName: 'main', state: 'CLOSED', isCrossRepository: false,
       headRefOid: await git(seed, 'rev-parse', 'HEAD'), statusCheckRollup: ['rollup']
     };
+    await git(seed, 'update-ref', 'refs/pull/9/head', pull.headRefOid);
     await git(seed, 'switch', 'main');
+    await git(seed, 'branch', '-D', branch);
     remote.lookup = async number => {
       assert.equal(number, 9);
       return pull;
