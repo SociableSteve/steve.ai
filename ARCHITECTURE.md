@@ -83,6 +83,8 @@ An explicit direction in a conversation can resume a recoverable mission linked 
 
 When an operator configures a concurrency limit, work beyond the available delivery slots is stored as queued and admitted in order as slots free up. Waiting work does not consume an active run budget, persists across restarts, and can be cancelled before it starts.
 
+When a delivery decision requires human direction, the Product Owner can pause the mission with a question. The linked conversation and Mission Control can supply the answer. The runtime records the answer against the same mission before returning it to the delivery queue.
+
 The PO owns the final delivery decision, with the runtime carrying out authorised GitHub and existing deployment operations. Review findings must be evaluated against mission intent and evidence rather than followed blindly.
 
 Once required checks pass, a mission waiting on GitHub review releases its active run and keeps the published candidate and approval evidence. The runtime polls the PR after a restart and resumes GitHub verification when the review state changes or CI fails. Changed candidates or bases still require fresh verification.

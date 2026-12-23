@@ -146,17 +146,22 @@
         link.href = `#mission-${encodeURIComponent(message.missionId)}`;
         const badge = add(reference, 'span');
         badge.className = 'badge';
+        const question = add(reference, 'p');
+        question.className = 'mission-question';
+        question.hidden = true;
         if (!missionRefs.has(message.missionId)) missionRefs.set(message.missionId, []);
-        missionRefs.get(message.missionId).push({ link, badge });
+        missionRefs.get(message.missionId).push({ link, badge, question });
       }
       renderedCount++;
     }
     for (const mission of thread?.missions ?? []) {
       const label = mission.status === 'awaiting-review' ? 'Awaiting review' : mission.status;
-      for (const { link, badge } of missionRefs.get(mission.id) ?? []) {
+      for (const { link, badge, question } of missionRefs.get(mission.id) ?? []) {
         if (mission.objective && mission.objective !== link.textContent) link.textContent = mission.objective;
         if (label !== badge.textContent) badge.textContent = label;
         badge.dataset.status = mission.status;
+        question.textContent = mission.productQuestion ?? '';
+        question.hidden = !mission.productQuestion;
       }
     }
     if (nearBottom) content.scrollTop = content.scrollHeight;

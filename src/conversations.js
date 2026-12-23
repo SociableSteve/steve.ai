@@ -25,9 +25,12 @@ If a related mission is already underway, explain its status before commissionin
 If the user explicitly asks to continue, repair, or retry an existing linked mission with canResume=true,
 resume that mission when the requested work fits its existing brief. Status questions alone do not authorize a resume.
 If the request would change the brief, discuss or commission that scope instead. Do not resume a mission for a provider rejection.
+If a linked mission has a productQuestion, show the question when the user asks about its status.
+Send an answer to the pod only when the user's message supplies a direction for that specific question.
 
 Return {action:"reply", text} for a plain-text response or a question.
 Return {action:"resume", text, missionId} when the user authorizes continuing an existing resumable mission.
+Return {action:"answer", text, missionId} when the user answers the linked mission's product question.
 Return {action:"commission", text, brief} when the request authorizes delivery. The brief has an objective
 string, nonempty requirements and acceptance arrays of strings, and constraints and assumptions arrays of strings.
 The reply should describe the commission and any material assumptions, without claiming work has been delivered.`;
@@ -38,6 +41,8 @@ function validate(decision, missions, canInspect = false) {
   if (decision?.action === 'reply' && text(decision.text)) return;
   if (decision?.action === 'resume' && text(decision.text) &&
       missions.some(mission => mission.id === decision.missionId && mission.canResume)) return;
+  if (decision?.action === 'answer' && text(decision.text) &&
+      missions.some(mission => mission.id === decision.missionId && mission.productQuestion)) return;
   if (decision?.action === 'commission' && text(decision.text) && validBrief(decision.brief)) return;
   return 'Return a valid reply, complete commission, authorized resume, or repository inspection request if available';
 }
@@ -88,7 +93,7 @@ function issueNumbers(message, repository) {
 }
 
 export function conversations({ store, agent, repository, base, maxModelCalls, maxRunMs, recoverOnStartup,
-  inspect, lookupIssue, commission, listMissions, canResumeMission, resumeMission }) {
+  inspect, lookupIssue, commission, listMissions, canResumeMission, resumeMission, answerMission }) {
   const target = { repository, base };
   const pending = new Map();
   const interrupted = [];
@@ -120,8 +125,9 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   function get(id, after = 0) {
     const conversation = store.readConversation(id);
     if (!conversation) return;
-    const missions = listMissions(id).map(({ id, status, brief, blocker }) =>
-      ({ id, status, objective: brief?.objective, blocker: blocker?.reason }));
+    const missions = listMissions(id).map(({ id, status, brief, blocker, productQuestion }) =>
+      ({ id, status, objective: brief?.objective, blocker: blocker?.reason,
+        productQuestion: status === 'clarification' ? productQuestion : undefined }));
     return { ...conversation, target: conversation.target ?? target, messages: conversation.messages.slice(after), missions };
   }
 
@@ -155,10 +161,11 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const linked = [...new Set([...referenced, ...recent, ...mentioned, ...available.filter(canResumeMission), ...available])]
       .slice(0, 12);
     const missions = linked.map(mission => {
-      const { id, status, brief, blocker, outcome, pr } = mission;
+      const { id, status, brief, blocker, outcome, pr, productQuestion } = mission;
       const canResume = canResumeMission(mission);
       return { id, status, objective: brief?.objective, blocker: blocker?.reason, outcome: outcome?.summary,
-        canResume, ...(canResume && { brief }), ...(pr?.number && { pr: { number: pr.number, url: pr.url } }) };
+        canResume, ...(canResume && { brief }), ...(pr?.number && { pr: { number: pr.number, url: pr.url } }),
+        productQuestion: status === 'clarification' && !mission.archived ? productQuestion : undefined };
     });
     const input = { repository, base, messages, missions };
     let reply;
@@ -220,6 +227,7 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       delete complete.error;
       if (decision.action === 'commission') commission(complete, reply, decision.brief, turnEvents);
       else if (decision.action === 'resume') resumeMission(complete, reply, decision.missionId, turnEvents);
+      else if (decision.action === 'answer') answerMission(complete, reply, decision.missionId, turnEvents);
       else store.saveConversation(complete);
     } catch (error) {
       const observed = turnEvents.findLast(event => event.evidence?.kind === error.failure?.kind &&

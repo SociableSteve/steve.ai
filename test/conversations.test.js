@@ -349,6 +349,52 @@ test('the Product Owner can resume an older linked mission explicitly requested 
   assert.equal(mission.events.find(event => event.message === 'Resume requested').evidence.operatorRequest, directive);
 });
 
+test('a material product question can be answered from the linked conversation', async t => {
+  const question = 'Should users keep filters after switching reports?';
+  const answer = 'Yes, keep the filters when switching reports.';
+  let engineeringCalls = 0;
+  let qaCalls = 0;
+  const f = await fixture(t, async (role, instructions, input, { beforeModel }) => {
+    beforeModel();
+    if (role === 'Product Owner' && instructions.includes('primary point of contact')) {
+      if (input.messages.at(-1).text === answer) {
+        const [mission] = input.missions;
+        assert.equal(mission.productQuestion, question);
+        return { action: 'answer', text: 'I shared your direction with the pod.', missionId: mission.id };
+      }
+      return { action: 'commission', text: 'I’ve commissioned the filter mission.', brief };
+    }
+    if (role === 'Mission Owner') {
+      if (input.productGuidance === answer) return { action: 'ready', summary: 'The confirmed filter behavior is verified' };
+      if (input.previousAction) return { action: 'product', summary: 'Confirm whether filters are shared across reports.' };
+      return { engineering: 'Check current behavior', assurance: 'Verify filters' };
+    }
+    if (role === 'Engineering') {
+      engineeringCalls++;
+      return { summary: 'The current behavior preserves filters', verification: 'Read README', gaps: [] };
+    }
+    if (role === 'QA') {
+      if (++qaCalls === 2) assert.equal(input.productGuidance, answer);
+      return { passed: true, findings: 'Filters stay selected', verification: 'Read README', gaps: [] };
+    }
+    if (instructions.includes('Advise the Mission Owner')) return { question };
+    return { accepted: true, reason: 'The original brief matches the product decision' };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'Please preserve filters when navigating.');
+  const needsAnswer = await until(() => f.detail(thread.id), item => item.missions[0]?.status === 'clarification');
+  const mission = needsAnswer.missions[0];
+  assert.equal(mission.productQuestion, question);
+  await f.send(thread.id, answer);
+  const complete = await until(() => f.detail(thread.id), item => item.status === 'failed' || item.missions[0]?.status === 'satisfied');
+  assert.equal(complete.status, 'ready', complete.error?.message);
+  assert.deepEqual(complete.missions.map(item => item.id), [mission.id]);
+  assert.equal(complete.messages.at(-1).missionId, mission.id);
+  assert.equal(complete.missions[0].productQuestion, undefined);
+  assert.equal(engineeringCalls, 1);
+  assert.equal(qaCalls, 2);
+});
+
 test('a Product Owner resume decision cannot replay a mission blocked by provider policy', async t => {
   const id = 'provider-rejected';
   const f = await fixture(t, async (_role, _instructions, input, { beforeModel }) => {

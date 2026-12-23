@@ -651,7 +651,7 @@ preserve the intent of the mission and the target changes. The runtime stages an
 the resolution. Decide how best to verify the changes. Report any important behavior you could
 not verify and why. Return {summary, verification, gaps}. The first two are strings and gaps
 is an array of strings about material unverified behavior. Use an empty array when there are no such gaps.`, {
-            brief, guidance, previousAssurance, previousImplementation: implementation, recovery,
+            brief, guidance, previousAssurance, previousImplementation: implementation, recovery, productGuidance,
             findings: { previousAssurance, recovery }
           }, engineering, {
             modelOverride: selected.model,
@@ -687,11 +687,20 @@ is an array of strings about material unverified behavior. Use an empty array wh
           phase(mission, 'evaluation', 'Mission Owner', 'Consulted Product Owner', { attempt, guidance });
           const advice = await ask('Product Owner', `Advise the Mission Owner on the product decision.
 Use the current brief and delegated authority. Identify any decision that requires the human.
-This consultation does not revise the brief or accept the candidate. Return {guidance} as a string.`, {
-            brief, guidance, implementation, assurance: mission.assurance, assessmentFailure
+Use the human's recorded direction when it already answers the decision. Return {guidance} for a decision within
+delegated authority, or {question} with one focused question when consequential ambiguity requires the human.
+This consultation does not revise the brief or accept the candidate.`, {
+            brief, guidance, implementation, assurance: mission.assurance, assessmentFailure, productGuidance
           }, undefined, {
-            validate: value => nonempty(value?.guidance) ? undefined : 'Product Owner returned no guidance'
+            validate: value => nonempty(value?.guidance) !== nonempty(value?.question) ? undefined :
+              'Product Owner must supply guidance or one question'
           });
+          if (nonempty(advice.question)) {
+            mission.productQuestion = advice.question.trim();
+            mission.messages.push({ role: 'Product Owner', text: mission.productQuestion });
+            phase(mission, 'clarification', 'Product Owner', mission.productQuestion);
+            return;
+          }
           productGuidance = advice.guidance;
           record(mission, 'Product Owner', 'Recorded product guidance', { attempt, guidance: productGuidance });
         } else {
@@ -736,7 +745,7 @@ Return one concise JSON object {passed, findings, verification, gaps}. Summarize
 of strings identifying material behavior you could not verify and why. Use an empty array when
 there are no material gaps. A lack of observed defects does not establish readiness. Only pass
 when the evidence supports readiness, including coverage of material behavior.`, {
-              brief, original: currentBase(), candidate: mission.candidate, guidance: focus, findings: evidence
+              brief, original: currentBase(), candidate: mission.candidate, guidance: focus, findings: evidence, productGuidance
             }, qa, {
               modelOverride: selected.model,
               validate: value => typeof value?.passed === 'boolean' && nonempty(value.findings) &&
@@ -1172,15 +1181,27 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       console.error(`Mission ${mission.id} could not persist its runtime state: ${error.message}`);
     });
   }
-  function submit(text, id) {
+  function submit(text, id, { conversation, reply, turnEvents } = {}) {
     if (closing) throw stopping;
     if (!nonempty(text) || text.length > 20_000) throw new Error('Enter a request of up to 20,000 characters');
     const mission = id ? read(id) : { id: randomUUID(), target: { repository, base }, messages: [], events: [] };
-    if (!mission || (id && mission.status !== 'clarification')) {
+    if (!mission || (id && mission.status !== 'clarification') ||
+        (conversation && (mission.conversationId !== conversation.id || !mission.productQuestion || mission.archived))) {
       throw new Error('This mission is not awaiting a reply');
     }
     mission.messages.push({ role: 'Human', text: text.trim() });
     delete mission.recoveredOnStartup;
+    if (mission.productQuestion) {
+      if (reply) reply.missionId = mission.id;
+      const question = mission.productQuestion;
+      delete mission.productQuestion;
+      mission.resumeRequested = true;
+      mission.status = 'queued';
+      record(mission, 'Human', 'Recorded product guidance', { question, guidance: text.trim() }, undefined,
+        { conversation, turnEvents });
+      start(mission, { alreadyQueued: true });
+      return mission.id;
+    }
     // Each submit owns a distinct controller, execution budget, pod, and workspace.
     // Do not serialize implementation or QA behind unrelated active missions.
     start(mission);
@@ -1255,6 +1276,8 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     lookupIssue: remote.issue,
     canResumeMission: mission => !mission.archived && isResumable(mission) && !blockedByProvider(mission),
     resumeMission: (conversation, reply, id, turnEvents) => resume(id, { conversation, reply, turnEvents }),
+    answerMission: (conversation, reply, id, turnEvents) =>
+      submit(conversation.messages.at(-2).text, id, { conversation, reply, turnEvents }),
     async inspect(signal, mission, callback) {
       const directory = await mkdtemp(join(data, 'conversation-inspection-'));
       const workspace = join(directory, 'repository');
