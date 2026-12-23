@@ -21,6 +21,18 @@ const runGit = (signal, directory, ...args) => run('git', [
   '-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=!gh auth git-credential', ...args
 ], { cwd: directory, env: cleanGitEnv, signal });
 
+async function cloneBranch(signal, directory, workspace, remote, base) {
+  const args = ['clone', '--no-tags', '--single-branch', '--branch', base, '--', remote, workspace];
+  try { await runGit(signal, directory, ...args); }
+  catch (error) {
+    signal.throwIfAborted();
+    if (existsSync(workspace) || !/Invalid username or token|Authentication failed/i.test(error.message)) throw error;
+    // Retry this read once with a different HTTP transport version. The same
+    // configured credential and repository are used for both requests.
+    await runGit(signal, directory, '-c', 'http.version=HTTP/1.1', ...args);
+  }
+}
+
 export function createFactory({ data, repository, base, agent, remote,
   maxModelCalls, maxRunMs = 30 * 60_000, recoverOnStartup = true,
   model = defaultModel, models = {}, escalationModels = [] }) {
@@ -172,7 +184,7 @@ An API policy or unclassified rejection always requires review and is never a re
     async function checkout(name) {
       mkdirSync(directory, { recursive: true });
       const workspace = join(directory, name);
-      await git(directory, 'clone', '--no-tags', '--single-branch', '--branch', base, '--', remote.remote, workspace);
+      await cloneBranch(signal, directory, workspace, remote.remote, base);
       await git(workspace, 'remote', 'remove', 'origin');
       return workspace;
     }
@@ -695,7 +707,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         mission.recovery = { action: 'assurance', guidance };
         mission.resumeRequested = true;
         phase(mission, 'recovering', 'Runtime', guidance);
-        releasePublication();
+        releasePublication?.();
         releasePublication = undefined;
         return execute(mission, controller, resources);
       }
@@ -730,10 +742,32 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           releasePublication = undefined;
         }
 
-        const checks = await remote.waitForChecks(mission.pr.number, mission.branch, mission.candidate, {
-          signal,
-          onReviewWait: () => record(mission, 'Runtime', 'Waiting for a required GitHub review', { url: mission.pr.url })
-        });
+        if (remote.publishAssurance) {
+          requireEvidence();
+          if (!await requireCurrentBase()) {
+            return await recoverTarget('The target advanced before requesting GitHub assurance. Integrate and verify again.');
+          }
+          const baseCommit = currentBase();
+          const key = digest({ baseCommit, assurance: mission.assurance, acceptance: mission.acceptance });
+          const evidence = {
+            number: mission.pr.number, branch: mission.branch, candidate: mission.candidate, baseCommit, key,
+            summary: `Independent QA passed and the Product Owner accepted the exact candidate for mission ${mission.id}. Brief ${mission.briefId}. Candidate ${mission.candidate}.`
+          };
+          if (await remote.publishAssurance(evidence, { signal })) {
+            record(mission, 'Runtime', 'Requested the configured GitHub assurance workflow', { key, baseCommit, candidate: mission.candidate });
+          }
+        }
+        let checks;
+        try {
+          checks = await remote.waitForChecks(mission.pr.number, mission.branch, mission.candidate, {
+            signal,
+            targetAdvanced: () => mission.targetAdvance?.state === 'pending',
+            onReviewWait: () => record(mission, 'Runtime', 'Waiting for a required GitHub review', { url: mission.pr.url })
+          });
+        } catch (error) {
+          if (error.failure?.kind === 'stale-base-during-ci') return await recoverTarget(error.message);
+          throw error;
+        }
         checkTime();
         record(mission, 'Runtime', 'GitHub CI passed', checks);
         releasePublication = await acquirePublication(signal);
@@ -1016,8 +1050,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       const directory = await mkdtemp(join(data, 'conversation-inspection-'));
       const workspace = join(directory, 'repository');
       try {
-        const git = (...args) => runGit(signal, directory, ...args);
-        await git('clone', '--no-tags', '--single-branch', '--branch', base, '--', remote.remote, workspace);
+        await cloneBranch(signal, directory, workspace, remote.remote, base);
         await runGit(signal, workspace, 'remote', 'remove', 'origin');
         return await callback(workspace);
       } finally { await rm(directory, { force: true, recursive: true }); }

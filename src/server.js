@@ -173,6 +173,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     throw new Error('Invalid configured model ID');
   }
   const checks = (env.FACTORY_CHECKS || '').split(',').map(item => item.trim()).filter(Boolean);
+  const assuranceWorkflow = env.FACTORY_ASSURANCE_WORKFLOW;
+  if (assuranceWorkflow && (!/^[\w.-]+\.ya?ml$/i.test(assuranceWorkflow) || !checks.includes('factory/independent-assurance'))) {
+    throw new Error('FACTORY_ASSURANCE_WORKFLOW needs a workflow filename and factory/independent-assurance in FACTORY_CHECKS');
+  }
   const maxModelCalls = env.FACTORY_MISSION_MODEL_CALLS === undefined ? undefined : Number(env.FACTORY_MISSION_MODEL_CALLS);
   const maxRunMs = Number(env.FACTORY_MISSION_RUN_SECONDS ?? 1800) * 1000;
   const maxTurns = env.FACTORY_AGENT_TURNS === undefined ? undefined : Number(env.FACTORY_AGENT_TURNS);
@@ -187,7 +191,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const agent = createAgents({
     apiKey: env.OPENAI_API_KEY, model, models, escalationModels, prices, maxTurns, maxCompletionTokens, retryTransient: true
   });
-  const remote = github({ repository, base, checks, deploymentEnvironment: env.FACTORY_DEPLOYMENT_ENVIRONMENT });
+  const remote = github({ repository, base, checks, assuranceWorkflow, deploymentEnvironment: env.FACTORY_DEPLOYMENT_ENVIRONMENT });
   const factory = createFactory({
     data: resolve(env.FACTORY_DATA || '.factory-v2'), repository, base, agent, remote, maxModelCalls, maxRunMs,
     model, models, escalationModels,

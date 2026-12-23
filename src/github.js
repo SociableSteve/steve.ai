@@ -7,7 +7,7 @@ const failure = (kind, message, evidence = {}) => Object.assign(new Error(messag
 const transientRead = error => /HTTP 50[0234]\b|connection reset|TLS handshake timeout|i\/o timeout|temporary failure/i
   .test(error.message);
 
-export function github({ repository, base, checks, deploymentEnvironment,
+export function github({ repository, base, checks, deploymentEnvironment, assuranceWorkflow,
   pollMs = 10_000, waitMs = 20 * 60_000, execute = run }) {
   const gh = (args, signal) => execute('gh', args, { signal });
   const pr = (action, args, signal) => gh(['pr', action, ...args, '--repo', repository], signal);
@@ -26,8 +26,25 @@ export function github({ repository, base, checks, deploymentEnvironment,
     String(number), '--json', 'number,url,headRefOid,headRefName,baseRefName,state,isCrossRepository,mergeCommit,reviewDecision,statusCheckRollup'
   ], signal), signal);
 
+  async function publishAssurance({ number, branch, candidate, baseCommit, key, summary }, { signal } = {}) {
+    const current = await view(number, { signal });
+    if (current.headRefOid !== candidate || current.headRefName !== branch ||
+        current.baseRefName !== base || current.isCrossRepository || current.state !== 'OPEN') {
+      throw failure('github-pr-changed', 'The PR no longer matches the independently verified candidate and base');
+    }
+    const check = 'factory/independent-assurance';
+    const query = new URLSearchParams({ check_name: check });
+    const result = await read(() => api(`commits/${candidate}/check-runs?${query}`, signal), signal);
+    if ((result.check_runs ?? []).some(run => run.external_id === key && run.app?.slug === 'github-actions' &&
+        run.name === check && run.conclusion === 'success')) return false;
+    await gh(['workflow', 'run', assuranceWorkflow, '--repo', repository, '--ref', base,
+      '-f', `head=${candidate}`, '-f', `base=${baseCommit}`, '-f', `key=${key}`, '-f', `pull=${number}`, '-f', `summary=${summary}`], signal);
+    return true;
+  }
+
   return {
     remote: `https://github.com/${repository}.git`,
+    ...(assuranceWorkflow && { publishAssurance }),
     lookup: view,
     async publish({ branch, candidate, brief, id }, { signal } = {}) {
       const existing = await read(() => pr('list', [
@@ -39,13 +56,14 @@ export function github({ repository, base, checks, deploymentEnvironment,
       ], signal)).pathname.split('/').at(-1));
       return view(number, { signal });
     },
-    async waitForChecks(number, branch, candidate, { signal, onReviewWait } = {}) {
+    async waitForChecks(number, branch, candidate, { signal, onReviewWait, targetAdvanced } = {}) {
       const deadline = Date.now() + waitMs;
       let rollup;
       let missing;
       let reviewRequired;
       let reportedReviewWait = false;
       do {
+        if (targetAdvanced?.()) throw failure('stale-base-during-ci', 'The target advanced during CI. Integrate and verify again.');
         const current = await view(number, { signal });
         if (current.headRefOid !== candidate || current.headRefName !== branch ||
             current.baseRefName !== base || current.isCrossRepository || current.state !== 'OPEN') {

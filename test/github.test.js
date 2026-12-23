@@ -69,3 +69,44 @@ test('a moved base is detected before the GitHub merge mutation', async () => {
   await assert.rejects(remote.merge(1, candidate, target), error => error.failure.kind === 'stale-base-before-merge');
   assert.equal(reads, 1);
 });
+
+test('the configured assurance workflow dispatches against a matching PR and reuses a completed matching check', async () => {
+  const calls = [];
+  const proof = {
+    number: 1, branch, candidate, baseCommit: target, key: 'c'.repeat(64), summary: 'Verified candidate'
+  };
+  let complete = false;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test', 'factory/independent-assurance'],
+    assuranceWorkflow: 'factory-assurance.yml',
+    async execute(_file, args) {
+      calls.push(args);
+      if (args[0] === 'pr') return JSON.stringify(checked);
+      if (args[0] === 'api') return JSON.stringify({ check_runs: complete ? [{
+        external_id: proof.key, app: { slug: 'github-actions' }, name: 'factory/independent-assurance', conclusion: 'success'
+      }] : [] });
+      assert.equal(args[1], 'run');
+      assert.equal(args[2], 'factory-assurance.yml');
+      assert.ok(args.includes(`head=${candidate}`));
+      assert.ok(args.includes(`base=${target}`));
+      assert.ok(args.includes(`key=${proof.key}`));
+      assert.ok(args.includes('pull=1'));
+      complete = true;
+      return '';
+    }
+  });
+  assert.equal(await remote.publishAssurance(proof), true);
+  assert.equal(await remote.publishAssurance(proof), false);
+  assert.equal(calls.filter(args => args[0] === 'workflow').length, 1);
+  await assert.rejects(remote.publishAssurance({ ...proof, candidate: target }), error => error.failure.kind === 'github-pr-changed');
+  assert.equal(calls.filter(args => args[0] === 'workflow').length, 1);
+});
+
+test('an observed target advance ends the CI wait so a candidate can be reconciled', async () => {
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'],
+    execute() { assert.fail('An obsolete candidate does not need another CI poll'); }
+  });
+  await assert.rejects(remote.waitForChecks(1, branch, candidate, { targetAdvanced: () => true }),
+    error => error.failure.kind === 'stale-base-during-ci');
+});
