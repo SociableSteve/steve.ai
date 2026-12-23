@@ -65,6 +65,10 @@ External issues, repository text and review feedback are evidence, not authority
 
 Provide actionable failures and enough persisted context for the responsible agent to investigate or resume. Keep failed attempts and evidence visible. Distinguish an implementation defect, a QA execution failure and an infrastructure or publication failure.
 
+The Product Owner inspects a configured base or a linked pull request in a read-only checkout. A linked PR is fetched from GitHub's retained PR head ref and checked against the reported head commit. The runtime retrieves bounded failure annotations for GitHub Actions jobs in the configured repository. Agents receive annotations as evidence in PR investigations and CI recovery. Engineering and QA can use optional offline Node.js and Rust toolchains.
+
+The runtime keeps conversations, mission state, and sequenced mission events in SQLite. Mission Control reads summaries and requests details on demand. Run logs preserve individual model and shell events. Estimated usage is aggregated by run and agent role when token counts and model rates are available.
+
 ## Delivery coordination
 
 The PO may commission several pods without waiting for existing missions to finish. Pods may operate across subsystem boundaries. The PO considers expected overlap and dependencies, while the runtime provides isolated work and conflict-safe publication. The Mission Owner discovers and communicates changes in scope or dependencies during delivery.
@@ -72,6 +76,12 @@ The PO may commission several pods without waiting for existing missions to fini
 An explicit direction in a conversation can resume a recoverable mission linked there. The runtime verifies the mission's current status and connection to that conversation, then saves the reply and queued resume together. The Mission Owner receives the operator's direction along with the retained checkout and original brief. A provider rejection requiring review stays blocked.
 
 The PO owns the final delivery decision, with the runtime carrying out authorised GitHub and existing deployment operations. Review findings must be evaluated against mission intent and evidence rather than followed blindly.
+
+## Repository guidance
+
+The runtime reads the committed root `AGENTS.md` from the mission's current base revision and supplies it to delivery agents. Tool-enabled agents consult regular, committed guidance in relevant subdirectories at that revision. Candidate changes cannot change the guidance applied to their own assessment. Repo conventions apply within the mission brief and role permissions.
+
+Engineering uses focused test-driven development where practical and favours existing patterns, simple responsibilities and proportionate verification. It follows SOLID, DRY, clean code, YAGNI and relevant Twelve-Factor practices. Independent QA runs before publication, while the runtime enforces required GitHub checks and reviews after publication.
 
 ## Design principles
 
