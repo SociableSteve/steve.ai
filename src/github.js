@@ -157,6 +157,24 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     }
   }
 
+  async function withReviewBudget(number, deadline, signal, operation) {
+    const timeout = () => failure('github-review-recheck-timeout', 'Timed out confirming GitHub review feedback', { number });
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw timeout();
+    const budget = AbortSignal.timeout(remaining);
+    const reviewSignal = signal ? AbortSignal.any([signal, budget]) : budget;
+    try {
+      const result = await operation(reviewSignal);
+      signal?.throwIfAborted();
+      if (Date.now() >= deadline) throw timeout();
+      return result;
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (budget.aborted) throw timeout();
+      throw error;
+    }
+  }
+
   async function assuranceRun(candidate, key, signal) {
     const query = new URLSearchParams({ check_name: assuranceCheck, filter: 'all', per_page: '100' });
     const result = await read(() => api(`commits/${candidate}/check-runs?${query}`, signal), signal);
@@ -188,6 +206,10 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         body: issue.body?.slice(0, 8000).toWellFormed(), truncated: issue.body?.length > 8000 };
     },
     failedCheckDetails,
+    async refreshReviewFeedback(number, branch, candidate, { signal } = {}) {
+      return withReviewBudget(number, Date.now() + waitMs, signal, reviewSignal =>
+        reviewFeedback(number, branch, candidate, reviewSignal));
+    },
     hasFailedChecks(current, { assuranceKey } = {}) {
       return failedChecks(describeChecks(current.statusCheckRollup)).some(check => !assuranceKey || check.name !== assuranceCheck);
     },
@@ -213,33 +235,24 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       let reportedReviewWait = false;
       do {
         if (targetAdvanced?.()) throw failure('stale-base-during-ci', 'The target advanced during CI. Integrate and verify again.');
-        const current = await view(number, { signal });
+        const current = recheckingReview
+          ? await withReviewBudget(number, deadline, signal, reviewSignal => view(number, { signal: reviewSignal }))
+          : await view(number, { signal });
         recheckingReview = false;
         if (!matchesCandidate(current, branch, candidate)) {
           throw new Error('PR no longer targets the approved candidate and base');
         }
         if (current.reviewDecision === 'CHANGES_REQUESTED') {
-          const remaining = deadline - Date.now();
-          const recheckTimeout = () => failure(
-            'github-review-recheck-timeout', 'Timed out confirming GitHub review feedback', { number }
-          );
-          if (remaining <= 0) throw recheckTimeout();
-          const budget = AbortSignal.timeout(remaining);
-          const reviewSignal = signal ? AbortSignal.any([signal, budget]) : budget;
-          let feedback;
-          try {
-            feedback = await reviewFeedback(number, branch, candidate, reviewSignal);
+          const feedback = await withReviewBudget(number, deadline, signal, async reviewSignal => {
+            const feedback = await reviewFeedback(number, branch, candidate, reviewSignal);
             if (feedback.feedbackUnavailable) {
               const refreshed = await view(number, { signal: reviewSignal });
               if (!matchesCandidate(refreshed, branch, candidate) || refreshed.reviewDecision !== 'CHANGES_REQUESTED') {
-                feedback = { changed: true };
+                return { changed: true };
               }
             }
-          } catch (error) {
-            signal?.throwIfAborted();
-            if (budget.aborted) throw recheckTimeout();
-            throw error;
-          }
+            return feedback;
+          });
           if (targetAdvanced?.()) throw failure('stale-base-during-ci', 'The target advanced during CI. Integrate and verify again.');
           if (feedback.changed) {
             recheckingReview = true;

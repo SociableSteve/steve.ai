@@ -85,7 +85,7 @@ When an operator configures a concurrency limit, work beyond the available deliv
 
 The PO owns the final delivery decision, with the runtime carrying out authorised GitHub and existing deployment operations. Review findings must be evaluated against mission intent and evidence rather than followed blindly.
 
-When GitHub reports changes requested, the runtime supplies the Mission Owner with bounded summaries and current unresolved inline feedback from blocking reviewers. The pod can address findings within the brief and rerun independent QA on any changed candidate. Required GitHub review remains a merge gate.
+When GitHub reports changes requested, the runtime supplies the Mission Owner with bounded summaries and current unresolved inline feedback from blocking reviewers. The runtime refreshes that feedback before commissioning remediation and returns to CI when the review changes. The pod can address findings within the brief and rerun independent QA on any changed candidate. Required GitHub review remains a merge gate.
 
 Once required checks pass, a mission waiting on GitHub review releases its active run and keeps the published candidate and approval evidence. The runtime polls the PR after a restart and resumes GitHub verification when the review state changes or CI fails. Changed candidates or bases still require fresh verification.
 

@@ -25,7 +25,7 @@ async function fixture(t, {
   recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [],
   qaFollowUpModel, maxModelCalls, maxRunMs, maxConcurrentMissions, slowBriefing = false, lostMergeResponse = false,
   loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
-  repositoryGuidance
+  repositoryGuidance, requestedChanges
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
@@ -47,7 +47,12 @@ async function fixture(t, {
   const repository = 'owner/test';
   let mergedCandidate;
   let publishedCandidate;
-  let reviewDecision = requiredReview ? 'REVIEW_REQUIRED' : undefined;
+  let reviewDecision = requestedChanges ? 'CHANGES_REQUESTED' : requiredReview ? 'REVIEW_REQUIRED' : undefined;
+  const feedback = {
+    reviews: [{ reviewer: 'reviewer', body: 'Add evidence for the edge case.' }],
+    comments: [{ path: 'answer.txt', body: 'Document the rounding boundary.' }],
+    feedbackTruncated: false
+  };
   let failingReviewChecks = false;
   let lostLookup = false;
   let target = initial;
@@ -88,6 +93,11 @@ async function fixture(t, {
         return { guidance: 'Keep the same brief and verify the rounding boundary independently.' };
       }
       if (role === 'Product Owner') return { accepted: true, reason: 'Pod evidence supports the brief.' };
+      if (role === 'Mission Owner' && input.blocker?.failure?.kind === 'github-review-changes') {
+        assert.deepEqual(input.blocker.failure.comments, feedback.comments);
+        if (requestedChanges === 'approved-during-investigation') reviewDecision = 'APPROVED';
+        return { action: 'engineering', summary: 'Document the rounding boundary raised in review.' };
+      }
       if (role === 'Mission Owner' && input.blocker && input.completedWork &&
           (recoverAutonomously || recoveryInvestigationFails)) {
         if (recoveryInvestigationFails) throw new Error('Mission Owner investigation failed');
@@ -138,6 +148,12 @@ async function fixture(t, {
         assert.equal(Object.hasOwn(input.findings ?? {}, 'assessmentFailure'), false);
         assert.equal(Object.hasOwn(input, 'assessmentFailure'), false);
         assert.ok(!readOnly);
+        if (input.reviewFeedback) {
+          assert.equal(requestedChanges, 'fix');
+          assert.deepEqual(input.reviewFeedback, feedback);
+          await writeFile(join(directory, 'rounding.txt'), 'Documented rounding boundary.\n');
+          reviewDecision = 'REVIEW_REQUIRED';
+        }
         if (recoveryFailureType === 'unclassified') {
           throw Object.assign(new Error('Provider rejection body could not be read'), { failure: {
             kind: 'model-transport', stage: 'response-body', httpStatus: 400, rejectionUnclassified: true
@@ -251,6 +267,11 @@ async function fixture(t, {
         };
       },
       hasFailedChecks: current => current.failingReviewChecks,
+      async refreshReviewFeedback(number, branch, candidate) {
+        assert.equal(number, 1);
+        assert.deepEqual({ branch, candidate }, publishedCandidate);
+        return reviewDecision === 'CHANGES_REQUESTED' ? feedback : { changed: true };
+      },
       async publish({ branch, candidate, assurance }) {
         calls.push('Publish');
         assert.equal(assurance.candidate, candidate);
@@ -262,6 +283,9 @@ async function fixture(t, {
         calls.push('CI');
         if (failingReviewChecks) {
           throw Object.assign(new Error('CI failed while review was pending'), { failure: { kind: 'github-ci-failed' } });
+        }
+        if (reviewDecision === 'CHANGES_REQUESTED') {
+          throw Object.assign(new Error('PR review requests changes'), { failure: { kind: 'github-review-changes', ...feedback } });
         }
         if (reviewDecision === 'REVIEW_REQUIRED') {
           assert.equal(deferReview, true);
@@ -275,6 +299,7 @@ async function fixture(t, {
       },
       async merge(number, candidate, expectedBase, { reconciledActiveTarget } = {}) {
         calls.push('Merge');
+        if (requestedChanges) assert.equal(reviewDecision, 'APPROVED');
         assert.equal(expectedBase, target);
         if (requiredReview && target !== initial) assert.equal(reconciledActiveTarget, true);
         if (stale) throw new Error('Candidate SHA no longer matches PR head');
@@ -732,6 +757,38 @@ test('a required GitHub review parks a mission and automatically resumes it afte
   assert.equal(calls.filter(role => role === 'QA').length, 1);
   assert.equal(calls.filter(role => role === 'Publish').length, 1);
   assert.equal(calls.filter(role => role === 'CI').length, 2);
+});
+
+test('GitHub changes reach Engineering, then the repaired head passes fresh QA and still waits for review', async t => {
+  const { factory, calls, url, approveReview, engineeringInputs, qaInputs } = await fixture(t, { requestedChanges: 'fix' });
+  const id = await submit(url);
+  const waiting = await waitFor(factory, id, ['awaiting-review', 'blocked']);
+  assert.equal(waiting.status, 'awaiting-review', JSON.stringify(waiting.blocker));
+  assert.equal(engineeringInputs.length, 2);
+  assert.equal(engineeringInputs[0].input.reviewFeedback, undefined);
+  assert.equal(engineeringInputs[1].input.reviewFeedback.comments[0].path, 'answer.txt');
+  assert.equal(qaInputs.length, 2);
+  assert.notEqual(qaInputs[0].candidate, qaInputs[1].candidate);
+  assert.equal(waiting.candidate, qaInputs[1].candidate);
+  assert.equal(waiting.assurance.candidate, waiting.candidate);
+  assert.equal(waiting.acceptance.candidate, waiting.candidate);
+  assert.ok(!calls.includes('Merge'));
+  approveReview();
+  const delivered = await waitFor(factory, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(delivered.candidate, waiting.candidate);
+  assert.equal(qaInputs.length, 2);
+});
+
+test('a GitHub approval that arrives during the recovery decision skips stale Engineering work', async t => {
+  const { factory, calls, url, engineeringInputs, qaInputs } = await fixture(t, { requestedChanges: 'approved-during-investigation' });
+  const id = await submit(url);
+  const delivered = await waitFor(factory, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(engineeringInputs.length, 1);
+  assert.equal(qaInputs.length, 1);
+  assert.equal(calls.filter(role => role === 'Publish').length, 1);
+  assert.ok(delivered.events.some(event => event.message === 'Rechecking GitHub after review feedback changed'));
 });
 
 test('cancelling a parked review prevents an approval from resuming it', async t => {

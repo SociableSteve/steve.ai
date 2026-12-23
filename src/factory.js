@@ -16,7 +16,8 @@ const assessmentEvents = new Set(['Independent assessment failed to complete',
   'Independent assessment recorded', 'Independent QA reported material verification gaps']);
 const requiresReview = failure => failure?.kind === 'provider-policy' || failure?.rejectionUnclassified === true;
 const stopRecovery = failure => requiresReview(failure) || failure?.retryDeferred ||
-  ['provider-request', 'provider-quota', 'github-review-required', 'assurance-no-progress'].includes(failure?.kind);
+  ['provider-request', 'provider-quota', 'github-review-required', 'github-review-recheck-timeout',
+    'github-review-feedback-unavailable', 'assurance-no-progress'].includes(failure?.kind);
 function historicalFailure(failure) {
   if (failure?.kind !== 'github-review-changes') return failure;
   return { kind: failure.kind, during: failure.during, url: failure.url };
@@ -651,6 +652,21 @@ For an engineering or assurance action, you may optionally include {model, model
         mission.deliveryAttempt = attempt;
         const previousAssurance = mission.assurance;
         if (action === 'engineering') {
+          if (currentReview) {
+            const feedback = currentReview.candidate === mission.candidate &&
+              await remote.refreshReviewFeedback(mission.pr.number, mission.branch, mission.candidate, { signal });
+            if (feedback?.feedbackUnavailable) {
+              throw Object.assign(new Error('Could not verify that the GitHub review feedback is still current'), {
+                failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
+              });
+            }
+            if (!feedback || feedback.changed || digest(feedback) !== digest(currentReview.feedback)) {
+              mission.recovery = { reviewIdentity: { candidate: currentReview.candidate, number: mission.pr.number } };
+              mission.resumeRequested = true;
+              phase(mission, 'recovering', 'Runtime', 'Rechecking GitHub after review feedback changed');
+              return await execute(mission, controller, resources);
+            }
+          }
           const selected = assignment('Engineering', action === outcome.action ? outcome.model : undefined, outcome.modelReason);
           phase(mission, 'implementation', 'Mission Owner',
             attempt === 1 ? 'Commissioned Engineering' : 'Commissioned Engineering follow-up',
@@ -664,7 +680,7 @@ the resolution. Decide how best to verify the changes. Report any important beha
 not verify and why. Return {summary, verification, gaps}. The first two are strings and gaps
 is an array of strings about material unverified behavior. Use an empty array when there are no such gaps.`, {
             brief, guidance, previousAssurance, previousImplementation: implementation, recovery,
-            reviewFeedback: currentReview?.candidate === mission.candidate ? currentReview?.feedback : undefined,
+            reviewFeedback: currentReview?.feedback,
             findings: { previousAssurance, recovery }
           }, engineering, {
             modelOverride: selected.model,
@@ -971,7 +987,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
                 mission.recovery.reviewIdentity = { candidate: mission.candidate, number: mission.pr.number };
                 resources.currentReview = {
                   candidate: mission.candidate,
-                  feedback: { reviews: failure.reviews, comments: failure.comments, truncated: failure.feedbackTruncated }
+                  feedback: { reviews: failure.reviews, comments: failure.comments, feedbackTruncated: failure.feedbackTruncated }
                 };
               }
               mission.resumeRequested = true;

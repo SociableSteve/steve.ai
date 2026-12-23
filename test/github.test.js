@@ -151,6 +151,29 @@ test('review feedback reads share the remaining CI time budget', async () => {
     error => error.failure?.kind === 'github-review-recheck-timeout');
 });
 
+test('a changed review decision cannot return CI success after the recheck deadline', async () => {
+  let views = 0;
+  let cancelled = false;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], waitMs: 50,
+    async execute(_file, args, { signal }) {
+      if (args[0] === 'api') {
+        return JSON.stringify({ data: { repository: { pullRequest: { ...checked, reviewDecision: 'APPROVED' } } } });
+      }
+      if (++views === 1) return JSON.stringify({ ...checked, reviewDecision: 'CHANGES_REQUESTED' });
+      try { await delay(100, undefined, { signal }); }
+      catch (error) {
+        cancelled = true;
+        throw error;
+      }
+      return JSON.stringify({ ...checked, reviewDecision: 'APPROVED' });
+    }
+  });
+  await assert.rejects(remote.waitForChecks(1, branch, candidate),
+    error => error.failure?.kind === 'github-review-recheck-timeout');
+  assert.equal(cancelled, true);
+});
+
 test('a factory with a durable review monitor can release CI immediately while approval is required', async () => {
   let reads = 0;
   const remote = github({
