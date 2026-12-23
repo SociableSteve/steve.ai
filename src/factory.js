@@ -329,6 +329,36 @@ Return {action, summary} with the reason and concrete guidance for any follow-up
       }
       for (;;) {
         checkTime();
+        if (mission.targetAdvance?.state === 'pending' && targetTip !== mission.targetAdvance.revision) {
+          // Fetching and merging is done by this serialized mission runner, never the polling task.
+          await git(engineering, 'fetch', '--no-tags', '--', remote.remote, `refs/heads/${base}`);
+          const fetched = await git(engineering, 'rev-parse', 'FETCH_HEAD');
+          if (fetched !== mission.targetAdvance.revision) {
+            mission.targetAdvance = { ...mission.targetAdvance, state: 'superseded', latestFetched: fetched };
+            record(mission, 'Runtime', 'Target advance notification was stale; fetched newer target revision', {
+              notified: mission.targetAdvance.revision, fetched
+            });
+          }
+          targetTip = fetched;
+          if (await git(engineering, 'merge-base', currentBase(), targetTip) !== currentBase()) {
+            throw new Error('Target branch history changed non-fast-forward. Human investigation is required.');
+          }
+          const conflicts = await integrateTarget();
+          if (conflicts.length) {
+            mission.targetAdvance.state = 'conflict';
+            recovery = { candidate: await git(engineering, 'rev-parse', 'HEAD'), target: targetTip, conflicts };
+            outcome = { action: 'engineering', summary: 'Resolve target integration conflicts without discarding either side.' };
+          } else {
+            mission.targetAdvance = { ...mission.targetAdvance, revision: targetTip, state: 'integrated' };
+            mission.candidate = await git(engineering, 'rev-parse', 'HEAD');
+            delete mission.assurance; delete mission.acceptance;
+            record(mission, 'Runtime', 'Target advance integrated; independent verification required', {
+              target: targetTip, candidate: mission.candidate
+            });
+            recovery = { candidate: mission.candidate, target: targetTip, conflicts: [], integrated: true };
+            outcome = { action: 'assurance', summary: 'Independently verify the newly integrated target and candidate.' };
+          }
+        }
         if (outcome.action === 'blocked') {
           phase(mission, 'blocked', 'Mission Owner', outcome.summary, { during: mission.status });
           return;
@@ -544,6 +574,7 @@ Return {action, summary}.`, {
       if (!runState) {
         clearTimeout(deadlineTimer);
         active.delete(mission.id);
+        if (!active.size && targetPoll) { clearInterval(targetPoll); targetPoll = undefined; }
       }
     }
   }
@@ -551,6 +582,38 @@ Return {action, summary}.`, {
   // A single asynchronous pod is sufficient for this increment.
   let busy = false;
   const active = new Map();
+  let targetPoll;
+
+  async function reconcileActiveTargets() {
+    // Only probe missions currently executing. Delivery itself keeps its stricter last-moment
+    // target check; a notification never authorizes skipping QA or other safeguards.
+    for (const [id, controller] of active) {
+      if (controller.signal.aborted) continue;
+      const mission = read(id);
+      if (!mission?.target || !mission.branch || !mission.original ||
+          !['engineering', 'assurance', 'evaluation', 'publication', 'ci', 'merge'].includes(mission.status)) continue;
+      try {
+        const latest = await run('git', ['ls-remote', '--exit-code', remote.remote, `refs/heads/${base}`], {
+          env: cleanGitEnv, timeout: 15_000
+        });
+        const revision = latest.split(/\s/)[0];
+        if (!/^[0-9a-f]{40,64}$/i.test(revision) || revision === (mission.integratedBase ?? mission.original)) continue;
+        if (!mission.targetAdvance || mission.targetAdvance.revision !== revision) {
+          mission.targetAdvance = { revision, detectedAt: new Date().toISOString(), state: 'pending' };
+          record(mission, 'Runtime', 'Target branch advance detected during active mission', {
+            base, revision, previous: mission.integratedBase ?? mission.original
+          });
+        }
+        if (mission.status === 'publication' || mission.status === 'ci' || mission.status === 'merge') {
+          // Existing publication can race with a new target. Abort it and preserve its recorded
+          // candidate; resume will fetch/integrate and independently assess that exact revision.
+          controller.abort(new Error('Target branch advanced during delivery; integration and independent verification required'));
+        }
+      } catch (error) {
+        if (error.name !== 'AbortError') record(mission, 'Runtime', 'Target advance check failed', { reason: error.message });
+      }
+    }
+  }
   function start(mission) {
     if (mission.cancelRequested) {
       delete mission.cancelRequested;
@@ -561,6 +624,10 @@ Return {action, summary}.`, {
     busy = true;
     const controller = new AbortController();
     active.set(mission.id, controller);
+    if (!targetPoll) {
+      targetPoll = setInterval(() => { void reconcileActiveTargets(); }, 1_000);
+      targetPoll.unref();
+    }
     phase(mission, 'queued', 'Runtime', 'Request queued');
     void execute(mission, controller).finally(() => {
       busy = false;
@@ -612,5 +679,5 @@ Return {action, summary}.`, {
     enqueue(mission);
     return mission.id;
   }
-  return { list, submit, resume, cancel, close: () => db.close() };
+  return { list, submit, resume, cancel, close: () => { if (targetPoll) clearInterval(targetPoll); db.close(); } };
 }
