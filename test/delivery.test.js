@@ -19,13 +19,20 @@ async function waitFor(factory, id, statuses) {
   assert.fail(JSON.stringify(factory.list()));
 }
 
+function providerThrottle(cooldownMs) {
+  return Object.assign(new Error('Model API returned HTTP 429'), { failure: {
+    kind: 'transient', code: 'rate_limit_exceeded', httpStatus: 429, retryDeferred: true,
+    rateLimitRetryAt: new Date(Date.now() + cooldownMs).toISOString()
+  } });
+}
+
 async function fixture(t, {
   defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false,
   qaPasses, interruptEngineering = false, recoverAutonomously = false, recoveryTargetNonFastForward = false,
   recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [],
   qaFollowUpModel, maxModelCalls, maxRunMs, maxConcurrentMissions, slowBriefing = false, lostMergeResponse = false,
   loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
-  repositoryGuidance, throttledBriefings = 0, cooldownMs = 2000
+  repositoryGuidance, throttledBriefings = 0, cooldownMs = 2000, observeAgent
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
@@ -57,6 +64,7 @@ async function fixture(t, {
     agent: async (role, instructions, input, { directory, readOnly, record, beforeModel, signal, modelOverride }) => {
       beforeModel();
       calls.push(role);
+      observeAgent?.(role, input, calls.length);
       if (modelOverride) actualModels.push({ role, model: modelOverride });
       if (slowBriefing) await delay(10_000, undefined, { signal });
       record('Model response', { usage: { total_tokens: 10 } });
@@ -83,10 +91,7 @@ async function fixture(t, {
       }
       if (role === 'Product Owner' && input.messages?.[0].text === 'Please verify the answer after throttling.' &&
           cooldownAttempts++ < throttledBriefings) {
-        throw Object.assign(new Error('Model API returned HTTP 429'), { failure: {
-          kind: 'transient', code: 'rate_limit_exceeded', httpStatus: 429, retryDeferred: true,
-          rateLimitRetryAt: new Date(Date.now() + cooldownMs).toISOString()
-        } });
+        throw providerThrottle(cooldownMs);
       }
       if (role === 'Product Owner' && input.messages) return {
         objective: 'Set the answer', requirements: ['Set the requested answer'],
@@ -98,6 +103,7 @@ async function fixture(t, {
       if (role === 'Product Owner') return { accepted: true, reason: 'Pod evidence supports the brief.' };
       if (role === 'Mission Owner' && input.blocker && input.completedWork &&
           (recoverAutonomously || recoveryInvestigationFails)) {
+        if (recoveryFailureType === 'cooldown-investigation' && cooldownAttempts++ === 0) throw providerThrottle(cooldownMs);
         if (recoveryInvestigationFails) throw new Error('Mission Owner investigation failed');
         if (input.blocker.reason === 'Engineering retry failed differently') {
           return { action: 'blocked', summary: 'No remaining viable Engineering approach.' };
@@ -1078,6 +1084,41 @@ test('cooldown recovery preserves model-call limits and does not retry endlessly
   assert.equal(blocked.providerCooldowns, 2);
   assert.equal(blocked.providerRetryAt, undefined);
   assert.deepEqual(limited.calls, ['Product Owner', 'Product Owner', 'Product Owner']);
+});
+
+test('a restarted cooldown retains the active-time budget and excludes time spent waiting', async t => {
+  let clock = 100;
+  const remaining = [];
+  t.mock.method(performance, 'now', () => clock);
+  const { factory, url, restartAfterShutdown } = await fixture(t, {
+    throttledBriefings: 1, cooldownMs: 200, maxRunMs: 5000,
+    observeAgent(_role, input, calls) {
+      if (calls === 1) clock += 1800;
+      if (input.resources) remaining.push(input.resources.secondsRemaining);
+    }
+  });
+  const id = await submit(url, 'Please verify the answer after throttling.');
+  const waiting = await waitFor(factory, id, ['queued']);
+  assert.equal(waiting.providerRetryBudget.remainingMs, 3200);
+  clock += 45_000;
+  const restart = await restartAfterShutdown();
+  const delivered = await waitFor(restart, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.deepEqual(remaining, [3]);
+});
+
+test('a provider cooldown during failure investigation preserves the original blocker and work', async t => {
+  const { factory, url } = await fixture(t, {
+    interruptEngineering: true, recoverAutonomously: true, recoveryFailureType: 'cooldown-investigation', cooldownMs: 250
+  });
+  const id = await submit(url);
+  const waiting = await waitFor(factory, id, ['queued']);
+  assert.equal(waiting.blocker.reason, 'Engineering interrupted');
+  assert.equal(waiting.blocker.investigationFailure.failure.httpStatus, 429);
+  const delivered = await waitFor(factory, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.ok(delivered.events.some(event => event.message === 'Execution failure detected' &&
+    event.evidence.reason === 'Engineering interrupted'));
 });
 
 test('active target reconciliation integrates the newest tip and obtains fresh QA', async t => {

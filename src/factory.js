@@ -189,6 +189,26 @@ An API policy or unclassified rejection always requires review and is never a re
       if (maxModelCalls !== undefined && resources.modelCalls >= maxModelCalls) throw new Error('Mission model call limit reached');
       resources.modelCalls++;
     }
+    function parkForProvider(failure) {
+      const retryAt = Date.parse(failure?.rateLimitRetryAt);
+      const remainingMs = Math.floor(deadline - performance.now());
+      const delays = mission.providerCooldowns ?? 0;
+      if (!signal.aborted && !terminalDecision && failure?.kind === 'transient' && failure.httpStatus === 429 &&
+          failure.code === 'rate_limit_exceeded' && !requiresReview(failure) &&
+          Number.isFinite(retryAt) && retryAt > Date.now() && retryAt <= Date.now() + 60 * 60_000 &&
+          delays < providerCooldownLimit && remainingMs > 0 &&
+          (maxModelCalls === undefined || resources.modelCalls < maxModelCalls)) {
+        mission.providerCooldowns = delays + 1;
+        mission.providerRetryAt = failure.rateLimitRetryAt;
+        mission.providerRetryBudget = { remainingMs, modelCalls: resources.modelCalls, failedAssessments: [...resources.failedAssessments] };
+        mission.resumeRequested = Boolean(mission.plan);
+        mission.queueOrder = queueOrder = Math.max(Date.now(), queueOrder + 1);
+        phase(mission, 'queued', 'Runtime', 'Waiting for the provider rate limit to reset', { retryAt: mission.providerRetryAt });
+        waitingMissions.set(mission.id, mission);
+        return true;
+      }
+      return false;
+    }
     async function ask(role, instructions, input, directory, { readOnly, validate, modelOverride } = {}) {
       checkTime();
       const authority = role === 'Engineering'
@@ -923,23 +943,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         // Record the underlying cause before any recovery attempt. Investigation errors are
         // secondary evidence and must never replace the operation failure.
         record(mission, 'Runtime', 'Execution failure detected', mission.blocker);
-        const retryAt = Date.parse(failure.rateLimitRetryAt);
-        const remainingMs = Math.floor(deadline - performance.now());
-        const delays = mission.providerCooldowns ?? 0;
-        if (!signal.aborted && !terminalDecision && failure.kind === 'transient' && failure.httpStatus === 429 &&
-            failure.code === 'rate_limit_exceeded' && !requiresReview(failure) &&
-            Number.isFinite(retryAt) && retryAt > Date.now() && retryAt <= Date.now() + 60 * 60_000 &&
-            delays < providerCooldownLimit && remainingMs > 0 &&
-            (maxModelCalls === undefined || resources.modelCalls < maxModelCalls)) {
-          mission.providerCooldowns = delays + 1;
-          mission.providerRetryAt = failure.rateLimitRetryAt;
-          mission.providerRetryBudget = { remainingMs, modelCalls: resources.modelCalls, failedAssessments: [...resources.failedAssessments] };
-          mission.resumeRequested = Boolean(mission.plan);
-          mission.queueOrder = queueOrder = Math.max(Date.now(), queueOrder + 1);
-          phase(mission, 'queued', 'Runtime', 'Waiting for the provider rate limit to reset', { retryAt: mission.providerRetryAt });
-          waitingMissions.set(mission.id, mission);
-          return;
-        }
+        if (parkForProvider(failure)) return;
         const canInvestigate = !stopRecovery(failure) && !terminalDecision && mission.brief && mission.plan && !signal.aborted &&
           (maxModelCalls === undefined || resources.modelCalls < maxModelCalls);
         if (canInvestigate) {
@@ -984,6 +988,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
             record(mission, 'Mission Owner', 'Failure investigation could not complete', {
               ...investigationFailure, blocker: mission.blocker
             });
+            if (parkForProvider(investigationError.failure)) return;
           }
         }
         phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
