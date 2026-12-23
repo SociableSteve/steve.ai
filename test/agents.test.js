@@ -359,6 +359,34 @@ test('temporary model throttling retries the same turn but policy and exhausted 
   }
 });
 
+test('a long provider cooldown is available only for an explicit, bounded rate limit', async t => {
+  for (const [status, code, header, expected] of [
+    [429, 'rate_limit_exceeded', '45', true],
+    [429, 'rate_limit_exceeded', '7200', false],
+    [429, 'rate_limit_exceeded', 'invalid', false],
+    [429, 'insufficient_quota', '45', false],
+    [429, 'invalid_prompt', '45', false],
+    [429, undefined, '45', false],
+    [503, 'rate_limit_exceeded', '45', false]
+  ]) {
+    const fetch = t.mock.method(globalThis, 'fetch', async () =>
+      Response.json({ error: { code } }, { status, headers: { 'retry-after': header } }));
+    const agent = createAgents({ apiKey: 'fixture', maxTurns: 2, retryTransient: true });
+    const events = [];
+    await assert.rejects(agent('Engineering', 'Implement changes.', {}, {
+      directory: '/fixture', record: (message, evidence) => events.push({ message, evidence })
+    }), error => {
+      const { rateLimitRetryAt, receivedAt } = error.failure;
+      if (expected) {
+        assert.equal(Date.parse(rateLimitRetryAt) - Date.parse(receivedAt), 45_000);
+        assert.equal(events.at(-1).evidence.rateLimitRetryAt, rateLimitRetryAt);
+      } else assert.equal(rateLimitRetryAt, undefined);
+      return true;
+    });
+    fetch.mock.restore();
+  }
+});
+
 
 test('approved escalation changes the requested model and prices cached tokens at the configured rate', async t => {
   const requests = [];
