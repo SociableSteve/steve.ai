@@ -284,6 +284,7 @@
   const articles = new Map();
   // These are the terminal statuses defined by the mission lifecycle.
   const terminalStatuses = new Set(['blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled']);
+  const finishedStatuses = new Set(['delivered', 'satisfied', 'answered', 'cancelled']);
   function applyMissionFilters() {
     const search = (missionSearch?.value ?? '').trim().toLowerCase();
     const filter = missionFilter?.value;
@@ -291,17 +292,18 @@
     let active = 0;
     for (const view of articles.values()) {
       const { article, mission, title } = view;
-      const state = article.dataset.tone;
-      const category = state === 'attention' ? state :
-        activeStatuses.has(mission.status) || mission.status === 'awaiting-review' ? 'active' : 'finished';
-      const matchesStatus = !filter || category === filter;
+      const inProgress = activeStatuses.has(mission.status) || mission.status === 'awaiting-review';
+      const matchesStatus = !filter || {
+        attention: article.dataset.tone === 'attention', active: inProgress, finished: finishedStatuses.has(mission.status)
+      }[filter];
       const matchesSearch = !search || [
-        title.textContent, mission.status, mission.blocker?.reason, mission.pr?.number && `#${mission.pr.number}`
+        title.textContent, mission.brief?.objective, mission.requestPreview, mission.status,
+        mission.blocker?.reason, mission.pr?.number && `#${mission.pr.number}`
       ].filter(Boolean).some(value => value.toLowerCase().includes(search));
       article.hidden = !matchesStatus || !matchesSearch;
       if (!article.hidden) {
         count++;
-        if (category === 'active') active++;
+        if (inProgress) active++;
       }
     }
     if (missionEmpty) {
@@ -628,7 +630,7 @@
     const deploymentState = mission.deploymentState ?? mission.deployment?.state;
     const assurance = mission.verification ?? mission.assurance;
     const attention = ['blocked', 'interrupted', 'clarification'].includes(mission.status) ||
-      ['failed', 'unconfirmed'].includes(deploymentState);
+      ['failed', 'unconfirmed'].includes(deploymentState) || mission.targetCheckBlocked;
     view.article.dataset.tone = attention ? 'attention' : activeStatuses.has(mission.status) ? 'active' :
       mission.status === 'cancelled' ? 'neutral' : 'complete';
     view.pod.hidden = !mission.brief;

@@ -173,7 +173,8 @@ test('mission filters narrow the list and direct links reveal a filtered mission
   const missions = [
     { id: 'building', status: 'implementation', brief: { objective: 'Build the report' } },
     { id: 'broken', status: 'blocked', brief: { objective: 'Repair workflow' }, blocker: { reason: 'CI failed' } },
-    { id: 'done', status: 'delivered', brief: { objective: 'Ship CSV export' }, pr: { number: 24 } }
+    { id: 'target-check', status: 'implementation', brief: { objective: 'Synchronize target' }, targetCheckBlocked: true },
+    { id: 'done', status: 'delivered', brief: { objective: 'Ship reports. Add CSV export.' }, pr: { number: 24 } }
   ];
   const server = web({
     listSummaries: () => missions,
@@ -187,12 +188,15 @@ test('mission filters narrow the list and direct links reveal a filtered mission
   await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
   await page.getByRole('heading', { name: 'Repair workflow' }).waitFor();
   await page.getByLabel('Filter missions by status').selectOption('attention');
-  assert.equal(await page.getByRole('article').count(), 1);
+  assert.equal(await page.getByRole('article').count(), 2);
   assert.equal(await page.getByRole('heading', { name: 'Repair workflow' }).count(), 1);
+  assert.equal(await page.getByRole('heading', { name: 'Synchronize target' }).count(), 1);
   await page.getByLabel('Search missions').fill('#24');
   await page.getByText('No missions match the current filters.').waitFor();
   await page.getByLabel('Filter missions by status').selectOption('');
-  assert.equal(await page.getByRole('heading', { name: 'Ship CSV export' }).count(), 1);
+  assert.equal(await page.getByRole('heading', { name: 'Ship reports.' }).count(), 1);
+  await page.getByLabel('Search missions').fill('CSV');
+  assert.equal(await page.getByRole('heading', { name: 'Ship reports.' }).count(), 1);
   await page.evaluate(() => { location.hash = '#mission-building'; });
   await page.getByRole('heading', { name: 'Build the report' }).waitFor();
   assert.equal(await page.getByLabel('Search missions').inputValue(), '');
