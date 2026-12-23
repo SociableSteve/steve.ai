@@ -45,6 +45,47 @@ test('issue reads are scoped to the configured repo and return bounded context',
   await assert.rejects(remote.issue('34'), /Invalid issue number/);
 });
 
+test('linked PR review evidence distinguishes revisions, reports limits and rejects a moved head', async () => {
+  const review = (commit, state, body) => ({
+    author: { login: 'copilot-pull-request-reviewer' }, commit: { oid: commit }, state, body,
+    url: 'https://github.com/example/workspace/pull/1#pullrequestreview-10',
+    comments: { totalCount: 6, nodes: [{
+      path: 'src/server.js', line: 41, url: 'https://github.com/example/workspace/pull/1#discussion_r20',
+      body: 'a'.repeat(499) + '🙂 Remainder'
+    }] }
+  });
+  let headRefOid = candidate;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'],
+    async execute(file, args) {
+      assert.equal(file, 'gh');
+      assert.deepEqual(args.slice(0, 3), ['api', 'graphql', '-f']);
+      assert.deepEqual(args.slice(4), ['-f', 'owner=example', '-f', 'repo=workspace', '-F', 'number=1']);
+      return JSON.stringify({ data: { repository: { pullRequest: {
+        headRefOid, reviewDecision: 'REVIEW_REQUIRED',
+        reviews: { totalCount: 13, nodes: [
+          review(target, 'CHANGES_REQUESTED', 'Earlier implementation'),
+          review(candidate, 'APPROVED', 'Current revision'),
+          review(candidate, 'PENDING', 'This has not been submitted')
+        ] }
+      } } } });
+    }
+  });
+  const details = await remote.reviewDetails(checked);
+  assert.equal(details.decision, 'REVIEW_REQUIRED');
+  assert.equal(details.truncated, true);
+  assert.deepEqual(details.current.map(item => [item.commit, item.state, item.summary]), [[candidate, 'APPROVED', 'Current revision']]);
+  assert.deepEqual(details.earlier.map(item => [item.commit, item.state]), [[target, 'CHANGES_REQUESTED']]);
+  assert.equal(details.earlier[0].commentsTruncated, true);
+  assert.deepEqual(details.earlier[0].comments[0], {
+    path: 'src/server.js', line: 41, url: 'https://github.com/example/workspace/pull/1#discussion_r20',
+    text: 'a'.repeat(499) + '�'
+  });
+  headRefOid = target;
+  assert.deepEqual(await remote.reviewDetails(checked), { headChanged: true });
+  await assert.rejects(remote.reviewDetails({ number: '1' }), /Invalid pull request number/);
+});
+
 test('passing CI cannot advance while GitHub requires review', async () => {
   let waiting = 0;
   let reads = 0;
