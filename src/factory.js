@@ -485,14 +485,16 @@ This consultation does not revise the brief or accept the candidate. Return {gui
           await git(directory, 'clone', '--no-local', '--no-tags', '--', engineering, qa);
           await git(qa, 'checkout', '--detach', mission.candidate);
           await git(qa, 'remote', 'remove', 'origin');
+          const priorAssurance = mission.assurance;
+          const priorAssessmentFailure = assessmentFailure;
           delete mission.assurance;
           assessmentFailure = undefined;
           assessedThisRun = true;
           const focus = attempt === 1 ? plan.assurance : guidance;
           const evidence = {
             implementation,
-            priorAssurance: mission.assurance,
-            assessmentFailure,
+            priorAssurance,
+            assessmentFailure: priorAssessmentFailure,
             recovery,
             previousAction: action
           };
