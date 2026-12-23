@@ -198,7 +198,8 @@ export function web(factory, { exportDrainMs = 5000, exportIdleMs = 30_000 } = {
         verification: mission.verification && {
           passed: mission.verification.passed, findings: mission.verification.findings, gaps: mission.verification.gaps
         },
-        deploymentState: mission.deploymentState, targetCheckBlocked: mission.targetCheckBlocked, merged: mission.merged
+        deploymentState: mission.deploymentState, targetCheckBlocked: mission.targetCheckBlocked, merged: mission.merged,
+        providerRetryAt: mission.providerRetryAt
       })));
     }
     if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });

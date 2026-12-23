@@ -658,7 +658,8 @@
     }
     renderUsageOverview(view.usage, mission.modelTotals);
     view.status.dataset.status = mission.status;
-    const statusLabel = mission.status === 'awaiting-review' ? 'Awaiting review' : mission.status;
+    const coolingDown = mission.status === 'queued' && mission.providerRetryAt;
+    const statusLabel = coolingDown ? 'Provider cooldown' : mission.status === 'awaiting-review' ? 'Awaiting review' : mission.status;
     view.status.textContent = [statusLabel, deploymentState && deploymentState !== 'not-configured'
       ? 'Deployment ' + deploymentState : ''].filter(Boolean).join(' · ');
     const events = view.detail?.events ?? [];
@@ -673,7 +674,9 @@
       else if (during === 'publication') progress = 'Candidate verified; publication is blocked';
       else if ((mission.candidate || assurance) && !assurance?.passed) progress = 'Candidate prepared; verification is outstanding';
     }
-    if (mission.status === 'awaiting-review') progress = mission.currentActivity === 'GitHub review status unavailable'
+    if (coolingDown) progress = 'The model provider paused requests. Delivery resumes after ' +
+      new Date(mission.providerRetryAt).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
+    else if (mission.status === 'awaiting-review') progress = mission.currentActivity === 'GitHub review status unavailable'
       ? 'GitHub review status is unavailable. The factory will retry.'
       : 'Delivery resumes automatically after GitHub review';
     else if (mission.status === 'ci' && mission.currentActivity === 'Waiting for a required GitHub review') progress = 'Waiting for required review';
