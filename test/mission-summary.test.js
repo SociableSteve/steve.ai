@@ -1,0 +1,93 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { test } from 'node:test';
+import vm from 'node:vm';
+
+const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
+const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+
+class Element {
+  constructor(tag) {
+    this.tagName = tag; this.children = []; this.dataset = {}; this.attributes = {};
+    this.textContent = ''; this.hidden = false; this.open = false; this.value = '';
+    this.className = ''; this.parentNode = null;
+  }
+  append(node) { if (typeof node === 'string') node = new TextNode(node); node.parentNode = this; this.children.push(node); }
+  prepend(node) { if (typeof node === 'string') node = new TextNode(node); node.parentNode = this; this.children.unshift(node); }
+  replaceChildren() { this.children = []; }
+  remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); }
+  setAttribute(name, value) { this.attributes[name] = value; }
+  removeAttribute(name) { delete this.attributes[name]; }
+  addEventListener() {}
+  querySelector(selector) {
+    const match = node => selector === '[data-cancel]' ? node.dataset?.cancel !== undefined :
+      selector === '[data-resume]' ? node.dataset?.resume !== undefined : selector === 'form' ? node.tagName === 'form' : false;
+    return this.children.find(child => match(child) || child.querySelector?.(selector));
+  }
+  get href() { return this.attributes.href; }
+  set href(value) { this.attributes.href = value; }
+}
+class TextNode { constructor(text) { this.textContent = text; this.parentNode = null; } }
+
+function setup() {
+  const root = new Element('div');
+  const document = {
+    createElement: tag => new Element(tag),
+    querySelector: selector => selector === '#missions' ? root : new Element(selector)
+  };
+  const context = { document, fetch: async () => ({ ok: true, json: async () => [] }), setTimeout() {}, console, Date, Set, Map };
+  vm.createContext(context);
+  vm.runInContext(script.replace(/\n  poll\(\);\n/, '\n'), context);
+  return { root, render: context.render };
+}
+function viewFrom(article) {
+  const [header, summary, details] = article.children;
+  return { status: header.children[1], activity: summary.children[0], progress: summary.children[1], issues: summary.children[2], details };
+}
+function treeText(node) { return node.textContent + (node.children ?? []).map(treeText).join(' '); }
+const base = (status, extra = {}) => ({ id: 'mission', status, events: [], ...extra });
+
+test('mission summary maps lifecycle, blocked CI verification, and deployment issues accurately', () => {
+  const { root, render } = setup();
+  const cases = [
+    [base('engineering', { events: [{ message: 'Implementing feature' }] }), 'Implementing feature', 'Implementation in progress', 'None reported'],
+    [base('ci', { assurance: { passed: true } }), 'ci', 'Waiting for CI', 'None reported'],
+    [base('blocked', { blocker: { during: 'ci', reason: 'CI did not complete' }, candidate: 'abc', assurance: { passed: false } }), 'blocked', 'Candidate published; verification is unconfirmed and CI is blocked', 'CI did not complete'],
+    [base('blocked', { blocker: { during: 'ci', reason: 'CI did not complete' }, candidate: 'abc' }), 'blocked', 'Candidate published; verification is unconfirmed and CI is blocked', 'CI did not complete'],
+    [base('delivered', { deployment: { state: 'failed' } }), 'delivered · Deployment failed', 'Merged; deployment failed', 'Deployment failed'],
+    [base('blocked', { blocker: { during: 'assurance', reason: 'Evidence incomplete' }, candidate: 'abc' }), 'blocked', 'Candidate prepared; verification is outstanding', 'Evidence incomplete'],
+    [base('clarification'), 'clarification', 'Awaiting clarification', 'Awaiting clarification'],
+    [base('satisfied'), 'satisfied', 'Already satisfied; no changes needed', 'None reported']
+  ];
+  for (const [mission, activity, progress, issue] of cases) {
+    render(mission);
+    const view = viewFrom(root.children[0]);
+    assert.equal(view.status.textContent, mission.status === 'delivered' ? 'delivered · Deployment failed' : mission.status);
+    assert.equal(view.activity.textContent, `Current activity: ${mission.events?.[0]?.message ?? mission.status}`);
+    assert.equal(view.progress.textContent, `Delivery progress: ${progress}`);
+    assert.equal(view.issues.textContent, `Outstanding issues: ${issue}`);
+  }
+});
+
+test('mission summary updates without replacing article and execution evidence renders on demand', () => {
+  const { root, render } = setup();
+  const mission = base('engineering', { events: [{ at: '2026-01-01T00:00:00Z', role: 'Engineering', message: 'Model response', evidence: { usage: { prompt_tokens: 3, completion_tokens: 2 }, output: 'specific execution proof' } }] });
+  render(mission);
+  const article = root.children[0];
+  const details = viewFrom(article).details;
+  assert.equal(details.open, true);
+  assert.match(treeText(details), /specific execution proof/);
+  render({ ...mission, status: 'delivered', events: [...mission.events, { at: '2026-01-01T00:00:01Z', role: 'Runtime', message: 'Delivered' }] });
+  assert.equal(root.children.length, 1);
+  assert.equal(viewFrom(root.children[0]).progress.textContent, 'Delivery progress: Delivered');
+  assert.equal(viewFrom(root.children[0]).details, details);
+});
+
+test('execution evidence explicitly shows unavailable or empty resource data', () => {
+  const { root, render } = setup();
+  for (const events of [[], [{ message: 'Model response', evidence: null }]]) {
+    render(base('delivered', { events }));
+    const detailText = treeText(viewFrom(root.children[0]).details);
+    assert.match(detailText, /No model usage data is available/);
+  }
+});

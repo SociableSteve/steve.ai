@@ -134,7 +134,9 @@
     if (mission.status === 'blocked' || mission.status === 'interrupted') {
       const during = mission.blocker?.during;
       if (during === 'deployment' || mission.mergeCommit) progress = 'Merged; deployment outcome needs attention';
-      else if (during === 'ci') progress = 'Candidate published; CI is blocked';
+      else if (during === 'ci') progress = mission.assurance?.passed
+        ? 'Verified candidate published; CI is blocked'
+        : 'Candidate published; verification is unconfirmed and CI is blocked';
       else if (during === 'merge') progress = 'Candidate verified; merge is blocked';
       else if (during === 'publication') progress = 'Candidate verified; publication is blocked';
       else if (mission.candidate && !mission.assurance?.passed) progress = 'Candidate prepared; verification is outstanding';
@@ -144,7 +146,9 @@
     const blocker = mission.blocker?.reason ?? mission.blocker?.failure?.message;
     const openIssue = ['blocked', 'interrupted', 'clarification'].includes(mission.status) ||
       mission.deployment?.state === 'failed' || mission.deployment?.state === 'unconfirmed';
-    const issue = blocker ?? (mission.status === 'clarification' ? 'Awaiting clarification' :
+    const issue = blocker ?? (['blocked', 'interrupted'].includes(mission.status) && mission.blocker?.during === 'ci' &&
+      mission.candidate && !mission.assurance?.passed ? 'Candidate verification is unconfirmed' :
+      mission.status === 'clarification' ? 'Awaiting clarification' :
       mission.deployment?.state === 'failed' ? 'Deployment failed' :
       mission.deployment?.state === 'unconfirmed' ? 'Deployment outcome unconfirmed' : 'Details unavailable');
     view.issues.textContent = 'Outstanding issues: ' + (openIssue ? issue : 'None reported');
@@ -164,6 +168,9 @@
     if (mission.pr?.url?.startsWith('https://github.com/')) {
       view.link.href = mission.pr.url;
       view.link.textContent = 'Pull request #' + mission.pr.number;
+    } else {
+      view.link.removeAttribute('href');
+      view.link.textContent = '';
     }
     if (['queued', 'briefing', 'inspection', 'planning', 'engineering', 'assurance', 'publication', 'ci', 'merge', 'deployment'].includes(mission.status)) {
       if (!view.replies.querySelector('[data-cancel]')) {
