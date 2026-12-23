@@ -15,6 +15,8 @@
   time { color: GrayText; }
   .answer { white-space: pre-wrap; overflow-wrap: anywhere; }
   summary { cursor: pointer; }
+  .mission-summary { margin: .6rem 0; }
+  .mission-summary p { margin: .25rem 0; }
   .resources { margin: 1rem 0; }
   .resources table { border-collapse: collapse; width: 100%; }
   .resources th, .resources td { text-align: left; padding: .4rem; border-bottom: 1px solid GrayText; }
@@ -78,10 +80,13 @@
     if (!view) {
       const article = document.createElement('article');
       const header = add(article, 'header');
+      const summary = add(article, 'section');
+      summary.className = 'mission-summary';
       const details = add(article, 'details');
       add(details, 'summary', 'Execution history and evidence');
       view = {
         title: add(header, 'h3'), status: add(header, 'p'), outcome: add(header, 'p'),
+        activity: add(summary, 'p'), progress: add(summary, 'p'), issues: add(summary, 'p'),
         details, answer: add(details, 'p'), link: add(details, 'a'), resources: add(details, 'section'), replies: add(details, 'div'),
         events: add(details, 'ol'), eventsShown: 0
       };
@@ -91,11 +96,21 @@
       view.answer.setAttribute('aria-live', 'polite');
       articles.set(mission.id, view);
     }
-    view.title.textContent = mission.brief?.objective ?? mission.messages[0].text;
+    view.title.textContent = mission.brief?.objective ?? mission.messages?.[0]?.text ?? 'Mission';
     view.status.textContent = [mission.status,
       mission.deployment ? 'Deployment ' + mission.deployment.state : ''].filter(Boolean).join(' · ');
-    const outcomeEvent = mission.events.findLast(event => event.message === 'Reported delivery outcome');
-    const deliveryEvent = mission.events.findLast(event => event.message === 'Delivery merged. Deployment outcome recorded separately.');
+    const latestEvent = mission.events?.at(-1);
+    view.activity.textContent = 'Current activity: ' + (latestEvent?.message ?? mission.status ?? 'Unavailable');
+    const progress = mission.pr?.url ? `Pull request #${mission.pr.number} published` :
+      mission.candidate ? 'Candidate prepared; verification and delivery may remain' :
+      mission.status === 'delivered' ? 'Delivered' : 'Not yet reported';
+    view.progress.textContent = 'Delivery progress: ' + progress;
+    const blocker = mission.blocker?.reason ?? mission.blocker?.failure?.message;
+    const openIssue = ['blocked', 'interrupted', 'clarification'].includes(mission.status);
+    view.issues.textContent = 'Outstanding issues: ' + (openIssue ? (blocker ?? (mission.status === 'clarification' ? 'Awaiting clarification' : 'Details unavailable')) : 'None reported');
+    const events = mission.events ?? [];
+    const outcomeEvent = events.findLast(event => event.message === 'Reported delivery outcome');
+    const deliveryEvent = events.findLast(event => event.message === 'Delivery merged. Deployment outcome recorded separately.');
     const recordedResult = outcomeEvent?.evidence?.summary ?? outcomeEvent?.evidence?.outcome?.summary ??
       outcomeEvent?.evidence?.result?.summary ?? outcomeEvent?.evidence?.outcome ?? outcomeEvent?.evidence?.result;
     view.outcome.textContent = mission.answer ?? mission.outcome?.summary ??
@@ -104,7 +119,7 @@
       view.details.open = !terminalStatuses.has(mission.status);
       view.details.dataset.initialized = 'true';
     }
-    renderResources(view.resources, mission.events);
+    renderResources(view.resources, events);
     if (view.answer.textContent !== (mission.answer ?? '')) view.answer.textContent = mission.answer ?? '';
     view.answer.hidden = !mission.answer;
     if (mission.pr?.url?.startsWith('https://github.com/')) {
@@ -163,7 +178,7 @@
         !['queued', 'briefing', 'inspection', 'planning', 'engineering', 'assurance', 'publication', 'ci', 'merge', 'deployment'].includes(mission.status)) {
       view.replies.replaceChildren();
     }
-    for (const event of mission.events.slice(view.eventsShown)) {
+    for (const event of events.slice(view.eventsShown)) {
       const item = add(view.events, 'li');
       add(item, 'time', new Date(event.at).toLocaleTimeString() + ' ');
       item.append(event.role + ' · ' + event.message);
@@ -173,7 +188,7 @@
         add(details, 'pre', JSON.stringify(event.evidence, null, 2));
       }
     }
-    view.eventsShown = mission.events.length;
+    view.eventsShown = events.length;
   }
   const resourceFields = [
     ['Input tokens', 'prompt_tokens'], ['Cached input tokens', 'cached_tokens'],
