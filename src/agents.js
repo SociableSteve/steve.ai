@@ -5,16 +5,20 @@ import { run } from './process.js';
 const playwright = fileURLToPath(new URL('../node_modules/playwright-core/', import.meta.url));
 const browserInstructions = `For browser verification, use headless Chromium through Playwright.
 In a Node script, load require('/opt/factory/playwright').chromium and call chromium.launch().
-Start the application and run the browser checks in the same shell call; calls get separate
-loopback networks. Use a loopback URL and temporary files under /tmp. Close the browser
-and server when done. Decide whether browser coverage is useful for this brief. If important
-behavior cannot be exercised, report the specific gap and why.`;
+Each shell tool call runs a separate isolated process/environment and has its own loopback
+network. Filesystem edits in /work persist between calls during this mission, but processes,
+servers, and loopback connections do not. Each call receives a fresh, empty /tmp which is
+removed with that call's environment; do not use it to keep scripts between calls. For iterative
+checks, save a reusable script in the mission checkout (for example, verification/agent-browser.cjs)
+and invoke it from each call. Start the app and run the browser checks in the same shell call,
+using a loopback URL; close the browser and server when done. Decide whether browser coverage
+is useful for this brief. If important behavior cannot be exercised, report the specific gap and why.`;
 
 const shell = {
   type: 'function',
   function: {
     name: 'shell',
-    description: 'Run a command under /work in the isolated Linux workspace.',
+    description: 'Run a command in a fresh isolated process under /work. Filesystem edits under /work persist across calls; processes and loopback networks do not. /tmp is fresh for each call and is not for preserving files. Save reusable browser test scripts in the mission checkout and run them in the same call as the app/server.',
     parameters: {
       type: 'object',
       properties: { command: { type: 'string' } },
