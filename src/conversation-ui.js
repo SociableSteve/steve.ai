@@ -88,10 +88,19 @@
   }
 
   function renderReply(parent, text) {
-    const inline = /\x60([^\x60\n]+)\x60|\[([^\[\]\n]+)\]\(/g;
+    const inline = /\x60([^\x60\n]+)\x60|\[([^\[\]\n]+)\]\(|(?<![\w@])((?:https?):\/\/[^\s<>\x60"]+)/gi;
     let offset = 0;
     for (const match of text.matchAll(inline)) {
       if (match.index < offset) continue;
+      if (match[3]) {
+        const candidate = match[3].slice(0, linkEnd(match[3], 0)).replace(/[.,;:!?}\]]+$/, '');
+        const url = externalUrl(candidate);
+        if (!url) continue;
+        parent.append(text.slice(offset, match.index));
+        externalLink(parent, candidate, url);
+        offset = match.index + candidate.length;
+        continue;
+      }
       const start = match.index + match[0].length;
       const end = match[1] ? start : linkEnd(text, start);
       if (end === undefined) continue;

@@ -83,10 +83,12 @@ test('Engineering and QA independently exercise a browser on isolated loopback',
 test('conversation citations and failed checks render as safe, usable links', async t => {
   const github = 'https://github.com/example/repo/actions/runs/123/job/456';
   const source = 'https://github.com/example/repo/blob/main/src/foo(bar).js';
+  const review = 'https://github.com/example/repo/pull/9#discussion_r42';
   const thread = {
     id: 'thread', status: 'ready', title: 'CI investigation', messages: [
       { role: 'Human', text: '[A human message](https://example.com)' },
-      { role: 'Product Owner', text: `See [failed check](${github}) and \`report-ci\`. [Source](${source}). [Unsafe](javascript:alert) <img src=x>` }
+      { role: 'Product Owner', text: `See [failed check](${github}) and \`report-ci\`. [Source](${source}).
+Read the earlier review (${review}), compare ${source}. [Unsafe](javascript:alert) <img src=x>` }
     ]
   };
   const mission = {
@@ -118,7 +120,10 @@ test('conversation citations and failed checks render as safe, usable links', as
   assert.equal(await citation.getAttribute('rel'), 'noopener noreferrer');
   assert.equal(await page.locator('#transcript code').innerText(), 'report-ci');
   assert.equal(await page.getByRole('link', { name: 'Source' }).getAttribute('href'), source);
-  assert.equal(await page.locator('#transcript a').count(), 2);
+  assert.equal(await page.getByRole('link', { name: review, exact: true }).getAttribute('href'), review);
+  assert.equal(await page.getByRole('link', { name: source, exact: true }).getAttribute('href'), source);
+  assert.match(await page.locator('#transcript').innerText(), /discussion_r42\), compare/);
+  assert.equal(await page.locator('#transcript a').count(), 4);
   assert.equal(await page.locator('#transcript img').count(), 0);
   await page.getByRole('link', { name: 'Missions', exact: true }).click();
   const checks = page.getByRole('list', { name: 'Failed GitHub checks' });
