@@ -264,7 +264,7 @@
     view.outcome.textContent = mission.answer ?? mission.outcome?.summary ??
       (typeof recordedResult === 'string' ? recordedResult : null) ?? deliveryEvent?.message ?? 'No outcome reported.';
     if (view.details.dataset.initialized !== 'true') {
-      view.details.open = !terminalStatuses.has(mission.status);
+      view.details.open = false;
       view.details.dataset.initialized = 'true';
     }
     if (!view.detailLoaded) {

@@ -81,9 +81,13 @@ test('mission summary remains compact and fetches scoped details only on demand'
   context.render(mission);
   const article = root.children[0];
   const details = viewFrom(article).details;
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 0, 'active summary rendering must not request execution details');
   assert.doesNotMatch(treeText(details), /specific execution proof/);
-  assert.equal(details.open, true);
+  assert.equal(details.open, false, 'inspection panel starts closed');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [], 'active polling/rendering must remain summary-only');
+  details.open = true;
+  await details.listeners.toggle();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(calls, ['/api/missions/mission/details']);
   assert.match(treeText(details), /specific execution proof/);
@@ -243,8 +247,11 @@ test('details load errors are surfaced and can be retried by reopening the panel
   vm.createContext(context);
   vm.runInContext(script.replace(/\n  poll\(\);\n/, '\n'), context);
   context.render(base('engineering'));
-  await new Promise(resolve => setImmediate(resolve));
   const details = viewFrom(root.children[0]).details;
+  assert.equal(count, 0);
+  details.open = true;
+  await details.listeners.toggle();
+  await new Promise(resolve => setImmediate(resolve));
   assert.match(treeText(details), /temporarily unavailable/);
   details.open = false;
   details.open = true;
