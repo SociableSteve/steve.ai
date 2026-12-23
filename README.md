@@ -55,7 +55,7 @@ The factory retries classified temporary provider failures within the current tu
 
 ## Verify
 
-Run `npm test`. The integration tests exercise the local HTTP entry point, real Git checkouts and refs, independent QA decisions, and the publish/CI/merge interface. They include a QA rejection, a SHA-conditional merge rejection and an independently verified no-change outcome. Run `npm run test:browser` after browser installation to exercise a real browser in the Engineering and QA sandboxes.
+Run `npm test`. The integration tests exercise the local HTTP entry point, real Git checkouts and refs, independent QA decisions, and the publish/CI/merge interface. They include a QA rejection, a SHA-conditional merge rejection and an independently verified no-change outcome. After installing Chromium, run `npm run test:browser` to verify web interactions and browser access in the Engineering and QA sandboxes. GitHub CI runs the web interaction checks with `npm run test:browser:ui`.
 
 ## Specifications
 

@@ -30,3 +30,6 @@ jobs:
           node-version: 26
       - run: npm ci
       - run: npm test
+      - name: Install Chromium for UI verification
+        run: npm run browser:install -- --with-deps
+      - run: npm run test:browser:ui
