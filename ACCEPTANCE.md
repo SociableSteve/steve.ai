@@ -22,6 +22,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Issue-driven request | The PO reads the configured GitHub issue, derives the brief and commissions work without requiring copy/paste or specific wording. |
 | Deliberately introduced defect | Independent QA detects the defect; the Mission Owner commissions remediation and reassessment before publication. |
 | QA execution or reporting failure | The pod recovers or reports a genuine blocker without misclassifying a failed assessment as an implementation defect. |
+| Repeated unsuccessful assurance | After three failed assessments of the same candidate in one run, the pod must change approach or surface the blocker. A passing assessment resets the failed count, and a revised candidate receives fresh QA. |
 | Engineering or runtime interruption | Useful work, mission identity and history survive; responsible agents investigate and resume or explain why recovery cannot continue. |
 | PR, review or CI failure | The factory evaluates feedback, remediates where needed, re-verifies and resumes delivery without the human advancing the workflow. |
 | Mission revised or candidate changed | Prior evidence remains historical; the final decision relates to the actual revised brief and candidate. |

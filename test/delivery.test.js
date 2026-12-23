@@ -525,6 +525,16 @@ test('delivery can go beyond three attempts when the model call budget allows it
   assert.equal(calls.filter(role => role === 'Engineering').length, 1);
 });
 
+test('repeated inconclusive QA on an unchanged candidate stops without publishing', async t => {
+  const { factory, calls } = await fixture(t, { extraAssessments: 20, browserGap: true });
+  const id = factory.submit('Set the answer');
+  const mission = await waitFor(factory, id, ['blocked', 'delivered']);
+  assert.equal(mission.status, 'blocked');
+  assert.equal(mission.blocker?.failure?.kind, 'assurance-no-progress');
+  assert.equal(calls.filter(role => role === 'QA').length, 3);
+  assert.equal(calls.includes('CI'), false);
+});
+
 test('missions have no default model call budget and report resource usage', async (t) => {
   const { factory, calls, url } = await fixture(t, { extraAssessments: 4 });
   const mission = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
