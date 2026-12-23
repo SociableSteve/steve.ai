@@ -48,10 +48,11 @@ async function fixture(t, {
   let mergedCandidate;
   let publishedCandidate;
   let reviewDecision = requestedChanges ? 'CHANGES_REQUESTED' : requiredReview ? 'REVIEW_REQUIRED' : undefined;
+  let repairedChecksReady = false;
   const feedback = {
     reviews: [{ reviewer: 'reviewer', body: 'Add evidence for the edge case.' }],
     comments: [{ path: 'answer.txt', body: 'Document the rounding boundary.' }],
-    feedbackTruncated: false
+    feedbackTruncated: false, revisions: ['review:', 'comment:'], metadataIncomplete: false
   };
   let failingReviewChecks = false;
   let lostLookup = false;
@@ -154,9 +155,9 @@ async function fixture(t, {
         assert.equal(Object.hasOwn(input, 'assessmentFailure'), false);
         assert.ok(!readOnly);
         if (input.reviewFeedback) {
-          assert.equal(requestedChanges, 'fix');
+          assert.ok(['fix', 'no-op'].includes(requestedChanges));
           assert.deepEqual(input.reviewFeedback, feedback);
-          await writeFile(join(directory, 'rounding.txt'), 'Documented rounding boundary.\n');
+          if (requestedChanges === 'fix') await writeFile(join(directory, 'rounding.txt'), 'Documented rounding boundary.\n');
         }
         if (recoveryFailureType === 'unclassified') {
           throw Object.assign(new Error('Provider rejection body could not be read'), { failure: {
@@ -253,7 +254,9 @@ async function fixture(t, {
         target = await git(remote, 'rev-parse', 'main');
       }
       return { passed: answer === (unchanged ? '42' : '43'), findings: `Saw ${answer}`, verification: 'Read answer.txt',
-        gaps: (qaPasses?.[qaDirectories.length - 1] ?? !browserGap) ? [] : ['Could not verify form submission in Chromium']
+        gaps: (qaPasses?.[qaDirectories.length - 1] ?? !browserGap) ? [] : ['Could not verify form submission in Chromium'],
+        ...(input.reviewFeedback && { reviewAddressed: requestedChanges === 'fix' &&
+          (await readFile(join(directory, 'rounding.txt'), 'utf8')).includes('rounding boundary') })
       };
     },
     remote: {
@@ -283,12 +286,17 @@ async function fixture(t, {
         publishedCandidate = { branch, candidate };
         return { number: 1, url: 'https://github.com/owner/test/pull/1', branch };
       },
-      async waitForChecks(number, branch, candidate, { signal, deferReview }) {
+      async waitForChecks(number, branch, candidate, { signal, deferReview, addressedReviewRevisions }) {
         calls.push('CI');
         if (failingReviewChecks) {
           throw Object.assign(new Error('CI failed while review was pending'), { failure: { kind: 'github-ci-failed' } });
         }
         if (reviewDecision === 'CHANGES_REQUESTED') {
+          if (addressedReviewRevisions) {
+            assert.deepEqual(addressedReviewRevisions, feedback.revisions);
+            while (!repairedChecksReady) await delay(10, undefined, { signal });
+            throw Object.assign(new Error('Review required'), { failure: { kind: 'github-review-required', number, reviewAddressed: true } });
+          }
           throw Object.assign(new Error('PR review requests changes'), { failure: { kind: 'github-review-changes', ...feedback } });
         }
         if (reviewDecision === 'REVIEW_REQUIRED') {
@@ -350,6 +358,7 @@ async function fixture(t, {
   }
   return { factory, calls, actualModels, git, remote, initial, url, restart, restartAfterShutdown, advanceTarget, qaInputs, engineeringInputs,
     approveReview() { reviewDecision = 'APPROVED'; },
+    passRepairedChecks() { repairedChecksReady = true; },
     failReviewChecks() { failingReviewChecks = true; } };
 }
 
@@ -764,8 +773,14 @@ test('a required GitHub review parks a mission and automatically resumes it afte
 });
 
 test('GitHub changes reach Engineering, then the repaired head passes fresh QA and still waits for review', async t => {
-  const { factory, calls, url, approveReview, engineeringInputs, qaInputs } = await fixture(t, { requestedChanges: 'fix' });
+  const { factory, calls, url, approveReview, passRepairedChecks, engineeringInputs, qaInputs } = await fixture(t, { requestedChanges: 'fix' });
   const id = await submit(url);
+  for (let attempt = 0; attempt < 250 && calls.filter(role => role === 'CI').length < 2; attempt++) await delay(10);
+  const checking = factory.detail(id);
+  assert.equal(checking.status, 'ci');
+  assert.equal(checking.reviewWait, undefined);
+  assert.equal(qaInputs.length, 2);
+  passRepairedChecks();
   const waiting = await waitFor(factory, id, ['awaiting-review', 'blocked']);
   assert.equal(waiting.status, 'awaiting-review', JSON.stringify(waiting.blocker));
   assert.equal(engineeringInputs.length, 2);
@@ -787,6 +802,16 @@ test('GitHub changes reach Engineering, then the repaired head passes fresh QA a
   assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
   assert.equal(delivered.candidate, waiting.candidate);
   assert.equal(qaInputs.length, 2);
+});
+
+test('an unchanged candidate cannot be recorded as addressing a blocking review', async t => {
+  const { factory, calls, url } = await fixture(t, { requestedChanges: 'no-op' });
+  const id = await submit(url);
+  const blocked = await waitFor(factory, id, ['blocked', 'awaiting-review']);
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(blocked.blocker.failure.kind, 'github-review-remediation-no-progress');
+  assert.equal(blocked.addressedReview, undefined);
+  assert.ok(!calls.includes('Merge'));
 });
 
 test('an approval that arrives during a recovery decision skips both obsolete Engineering and stale blockers', async t => {

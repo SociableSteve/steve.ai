@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { github } from '../src/github.js';
+import { github, matchesReviewRevisions } from '../src/github.js';
 
 const candidate = 'a'.repeat(40);
 const target = 'b'.repeat(40);
@@ -206,6 +206,74 @@ test('replacement blocking reviewers are reread even while GitHub still requests
     return true;
   });
   assert.equal(lists, 2);
+});
+
+test('the final review read drops resolved threads and tracks comment revisions beyond the excerpts', async () => {
+  const pullRequest = {
+    ...checked, reviewDecision: 'CHANGES_REQUESTED',
+    latestOpinionatedReviews: { nodes: [{ id: 'review', state: 'CHANGES_REQUESTED', author: { login: 'reviewer' } }] }
+  };
+  const threads = Array.from({ length: 9 }, (_, index) => ({
+    id: 't' + index, path: 'source.js', line: index + 1,
+    comments: { nodes: [{ id: 'c' + index, lastEditedAt: '2026-12-23T12:00:00Z', author: { login: 'reviewer' } }] }
+  }));
+  let bodyReads = 0;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], waitMs: 500,
+    async execute(_file, args) {
+      const ids = args.filter(arg => arg.startsWith('ids[]=')).map(arg => arg.slice(6));
+      if (!ids.length) return JSON.stringify({ data: { repository: { pullRequest: {
+        ...pullRequest, reviewThreads: { nodes: threads, pageInfo: { hasNextPage: false } }
+      } } } });
+      bodyReads++;
+      return JSON.stringify({ data: {
+        repository: { pullRequest },
+        nodes: ids.map(id => id.startsWith('t') ? { id, isResolved: id === 't0' && bodyReads > 1 } :
+          { id, body: 'a'.repeat(1500), ...(id.startsWith('c') && { lastEditedAt: '2026-12-23T12:00:00Z' }) })
+      } });
+    }
+  });
+  const feedback = await remote.refreshReviewFeedback(1, branch, candidate);
+  assert.equal(feedback.comments.length, 7);
+  assert.ok(feedback.comments.every(comment => comment.line !== 1));
+  assert.equal(feedback.feedbackTruncated, true);
+  assert.equal(feedback.metadataIncomplete, false);
+  assert.ok(feedback.revisions.includes('c8:2026-12-23T12:00:00Z'));
+  assert.equal(matchesReviewRevisions(feedback.revisions, feedback), true);
+  assert.equal(matchesReviewRevisions(feedback.revisions, { ...feedback, revisions: [
+    ...feedback.revisions, 'c8:2026-12-23T12:05:00Z'
+  ] }), false);
+  assert.equal(matchesReviewRevisions(feedback.revisions, { ...feedback, metadataIncomplete: true }), false);
+});
+
+test('addressed review cannot bypass CI and a CI failure carries current review evidence', async () => {
+  let conclusion;
+  const pullRequest = {
+    ...checked, reviewDecision: 'CHANGES_REQUESTED',
+    latestOpinionatedReviews: { nodes: [{ id: 'review', state: 'CHANGES_REQUESTED', author: { login: 'reviewer' } }] },
+    reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } }
+  };
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], pollMs: 1, waitMs: 40,
+    async execute(_file, args) {
+      if (args[0] === 'pr') return JSON.stringify({
+        ...pullRequest, statusCheckRollup: [{ name: 'test', ...(conclusion ? { conclusion } : { status: 'IN_PROGRESS' }) }]
+      });
+      return JSON.stringify({ data: { repository: { pullRequest }, nodes: [{ id: 'review', body: 'Add a regression test.' }] } });
+    }
+  });
+  const options = { deferReview: true, addressedReviewRevisions: ['review:'] };
+  await assert.rejects(remote.waitForChecks(1, branch, candidate, options), error => error.failure.kind === 'github-ci-timeout');
+  conclusion = 'SUCCESS';
+  await assert.rejects(remote.waitForChecks(1, branch, candidate, options),
+    error => error.failure.kind === 'github-review-required' && error.failure.reviewAddressed === true);
+  conclusion = 'FAILURE';
+  await assert.rejects(remote.waitForChecks(1, branch, candidate, options), error => {
+    assert.equal(error.failure.kind, 'github-ci-failed');
+    assert.equal(error.failure.checks[0].name, 'test');
+    assert.equal(error.failure.review.reviews[0].body, 'Add a regression test.');
+    return true;
+  });
 });
 
 test('a failed feedback lookup rechecks the current GitHub decision before remediation', async () => {

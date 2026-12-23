@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { isActivity, missionStore } from './mission-store.js';
 import { run } from './process.js';
 import { conversations, validBrief } from './conversations.js';
+import { matchesReviewRevisions } from './github.js';
 import { defaultModel } from './models.js';
 import { engineeringDefaults, publicationGuidance, repositoryGuidance, repositoryGuidanceInstructions } from './repository-guidance.js';
 
@@ -15,15 +16,16 @@ const failedAssessmentLimit = 3;
 const assessmentEvents = new Set(['Independent assessment failed to complete',
   'Independent assessment recorded', 'Independent QA reported material verification gaps']);
 const requiresReview = failure => failure?.kind === 'provider-policy' || failure?.rejectionUnclassified === true;
-const reviewNotes = ({ reviews, comments, feedbackTruncated }) => ({ reviews, comments, feedbackTruncated });
-const reviewKeys = feedback => [...(feedback.reviews ?? []), ...(feedback.comments ?? [])]
-  .map(({ reviewer, url, body }) => digest({ reviewer, url, body })).sort();
-const matchesAddressedReview = (addressed, feedback) => !feedback.changed && !feedback.feedbackUnavailable &&
-  reviewKeys(feedback).every(key => addressed.keys.includes(key));
+const reviewNotes = ({ reviews, comments, feedbackTruncated, revisions, metadataIncomplete }) =>
+  ({ reviews, comments, feedbackTruncated, revisions, metadataIncomplete });
 const stopRecovery = failure => requiresReview(failure) || failure?.retryDeferred ||
   ['provider-request', 'provider-quota', 'github-review-required', 'github-review-recheck-timeout',
-    'github-review-feedback-unavailable', 'assurance-no-progress'].includes(failure?.kind);
+    'github-review-feedback-unavailable', 'github-review-remediation-no-progress', 'assurance-no-progress'].includes(failure?.kind);
 function historicalFailure(failure) {
+  if (failure?.review) {
+    const { review, ...details } = failure;
+    return { ...details, review: { url: review.url } };
+  }
   if (failure?.kind !== 'github-review-changes') return failure;
   return { kind: failure.kind, during: failure.during, url: failure.url };
 }
@@ -194,6 +196,7 @@ An API policy or unclassified rejection always requires review and is never a re
       if (signal.aborted) throw signal.reason ?? new Error('Mission execution time limit reached');
     }
     function recheckReview(candidate) {
+      if (mission.reviewRemediation?.originalCandidate === candidate) delete mission.reviewRemediation;
       mission.recovery = { reviewIdentity: { candidate, number: mission.pr.number } };
       mission.resumeRequested = true;
       phase(mission, 'recovering', 'Runtime', 'Rechecking GitHub after review feedback changed');
@@ -672,12 +675,10 @@ For an engineering or assurance action, you may optionally include {model, model
         attempt++;
         mission.deliveryAttempt = attempt;
         const previousAssurance = mission.assurance;
+        if (currentReview && !await refreshReview(currentReview.candidate, currentReview.feedback)) {
+          return await recheckReview(currentReview.candidate);
+        }
         if (action === 'engineering') {
-          if (currentReview) {
-            if (!await refreshReview(currentReview.candidate, currentReview.feedback)) {
-              return await recheckReview(currentReview.candidate);
-            }
-          }
           const selected = assignment('Engineering', action === outcome.action ? outcome.model : undefined, outcome.modelReason);
           phase(mission, 'implementation', 'Mission Owner',
             attempt === 1 ? 'Commissioned Engineering' : 'Commissioned Engineering follow-up',
@@ -691,7 +692,7 @@ the resolution. Decide how best to verify the changes. Report any important beha
 not verify and why. Return {summary, verification, gaps}. The first two are strings and gaps
 is an array of strings about material unverified behavior. Use an empty array when there are no such gaps.`, {
             brief, guidance, previousAssurance, previousImplementation: implementation, recovery,
-            reviewFeedback: currentReview?.feedback,
+            reviewFeedback: mission.reviewRemediation?.feedback,
             findings: { previousAssurance, recovery }
           }, engineering, {
             modelOverride: selected.model,
@@ -714,10 +715,7 @@ is an array of strings about material unverified behavior. Use an empty array wh
             }
           }
           mission.candidate = await git(engineering, 'rev-parse', 'HEAD');
-          if (currentReview) {
-            mission.addressedReview = { candidate: mission.candidate, keys: reviewKeys(currentReview.feedback) };
-            currentReview = undefined;
-          }
+          currentReview = undefined;
           if (mission.targetAdvance?.state === 'conflict' && currentBase() === targetTip) {
             mission.targetAdvance = { ...mission.targetAdvance, revision: targetTip, state: 'integrated' };
           }
@@ -759,6 +757,7 @@ This consultation does not revise the brief or accept the candidate. Return {gui
           assessmentFailure = undefined;
           assessedThisRun = true;
           const focus = attempt === 1 ? plan.assurance : guidance;
+          const reviewFeedback = mission.reviewRemediation?.feedback;
           const evidence = {
             implementation,
             priorAssurance,
@@ -779,12 +778,15 @@ Do not edit tracked source files. Decide whether important user-facing behavior 
 Return one concise JSON object {passed, findings, verification, gaps}. Summarize evidence; omit raw transcripts. Use a boolean and two strings, followed by an array
 of strings identifying material behavior you could not verify and why. Use an empty array when
 there are no material gaps. A lack of observed defects does not establish readiness. Only pass
-when the evidence supports readiness, including coverage of material behavior.`, {
-              brief, original: currentBase(), candidate: mission.candidate, guidance: focus, findings: evidence
+when the evidence supports readiness, including coverage of material behavior.
+When reviewFeedback is supplied, include reviewAddressed as a boolean and set it true only after checking that
+the candidate addresses the applicable review notes.`, {
+              brief, original: currentBase(), candidate: mission.candidate, guidance: focus, findings: evidence, reviewFeedback
             }, qa, {
               modelOverride: selected.model,
               validate: value => typeof value?.passed === 'boolean' && nonempty(value.findings) &&
-                nonempty(value.verification) && strings(value.gaps)
+                nonempty(value.verification) && strings(value.gaps) &&
+                (!reviewFeedback || typeof value.reviewAddressed === 'boolean')
                 ? undefined : 'QA returned an incomplete assessment'
             });
             if (await git(qa, 'status', '--porcelain', '--untracked-files=no')) {
@@ -793,9 +795,11 @@ when the evidence supports readiness, including coverage of material behavior.`,
             mission.assurance = {
               briefId: mission.briefId, candidate: mission.candidate,
               passed: assessment.passed && assessment.gaps.length === 0, reportedPassed: assessment.passed,
-              findings: assessment.findings, verification: assessment.verification, gaps: assessment.gaps
+              findings: assessment.findings, verification: assessment.verification, gaps: assessment.gaps,
+              ...(reviewFeedback && { reviewAddressed: assessment.reviewAddressed })
             };
             noteAssessment(mission.assurance.passed);
+            currentReview = undefined;
             record(mission, 'QA', assessment.gaps.length
               ? 'Independent QA reported material verification gaps'
               : 'Independent assessment recorded', mission.assurance);
@@ -825,6 +829,21 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
       }
       if (!reusePublishedCandidate) await obtainAcceptance();
       requireEvidence();
+      if (mission.reviewRemediation && !reusePublishedCandidate) {
+        const { originalCandidate, feedback } = mission.reviewRemediation;
+        if (mission.candidate === originalCandidate || !mission.assurance.reviewAddressed) {
+          throw Object.assign(new Error('The verified candidate does not address the outstanding GitHub review'), {
+            failure: { kind: 'github-review-remediation-no-progress', url: mission.pr?.url, ...feedback }
+          });
+        }
+        if (feedback.metadataIncomplete || !feedback.revisions?.length) {
+          throw Object.assign(new Error('Could not verify the complete set of blocking GitHub review notes'), {
+            failure: { kind: 'github-review-feedback-unavailable', url: mission.pr?.url, ...feedback }
+          });
+        }
+        mission.addressedReview = { candidate: mission.candidate, revisions: feedback.revisions };
+        save(mission);
+      }
       async function requireCurrentBase() {
         const latest = await git(engineering, 'ls-remote', '--exit-code', remote.remote, `refs/heads/${base}`);
         if (mission.targetCheckBlocked) {
@@ -897,14 +916,15 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         try {
           checks = await remote.waitForChecks(mission.pr.number, mission.branch, mission.candidate, {
             signal, assuranceKey, deferReview: Boolean(remote.lookup),
+            addressedReviewRevisions: mission.addressedReview?.candidate === mission.candidate
+              ? mission.addressedReview.revisions : undefined,
             targetAdvanced: () => mission.targetAdvance?.state === 'pending',
             onReviewWait: () => record(mission, 'Runtime', 'Waiting for a required GitHub review', { url: mission.pr.url })
           });
         } catch (error) {
           if (error.failure?.kind === 'stale-base-during-ci') return await recoverTarget(error.message);
-          const addressed = error.failure?.kind === 'github-review-changes' && mission.addressedReview?.candidate === mission.candidate &&
-            matchesAddressedReview(mission.addressedReview, error.failure);
-          if ((addressed || error.failure?.kind === 'github-review-required') && remote.lookup) {
+          if (error.failure?.kind === 'github-review-required' && remote.lookup) {
+            const addressed = error.failure.reviewAddressed === true;
             mission.reviewWait = { candidate: mission.candidate, number: mission.pr.number, assuranceKey, addressed };
             phase(mission, 'awaiting-review', 'Runtime', addressed ? 'Waiting for review of the repaired candidate' :
               'Waiting for a required GitHub review', { url: mission.pr.url });
@@ -994,7 +1014,10 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
                 : 'Mission Owner returned an incomplete recovery decision'
             });
             record(mission, 'Mission Owner', 'Investigated execution failure', investigation);
-            const review = failure.kind === 'github-review-changes' ? reviewNotes(failure) : undefined;
+            const combinedReview = failure.review && !failure.review.feedbackUnavailable &&
+              !matchesReviewRevisions(mission.addressedReview?.revisions ?? [], failure.review);
+            const review = failure.kind === 'github-review-changes' ? reviewNotes(failure) :
+              combinedReview ? reviewNotes(failure.review) : undefined;
             if (review && !await refreshReview(mission.candidate, review)) {
               return await recheckReview(mission.candidate);
             }
@@ -1004,8 +1027,9 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
                 action: investigation.action === 'retry' ? retryAction : investigation.action,
                 guidance: investigation.summary, model: investigation.model, modelReason: investigation.modelReason
               };
-              if (mission.recovery.action === 'engineering' && review) {
+              if (review) {
                 mission.recovery.reviewIdentity = { candidate: mission.candidate, number: mission.pr.number };
+                mission.reviewRemediation = { originalCandidate: mission.candidate, feedback: review };
                 resources.currentReview = {
                   candidate: mission.candidate,
                   feedback: review
@@ -1065,7 +1089,8 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
   async function reconcileReviews(signal) {
     for (const snapshot of pendingReviews()) {
       let pull;
-      try { pull = await remote.lookup(snapshot.reviewWait.number, { signal }); }
+      const lookupSignal = AbortSignal.any([signal, AbortSignal.timeout(4000)]);
+      try { pull = await remote.lookup(snapshot.reviewWait.number, { signal: lookupSignal }); }
       catch (error) {
         if (signal.aborted) return;
         flagReviewLookup(snapshot, error.message);
@@ -1088,8 +1113,8 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       if (!failed && pull.state === 'OPEN' && pull.reviewDecision === 'CHANGES_REQUESTED' && mission.reviewWait.addressed) {
         let feedback;
         try {
-          feedback = await remote.refreshReviewFeedback(pull.number ?? snapshot.reviewWait.number,
-            mission.branch, pull.headRefOid, { signal });
+          feedback = await remote.refreshReviewFeedback(snapshot.reviewWait.number,
+            mission.branch, pull.headRefOid, { signal, timeoutMs: 4000 });
         } catch (error) {
           if (signal.aborted) return;
           flagReviewLookup(snapshot, error.message);
@@ -1098,11 +1123,13 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         if (signal.aborted) return;
         mission = waitingMission(snapshot);
         if (!mission) continue;
-        if (feedback.feedbackUnavailable) {
+        const known = mission.addressedReview?.revisions ?? [];
+        if (feedback.feedbackUnavailable || (feedback.metadataIncomplete &&
+            !feedback.revisions?.some(revision => !known.includes(revision)))) {
           flagReviewLookup(snapshot, 'Review details could not be read');
           continue;
         }
-        stillWaiting = matchesAddressedReview(mission.addressedReview, feedback);
+        stillWaiting = matchesReviewRevisions(known, feedback);
       }
       if (pull.state === 'MERGED' || failed || !stillWaiting) {
         if (pull.state === 'MERGED') mission.mergePending = true;
