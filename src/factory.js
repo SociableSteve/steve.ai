@@ -87,7 +87,8 @@ An API policy or unclassified rejection always requires review and is never a re
   // Explicit projection keeps future mission fields from accidentally exposing execution payloads.
   const summaryFields = [
     'id', 'createdAt', 'updatedAt', 'status', 'archived', 'brief', 'answer', 'outcome',
-    'blocker', 'currentActivity', 'progress', 'resumeCount', 'target', 'conversationId', 'activeAgent', 'modelTotals', 'agentTotals'
+    'blocker', 'currentActivity', 'progress', 'resumeCount', 'target', 'conversationId', 'activeAgent', 'modelTotals', 'agentTotals',
+    'productQuestionId'
   ];
   const summary = mission => {
     const projected = {};
@@ -1185,7 +1186,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       console.error(`Mission ${mission.id} could not persist its runtime state: ${error.message}`);
     });
   }
-  function submit(text, id, { conversation, reply, turnEvents, question, interpretation } = {}) {
+  function submit(text, id, { conversation, reply, turnEvents, question, interpretation, productQuestionId } = {}) {
     if (closing) throw stopping;
     if (!nonempty(text) || text.length > 20_000) throw new Error('Enter a request of up to 20,000 characters');
     const mission = id ? read(id) : { id: randomUUID(), target: { repository, base }, messages: [], events: [] };
@@ -1193,6 +1194,9 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         (conversation && (mission.conversationId !== conversation.id || !mission.productQuestion || mission.archived ||
           mission.productQuestionId !== question.productQuestionId || mission.productQuestion !== question.productQuestion))) {
       throw new Error('This mission is not awaiting a reply');
+    }
+    if (!conversation && mission.productQuestionId !== productQuestionId) {
+      throw Object.assign(new Error('The product question has changed. Read the current question before replying.'), { status: 409 });
     }
     mission.messages.push({ role: 'Human', text: text.trim() });
     delete mission.recoveredOnStartup;

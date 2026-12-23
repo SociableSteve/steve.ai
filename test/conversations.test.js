@@ -414,6 +414,9 @@ test('successive product questions retain short answers, recommendations and ear
   const needsAnswer = await until(() => f.detail(thread.id), item => item.missions[0]?.status === 'clarification');
   const mission = needsAnswer.missions[0];
   assert.equal(mission.productQuestion, question);
+  const summaries = async () => (await fetch(`${f.origin}/api/missions`)).json();
+  const firstQuestionId = (await summaries()).find(item => item.id === mission.id).productQuestionId;
+  assert.ok(firstQuestionId);
   const store = missionStore(f.data);
   for (let n = 0; n < 13; n++) {
     store.save({ id: `completed-${n}`, conversationId: thread.id, target: thread.target, status: 'satisfied', brief });
@@ -422,6 +425,15 @@ test('successive product questions retain short answers, recommendations and ear
   await f.send(thread.id, answer);
   await until(() => f.detail(thread.id), item => item.status === 'ready' &&
     item.missions.find(item => item.id === mission.id)?.productQuestion === followUp);
+  const nextQuestionId = (await summaries()).find(item => item.id === mission.id).productQuestionId;
+  assert.ok(nextQuestionId);
+  assert.notEqual(nextQuestionId, firstQuestionId);
+  const stale = await fetch(`${f.origin}/api/missions`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: mission.id, text: 'Yes, reply to the old question.', productQuestionId: firstQuestionId })
+  });
+  assert.equal(stale.status, 409);
+  assert.equal(f.factory.detail(mission.id).productQuestion, followUp);
   await f.send(thread.id, 'What do you recommend for sorting?');
   await until(() => f.detail(thread.id), item => item.status === 'ready' && item.messages.at(-1).text === recommendation);
   await f.send(thread.id, laterAnswer);

@@ -142,7 +142,7 @@ export function web(factory) {
         blocker: mission.blocker, currentActivity: mission.currentActivity, progress: mission.progress,
         resumeCount: mission.resumeCount, target: mission.target,
         requestPreview: mission.requestPreview, eventCount: mission.eventCount, conversationId: mission.conversationId,
-        activeAgent: mission.activeAgent,
+        activeAgent: mission.activeAgent, productQuestionId: mission.productQuestionId,
         modelTotals: mission.modelTotals && {
           requests: mission.modelTotals.requests, input: mission.modelTotals.input, cached: mission.modelTotals.cached,
           output: mission.modelTotals.output, tokens: mission.modelTotals.tokens, usd: mission.modelTotals.usd
@@ -158,8 +158,8 @@ export function web(factory) {
     }
     if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
     try {
-      const { text, id, resume } = await readJson(request);
-      json(202, { id: resume === true ? factory.resume(id) : factory.submit(text, id) });
+      const { text, id, resume, productQuestionId } = await readJson(request);
+      json(202, { id: resume === true ? factory.resume(id) : factory.submit(text, id, { productQuestionId }) });
     } catch (error) {
       json(error.status ?? 400, { error: error.message });
     }
