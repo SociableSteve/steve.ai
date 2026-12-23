@@ -1,12 +1,40 @@
 import { createServer } from 'node:http';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createAgents } from './agents.js';
 import { createFactory } from './factory.js';
 import { github } from './github.js';
+import { defaultModel, isModelId, modelPrices } from './models.js';
 
 const page = readFileSync(new URL('./index.html', import.meta.url));
+const conversationScript = readFileSync(new URL('./conversation-ui.js', import.meta.url));
+
+function historyOffset(url) {
+  const after = url.searchParams.get('after');
+  if (after === null) return null;
+  if (!/^\d+$/.test(after) || !Number.isSafeInteger(Number(after))) {
+    throw new Error('Invalid history offset');
+  }
+  return Number(after);
+}
+
+async function readJson(request) {
+  const reject = (status, message) => Object.assign(new Error(message), { status });
+  if (request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
+    throw reject(415, 'Expected a JSON request');
+  }
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > 128_000) throw reject(413, 'Request too large');
+    chunks.push(chunk);
+  }
+  const payload = JSON.parse(Buffer.concat(chunks));
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw reject(400, 'Expected a JSON object');
+  return payload;
+}
 
 export function web(factory) {
   return createServer(async (request, response) => {
@@ -21,38 +49,89 @@ export function web(factory) {
     if (request.method === 'GET' && request.url === '/') {
       response.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8', 'X-Frame-Options': 'DENY',
-        'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; base-uri 'none'"
+        'Content-Security-Policy': "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; base-uri 'none'"
       }).end(page);
       return;
     }
-    const detailMatch = /^\/api\/missions\/([^/]+)\/details$/.exec(request.url);
+    if (request.method === 'GET' && request.url === '/conversation-ui.js') {
+      response.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store' }).end(conversationScript);
+      return;
+    }
+    let url;
+    try { url = new URL(request.url, `http://${request.headers.host}`); }
+    catch { return json(400, { error: 'Invalid request URL' }); }
+    if (request.method === 'POST' && request.headers.origin &&
+        request.headers.origin !== `http://${request.headers.host}`) {
+      return json(415, { error: 'Expected a same-origin request' });
+    }
+    if (url.pathname === '/api/conversations') {
+      if (request.method === 'GET') return json(200, factory.conversation?.list() ?? []);
+      if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
+      try {
+        await readJson(request);
+        if (!factory.conversation) return json(503, { error: 'Conversations are unavailable' });
+        return json(201, factory.conversation.create());
+      } catch (error) { return json(error.status ?? 400, { error: error.message }); }
+    }
+    const conversationMatch = /^\/api\/conversations\/([^/]+)(?:\/(messages|retry))?$/.exec(url.pathname);
+    if (conversationMatch) {
+      const posting = Boolean(conversationMatch[2]);
+      if (request.method !== (posting ? 'POST' : 'GET')) return json(405, { error: 'Method not allowed' });
+      try {
+        const id = decodeURIComponent(conversationMatch[1]);
+        if (posting) {
+          const { text } = await readJson(request);
+          const idResult = conversationMatch[2] === 'retry' ? factory.conversation.retry(id) : factory.conversation.submit(id, text);
+          return json(202, { id: idResult });
+        }
+        const offset = historyOffset(url);
+        const conversation = factory.conversation?.get(id, offset ?? 0);
+        return conversation ? json(200, { ...conversation, ...(offset !== null && { after: offset }) }) :
+          json(404, { error: 'Conversation not found' });
+      } catch (error) { return json(error.status ?? 400, { error: error.message }); }
+    }
+    const detailMatch = /^\/api\/missions\/([^/]+)\/details$/.exec(url.pathname);
     if (detailMatch) {
       if (request.method !== 'GET') return json(405, { error: 'Method not allowed' });
       try {
-        const mission = factory.detail ? factory.detail(decodeURIComponent(detailMatch[1])) : factory.list().find(item => item.id === decodeURIComponent(detailMatch[1]));
+        const id = decodeURIComponent(detailMatch[1]);
+        const after = historyOffset(url);
+        const offset = after ?? 0;
+        const mission = factory.history ? factory.history(id, offset) :
+          factory.detail ? factory.detail(id) : factory.list().find(item => item.id === id);
         if (!mission) return json(404, { error: 'Mission not found' });
-        const { events = [] } = mission;
-        return json(200, { id: mission.id, events });
+        const originalRequest = mission.messages?.find(message => message?.role === 'Human')?.text;
+        const events = factory.history ? mission.events : (mission.events ?? []).slice(offset);
+        return json(200, { id: mission.id, events, originalRequest, ...(after !== null && { after: offset }) });
       } catch (error) { return json(400, { error: error.message }); }
     }
-    const archiveMatch = /^\/api\/missions\/([^/]+)\/archive$/.exec(request.url);
+    const logMatch = /^\/api\/missions\/([^/]+)\/log$/.exec(url.pathname);
+    if (logMatch) {
+      if (request.method !== 'GET') return json(405, { error: 'Method not allowed' });
+      try {
+        const id = decodeURIComponent(logMatch[1]);
+        const mission = factory.detail ? factory.detail(id) : factory.list().find(item => item.id === id);
+        if (!mission) return json(404, { error: 'Mission not found' });
+        const name = id.replace(/[^a-z0-9-]/gi, '_').slice(0, 100);
+        response.setHeader('Content-Disposition', `attachment; filename="steve-mission-${name}.json"`);
+        return json(200, mission);
+      } catch (error) { return json(400, { error: error.message }); }
+    }
+    const archiveMatch = /^\/api\/missions\/([^/]+)\/archive$/.exec(url.pathname);
     if (archiveMatch) {
       if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
       try { return json(200, { id: factory.archive(decodeURIComponent(archiveMatch[1])) }); }
       catch (error) { return json(400, { error: error.message }); }
     }
-    const cancelMatch = /^\/api\/missions\/([^/]+)\/cancel$/.exec(request.url);
+    const cancelMatch = /^\/api\/missions\/([^/]+)\/cancel$/.exec(url.pathname);
     if (cancelMatch) {
       if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
       try { return json(202, { id: factory.cancel(decodeURIComponent(cancelMatch[1])) }); }
       catch (error) { return json(400, { error: error.message }); }
     }
-    let missionListUrl;
-    try { missionListUrl = new URL(request.url, `http://${request.headers.host}`); }
-    catch { return json(400, { error: 'Invalid request URL' }); }
-    if (missionListUrl.pathname !== '/api/missions') return json(404, { error: 'Not found' });
+    if (url.pathname !== '/api/missions') return json(404, { error: 'Not found' });
     if (request.method === 'GET') {
-      const archived = missionListUrl.searchParams.get('archived') === 'true';
+      const archived = url.searchParams.get('archived') === 'true';
       const missions = factory.listSummaries ? factory.listSummaries(archived) :
         (factory.listVisible ? factory.listVisible(archived) : factory.list().filter(mission => (mission.archived === true) === archived));
       // Legacy factory implementations still receive the same strict allow-list projection.
@@ -60,29 +139,28 @@ export function web(factory) {
         id: mission.id, createdAt: mission.createdAt, updatedAt: mission.updatedAt, status: mission.status,
         archived: mission.archived, brief: mission.brief, answer: mission.answer, outcome: mission.outcome,
         blocker: mission.blocker, currentActivity: mission.currentActivity, progress: mission.progress,
-        resumeCount: mission.resumeCount, target: mission.target
+        resumeCount: mission.resumeCount, target: mission.target,
+        requestPreview: mission.requestPreview, eventCount: mission.eventCount, conversationId: mission.conversationId,
+        activeAgent: mission.activeAgent,
+        modelTotals: mission.modelTotals && {
+          requests: mission.modelTotals.requests, input: mission.modelTotals.input, cached: mission.modelTotals.cached,
+          output: mission.modelTotals.output, tokens: mission.modelTotals.tokens, usd: mission.modelTotals.usd
+        },
+        agentTotals: mission.agentTotals && Object.fromEntries(Object.entries(mission.agentTotals).map(([role, item]) =>
+          [role, { requests: item.requests, tokens: item.tokens }])),
+        pr: mission.pr && { number: mission.pr.number, url: mission.pr.url },
+        verification: mission.verification && {
+          passed: mission.verification.passed, findings: mission.verification.findings, gaps: mission.verification.gaps
+        },
+        deploymentState: mission.deploymentState, targetCheckBlocked: mission.targetCheckBlocked, merged: mission.merged
       })));
     }
     if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
-    if (request.headers['content-type'] !== 'application/json' ||
-        (request.headers.origin && request.headers.origin !== `http://${request.headers.host}`)) {
-      return json(415, { error: 'Expected a same-origin JSON request' });
-    }
     try {
-      let size = 0;
-      const chunks = [];
-      for await (const chunk of request) {
-        size += chunk.length;
-        if (size > 128_000) {
-          json(413, { error: 'Request too large' });
-          return;
-        }
-        chunks.push(chunk);
-      }
-      const { text, id, resume } = JSON.parse(Buffer.concat(chunks));
+      const { text, id, resume } = await readJson(request);
       json(202, { id: resume === true ? factory.resume(id) : factory.submit(text, id) });
     } catch (error) {
-      json(400, { error: error.message });
+      json(error.status ?? 400, { error: error.message });
     }
   });
 }
@@ -91,28 +169,54 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const env = process.env;
   const repository = env.FACTORY_REPOSITORY;
   const base = env.FACTORY_BASE || 'main';
-  const model = env.FACTORY_MODEL || 'gpt-6-luna';
+  const model = env.FACTORY_MODEL || defaultModel;
+  const models = {
+    'Product Owner': env.FACTORY_PO_MODEL, 'Mission Owner': env.FACTORY_MO_MODEL,
+    Engineering: env.FACTORY_ENGINEERING_MODEL, QA: env.FACTORY_QA_MODEL
+  };
+  const escalationModels = (env.FACTORY_ESCALATION_MODELS ?? '').split(',').map(item => item.trim()).filter(Boolean);
+  const prices = modelPrices(env.FACTORY_MODEL_PRICES);
+  if (![model, ...Object.values(models).filter(Boolean), ...escalationModels].every(isModelId)) {
+    throw new Error('Invalid configured model ID');
+  }
   const checks = (env.FACTORY_CHECKS || '').split(',').map(item => item.trim()).filter(Boolean);
+  const assuranceWorkflow = env.FACTORY_ASSURANCE_WORKFLOW;
+  if (assuranceWorkflow && (!/^[\w.-]+\.ya?ml$/i.test(assuranceWorkflow) || !checks.includes('factory/independent-assurance'))) {
+    throw new Error('FACTORY_ASSURANCE_WORKFLOW needs a workflow filename and factory/independent-assurance in FACTORY_CHECKS');
+  }
   const maxModelCalls = env.FACTORY_MISSION_MODEL_CALLS === undefined ? undefined : Number(env.FACTORY_MISSION_MODEL_CALLS);
   const maxRunMs = Number(env.FACTORY_MISSION_RUN_SECONDS ?? 1800) * 1000;
-  const maxTurns = env.FACTORY_AGENT_TURNS === undefined ? Infinity : Number(env.FACTORY_AGENT_TURNS);
+  const maxTurns = env.FACTORY_AGENT_TURNS === undefined ? undefined : Number(env.FACTORY_AGENT_TURNS);
   const maxCompletionTokens = Number(env.FACTORY_COMPLETION_TOKENS ?? 4000);
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository ?? '') || repository.split('/').some(part =>
     ['.', '..'].includes(part)) || !/^[\w][\w./-]*$/.test(base) || !checks.length ||
     !env.OPENAI_API_KEY ||
-    ![maxTurns, maxCompletionTokens].every(value => Number.isSafeInteger(value) && value > 0) ||
+    ![maxTurns ?? 1, maxCompletionTokens].every(value => Number.isSafeInteger(value) && value > 0) ||
     (maxModelCalls !== undefined && (!Number.isSafeInteger(maxModelCalls) || maxModelCalls < 1))) {
     throw new Error('Set FACTORY_REPOSITORY (owner/repo), FACTORY_CHECKS (comma-separated names) and OPENAI_API_KEY. Configured resource limits must be positive integers.');
   }
+  const rustToolchain = env.FACTORY_RUST_TOOLCHAIN ? resolve(env.FACTORY_RUST_TOOLCHAIN) : undefined;
+  if (rustToolchain && !['cargo', 'rustc'].every(tool => existsSync(resolve(rustToolchain, 'bin', tool)))) {
+    throw new Error('FACTORY_RUST_TOOLCHAIN must point to an installed toolchain with Cargo and rustc');
+  }
   const agent = createAgents({
-    apiKey: env.OPENAI_API_KEY, model, maxTurns, maxCompletionTokens,
-    models: {
-      'Product Owner': env.FACTORY_PO_MODEL, 'Mission Owner': env.FACTORY_MO_MODEL,
-      Engineering: env.FACTORY_ENGINEERING_MODEL, QA: env.FACTORY_QA_MODEL
-    }
+    apiKey: env.OPENAI_API_KEY, model, models, escalationModels, prices, maxTurns, maxCompletionTokens, rustToolchain, retryTransient: true
   });
-  const remote = github({ repository, base, checks, deploymentEnvironment: env.FACTORY_DEPLOYMENT_ENVIRONMENT });
-  const factory = createFactory({ data: resolve(env.FACTORY_DATA || '.factory-v2'), repository, base, agent, remote, maxModelCalls, maxRunMs });
+  const remote = github({ repository, base, checks, assuranceWorkflow, deploymentEnvironment: env.FACTORY_DEPLOYMENT_ENVIRONMENT });
+  const factory = createFactory({
+    data: resolve(env.FACTORY_DATA || '.factory-v2'), repository, base, agent, remote, maxModelCalls, maxRunMs,
+    model, models, escalationModels, prices,
+    recoverOnStartup: env.FACTORY_RECOVER_ON_STARTUP !== 'false'
+  });
   const port = Number(env.PORT || 3000);
-  web(factory).listen(port, '127.0.0.1', () => console.log(`steve.ai at http://127.0.0.1:${port}`));
+  const server = web(factory).listen(port, '127.0.0.1', () => console.log(`steve.ai at http://127.0.0.1:${server.address().port}`));
+  let shuttingDown = false;
+  async function shutdown() {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    server.close();
+    await factory.shutdown();
+  }
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }

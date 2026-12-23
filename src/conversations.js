@@ -1,0 +1,210 @@
+import { randomUUID } from 'node:crypto';
+
+const text = value => typeof value === 'string' && value.trim().length > 0;
+
+export function validBrief(brief) {
+  return text(brief?.objective) && ['requirements', 'acceptance', 'constraints', 'assumptions']
+    .every(key => Array.isArray(brief[key]) && brief[key].every(text)) &&
+    brief.requirements.length > 0 && brief.acceptance.length > 0;
+}
+
+const decisionPrompt = `You are the Product Owner and the user's primary point of contact for this product.
+Continue the conversation naturally. Answer questions, discuss options, and follow prior context.
+Use the configured repository and linked mission statuses as evidence. Do not invent repository details or delivery outcomes.
+Exploration, status questions, greetings, and requests for a recommendation are conversations.
+Do not commission delivery until the user requests a concrete product change. For consequential ambiguity,
+ask a focused question in your reply and wait. Make reasonable low-risk assumptions within the user's request.
+If a related mission is already underway, explain its status before commissioning additional work.
+
+Return {action:"reply", text} for a plain-text response or a question.
+Return {action:"commission", text, brief} when the request authorizes delivery. The brief has an objective
+string, nonempty requirements and acceptance arrays of strings, and constraints and assumptions arrays of strings.
+The reply should describe the commission and any material assumptions, without claiming work has been delivered.`;
+
+function validate(decision, canInspect) {
+  if (canInspect && decision?.action === 'inspect') return;
+  if (decision?.action === 'reply' && text(decision.text)) return;
+  if (decision?.action === 'commission' && text(decision.text) && validBrief(decision.brief)) return;
+  return 'Return a valid reply, commission with a complete brief, or a repository inspection request if available';
+}
+
+function reviewRequired(failure) {
+  return failure?.kind === 'provider-policy' || failure?.rejectionUnclassified === true;
+}
+
+function diagnostics(failure = {}) {
+  const { kind, httpStatus, code, requestId, model, turn, bodyBytes, policySignal, receivedAt, rejectionUnclassified } = failure;
+  return { kind, httpStatus, code, requestId, model,
+    turn: turn ?? failure.request?.turn, bodyBytes: bodyBytes ?? failure.request?.bodyBytes,
+    policySignal, receivedAt, rejectionUnclassified };
+}
+
+export function conversations({ store, agent, repository, base, maxModelCalls, maxRunMs, recoverOnStartup, inspect, commission, listMissions }) {
+  const target = { repository, base };
+  const pending = new Map();
+  const interrupted = [];
+  let closed = false;
+  const matchesTarget = thread => !thread.target ||
+    (thread.target.repository === repository && thread.target.base === base);
+
+  for (const conversation of store.pendingConversations()) {
+    const blocked = reviewRequired(conversation.error?.failure);
+    if (!blocked && matchesTarget(conversation) && recoverOnStartup && !conversation.recoveredOnStartup &&
+        conversation.messages.at(-1)?.role === 'Human') {
+      interrupted.push(conversation);
+    } else {
+      conversation.status = blocked ? 'blocked' : 'interrupted';
+      conversation.error ??= { message: 'The factory restarted before the Product Owner replied.' };
+      store.saveConversation(conversation);
+    }
+  }
+
+  function create() {
+    const at = new Date().toISOString();
+    if (closed) throw new Error('The factory is stopping');
+    const conversation = { id: randomUUID(), title: 'New conversation', createdAt: at, updatedAt: at, status: 'ready', target, messages: [] };
+    store.saveConversation(conversation);
+    return conversation;
+  }
+
+  const list = store.conversationSummaries;
+  function get(id, after = 0) {
+    const conversation = store.readConversation(id);
+    if (!conversation) return;
+    const missions = listMissions(id).map(({ id, status, brief, blocker }) =>
+      ({ id, status, objective: brief?.objective, blocker: blocker?.reason }));
+    return { ...conversation, target: conversation.target ?? target, messages: conversation.messages.slice(after), missions };
+  }
+
+  async function respond(conversation, controller) {
+    const timer = setTimeout(() => controller.abort(new Error('The Product Owner response reached the time limit.')), maxRunMs);
+    timer.unref();
+    const signal = controller.signal;
+    let calls = 0;
+    const messages = conversation.messages.slice(-24).map(({ role, text, missionId }) => ({ role, text, missionId }));
+    const missions = listMissions(conversation.id).slice(0, 12).map(({ id, status, brief, blocker, outcome }) =>
+      ({ id, status, objective: brief?.objective, blocker: blocker?.reason, outcome: outcome?.summary }));
+    const input = { repository, base, messages, missions };
+    let reply;
+    const turnEvents = [];
+    function ask(instructions, directory) {
+      const executionId = randomUUID();
+      return agent('Product Owner', instructions, input, {
+        directory, readOnly: true, signal,
+        validate: decision => validate(decision, !directory),
+        beforeModel() {
+          signal.throwIfAborted();
+          if (maxModelCalls !== undefined && calls >= maxModelCalls) throw new Error('The Product Owner response reached the model call limit.');
+          calls++;
+        },
+        record(message, evidence) {
+          turnEvents.push({ at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId });
+          if (reviewRequired(evidence)) {
+            conversation.error = { message: 'The provider rejected this Product Owner request.', failure: diagnostics(evidence) };
+            store.saveConversation(conversation);
+          }
+        }
+      });
+    }
+    try {
+      signal.throwIfAborted();
+      let decision = await ask(`${decisionPrompt}
+Return {action:"inspect"} when you need repository evidence before replying or commissioning.`);
+      signal.throwIfAborted();
+      let issue = validate(decision, true);
+      if (issue) throw new Error(issue);
+      if (decision.action === 'inspect') {
+        decision = await inspect(signal, directory => ask(`${decisionPrompt}
+You have a read-only checkout at /work. Inspect relevant files before you respond, and cite their paths when useful.`, directory));
+        signal.throwIfAborted();
+        issue = validate(decision, false);
+        if (issue) throw new Error(issue);
+      }
+      if (closed) return;
+      const at = new Date().toISOString();
+      reply = { id: randomUUID(), role: 'Product Owner', text: decision.text.trim(), at };
+      const complete = { ...conversation, status: 'ready', updatedAt: at, messages: [...conversation.messages, reply] };
+      delete complete.error;
+      if (decision.action === 'commission') commission(complete, reply, decision.brief, turnEvents);
+      else store.saveConversation(complete);
+    } catch (error) {
+      const failure = reviewRequired(error.failure) ? diagnostics(error.failure) :
+        conversation.error?.failure ?? (error.failure ? diagnostics(error.failure) : undefined);
+      const requiresReview = reviewRequired(failure);
+      if (closed && !requiresReview) return;
+      // A failure starting a commissioned mission can occur after the reply and
+      // queued mission committed together. Leave that pair for runtime recovery.
+      if (reply && store.readConversation(conversation.id)?.messages.at(-1)?.id === reply.id) return;
+      conversation.status = requiresReview ? 'blocked' : 'failed';
+      conversation.updatedAt = new Date().toISOString();
+      conversation.error = { message: requiresReview ? (conversation.error?.message ?? error.message) :
+        signal.aborted ? signal.reason.message : error.message, failure };
+      store.saveConversation(conversation);
+    } finally {
+      clearTimeout(timer);
+      pending.delete(conversation.id);
+    }
+  }
+
+  function submit(id, request) {
+    if (!text(request) || request.length > 20_000) throw new Error('Enter a message of up to 20,000 characters');
+    const conversation = store.readConversation(id);
+    if (!conversation) throw new Error('Conversation not found');
+    if (!matchesTarget(conversation)) throw new Error('This conversation belongs to a different repository or base branch');
+    if (pending.has(id)) throw new Error('The Product Owner is still replying in this conversation');
+    if (conversation.status === 'blocked') throw new Error('The provider rejection in this conversation requires review');
+    const content = request.trim();
+    if (!conversation.messages.length) {
+      const title = content.split(/[\r\n]/, 1)[0];
+      conversation.title = title.length > 64 ? title.slice(0, 63).toWellFormed().trimEnd() + '…' : title;
+    }
+    const at = new Date().toISOString();
+    conversation.messages.push({ id: randomUUID(), role: 'Human', text: content, at });
+    delete conversation.recoveredOnStartup;
+    return start(conversation);
+  }
+
+  function start(conversation) {
+    if (closed) throw new Error('The factory is stopping');
+    conversation.status = 'working';
+    conversation.updatedAt = new Date().toISOString();
+    delete conversation.error;
+    store.saveConversation(conversation);
+    const controller = new AbortController();
+    const task = Promise.resolve().then(() => respond(conversation, controller));
+    pending.set(conversation.id, { controller, task });
+    return conversation.id;
+  }
+
+  function retry(id) {
+    const conversation = store.readConversation(id);
+    if (conversation?.status === 'blocked' || reviewRequired(conversation?.error?.failure)) {
+      throw new Error('The provider rejection in this conversation requires review');
+    }
+    if (conversation && !matchesTarget(conversation)) throw new Error('This conversation belongs to a different repository or base branch');
+    if (!conversation || pending.has(id) || !['failed', 'interrupted'].includes(conversation.status) ||
+        conversation.messages.at(-1)?.role !== 'Human') {
+      throw new Error('This conversation has no interrupted reply to retry');
+    }
+    delete conversation.recoveredOnStartup;
+    return start(conversation);
+  }
+
+  if (interrupted.length) queueMicrotask(() => {
+    if (closed) return;
+    for (const conversation of interrupted) {
+      conversation.recoveredOnStartup = true;
+      start(conversation);
+    }
+  });
+
+  return {
+    create, get, list, submit, retry,
+    async close() {
+      closed = true;
+      const running = [...pending.values()];
+      for (const { controller } of running) controller.abort(new Error('The factory stopped.'));
+      await Promise.allSettled(running.map(({ task }) => task));
+    }
+  };
+}

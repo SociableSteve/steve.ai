@@ -41,8 +41,9 @@ function setup() {
   return { root, render: context.render };
 }
 function viewFrom(article) {
-  const [header, summary, details] = article.children;
-  return { status: header.children[1], activity: summary.children[0], progress: summary.children[1], issues: summary.children[2], details };
+  const [header, summary] = article.children;
+  const details = article.children.find(child => child.tagName === 'details');
+  return { status: header.children[1], progress: summary.children[0], issues: summary.children[1], details };
 }
 function treeText(node) { return node.textContent + (node.children ?? []).map(treeText).join(' '); }
 const base = (status, extra = {}) => ({ id: 'mission', status, events: [], ...extra });
@@ -50,21 +51,24 @@ const base = (status, extra = {}) => ({ id: 'mission', status, events: [], ...ex
 test('mission summary maps lifecycle, blocked CI verification, and deployment issues accurately', () => {
   const { root, render } = setup();
   const cases = [
-    [base('engineering', { events: [{ message: 'Implementing feature' }] }), 'Implementing feature', 'Implementation in progress', 'None reported'],
-    [base('ci', { assurance: { passed: true } }), 'ci', 'Waiting for CI', 'None reported'],
-    [base('blocked', { blocker: { during: 'ci', reason: 'CI did not complete' }, candidate: 'abc', assurance: { passed: false } }), 'blocked', 'Candidate published; verification is unconfirmed and CI is blocked', 'CI did not complete'],
-    [base('blocked', { blocker: { during: 'ci', reason: 'CI did not complete' }, candidate: 'abc' }), 'blocked', 'Candidate published; verification is unconfirmed and CI is blocked', 'CI did not complete'],
-    [base('delivered', { deployment: { state: 'failed' } }), 'delivered · Deployment failed', 'Merged; deployment failed', 'Deployment failed'],
-    [base('blocked', { blocker: { during: 'assurance', reason: 'Evidence incomplete' }, candidate: 'abc' }), 'blocked', 'Candidate prepared; verification is outstanding', 'Evidence incomplete'],
-    [base('clarification'), 'clarification', 'Awaiting clarification', 'Awaiting clarification'],
-    [base('satisfied'), 'satisfied', 'Already satisfied; no changes needed', 'None reported']
+    [base('engineering', { currentActivity: 'Shell command' }), '', 'None reported'],
+    [base('implementation', { activeAgent: 'Engineering' }), '', 'None reported'],
+    [base('ci', { assurance: { passed: true } }), '', 'None reported'],
+    [base('ci', { currentActivity: 'Waiting for a required GitHub review' }), 'Waiting for required review', 'None reported'],
+    [base('blocked', { blocker: { during: 'ci', reason: 'CI did not complete' }, candidate: 'abc', assurance: { passed: false } }), 'Candidate published; verification is unconfirmed and CI is blocked', 'CI did not complete'],
+    [base('blocked', { blocker: { during: 'ci', reason: 'CI did not complete' }, candidate: 'abc' }), 'Candidate published; verification is unconfirmed and CI is blocked', 'CI did not complete'],
+    [base('delivered', { deployment: { state: 'failed' } }), '', 'Deployment failed'],
+    [base('blocked', { blocker: { during: 'assurance', reason: 'Evidence incomplete' }, candidate: 'abc' }), 'Candidate prepared; verification is outstanding', 'Evidence incomplete'],
+    [base('clarification'), '', 'Awaiting clarification'],
+    [base('satisfied'), '', 'None reported']
   ];
-  for (const [mission, activity, progress, issue] of cases) {
+  for (const [mission, progress, issue] of cases) {
     render(mission);
     const view = viewFrom(root.children[0]);
     assert.equal(view.status.textContent, mission.status === 'delivered' ? 'delivered · Deployment failed' : mission.status);
-    assert.equal(view.activity.textContent, `Current activity: ${mission.currentActivity ?? mission.status}`);
-    assert.equal(view.progress.textContent, `Delivery progress: ${progress}`);
+    assert.doesNotMatch(treeText(root.children[0]), /Current activity: Shell command|Delivery progress: Implementation in progress/);
+    assert.equal(view.progress.textContent, progress);
+    assert.equal(view.progress.hidden, !progress);
     assert.equal(view.issues.textContent, `Outstanding issues: ${issue}`);
   }
 });
@@ -90,11 +94,15 @@ test('mission summary remains compact and fetches scoped details only on demand'
   await details.listeners.toggle();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(calls, ['/api/missions/mission/details']);
-  assert.match(treeText(details), /specific execution proof/);
   assert.match(treeText(details), /Input tokens/);
+  assert.doesNotMatch(treeText(details), /specific execution proof/);
+  const runLog = details.children.find(child => child.tagName === 'details');
+  runLog.open = true;
+  runLog.listeners.toggle();
+  assert.match(treeText(details), /specific execution proof/);
   context.render({ ...mission, status: 'delivered' });
   assert.equal(root.children.length, 1);
-  assert.equal(viewFrom(root.children[0]).progress.textContent, 'Delivery progress: Delivered');
+  assert.equal(viewFrom(root.children[0]).progress.hidden, true);
   assert.equal(viewFrom(root.children[0]).details, details);
 });
 
@@ -104,97 +112,6 @@ test('execution evidence explicitly shows unavailable or empty resource data', (
     render(base('delivered', { events }));
   }
 });
-
-test('active pod overview presents activity, assigned roles, issues, and excludes inactive missions', async () => {
-  const root = new Element('div');
-  const overview = new Element('div');
-  const document = {
-    createElement: tag => new Element(tag),
-    createTextNode: text => new TextNode(text),
-    querySelector: selector => selector === '#missions' ? root : selector === '#active-pods' ? overview : new Element(selector)
-  };
-  let missions = [
-    base('engineering', { id: 'active', brief: { objective: 'Ship widgets' }, plan: {},
-      events: [{ role: 'Engineering', executionId: 'current-pod-execution', message: 'Implementing widget support' }, { role: 'Product Owner', message: 'Commissioned historically' }, { role: 'QA', executionId: 'current-pod-execution', message: 'Reviewing candidate' }] }),
-    base('delivered', { id: 'done', brief: { objective: 'Old work' }, events: [] }),
-    base('answered', { id: 'answer', events: [] })
-  ];
-  const context = { document, fetch: async () => ({ ok: true, json: async () => missions }), setTimeout() {}, console, Date, Set, Map };
-  vm.createContext(context);
-  vm.runInContext(script.replace(/\n  poll\(\);\n/, '\n'), context);
-  await vm.runInContext('refresh()', context);
-  assert.equal(overview.children.length, 2);
-  const text = treeText(overview.children[0]);
-  assert.match(text, /Ship widgets/);
-  assert.match(text, /Current activity: engineering/);
-  assert.match(text, /Unresolved QA findings: None reported/);
-  assert.match(text, /Open mission details/);
-  assert.match(text, /Outstanding issues: None reported/);
-  assert.doesNotMatch(text, /Old work/);
-  missions = [{ ...missions.find(mission => mission.id === 'active'), status: 'blocked',
-    blocker: { reason: 'Waiting on credentials' } }, ...missions.filter(mission => mission.id !== 'active')];
-  await vm.runInContext('refresh()', context);
-  assert.match(treeText(overview.children[0]), /Outstanding issues: Waiting on credentials/);
-  missions = [base('assurance', { id: 'split-executions', brief: { objective: 'Separate engineering and QA' }, events: [
-    { role: 'Engineering', executionId: 'engineering-run', message: 'Implemented the feature' },
-    { role: 'Mission Owner', message: 'Commissioned independent QA' },
-    { role: 'QA', executionId: 'qa-run', message: 'Reviewing the candidate' }
-  ] })];
-  await vm.runInContext('refresh()', context);
-  const splitExecutionText = treeText(overview.children[0]);
-  assert.match(splitExecutionText, /Current activity: assurance/);
-  missions = [base('engineering', { id: 'unscoped-phase', brief: { objective: 'Unscoped phase records' }, events: [
-    { role: 'Engineering', executionId: 'engineering-run', message: 'Implementing feature' },
-    { role: 'Mission Owner', message: 'Evaluating the delivery evidence' },
-    { role: 'QA', executionId: 'qa-run', message: 'Reviewing candidate' },
-    { role: 'Runtime', message: 'Waiting for GitHub CI' }
-  ] })];
-  await vm.runInContext('refresh()', context);
-  const unscopedText = treeText(overview.children[0]);
-  assert.match(unscopedText, /Current activity: engineering/);
-  assert.match(unscopedText, /Unresolved QA findings: None reported/);
-  missions = [base('engineering', { id: 'resolved-findings', brief: { objective: 'Reconcile QA results' },
-    assurance: { passed: true, findings: [] }, events: [
-      { role: 'QA', message: 'Independent QA reported material verification gaps', evidence: { findings: ['Old issue'] } },
-      { role: 'Engineering', message: 'Fixed old issue' },
-      { role: 'QA', message: 'Independent assessment recorded', evidence: { passed: true, findings: [] } }
-    ] })];
-  await vm.runInContext('refresh()', context);
-  assert.match(treeText(overview.children[0]), /Unresolved QA findings: None reported/);
-  assert.doesNotMatch(treeText(overview.children[0]), /Old issue/);
-  missions = [base('engineering', { id: 'new-findings', brief: { objective: 'Keep current finding' }, events: [
-    { role: 'QA', message: 'Independent assessment recorded', evidence: { passed: false, findings: ['Earlier issue'] } },
-    { role: 'QA', message: 'Independent QA reported material verification gaps', evidence: { passed: false, findings: ['Current issue'] } }
-  ] })];
-  await vm.runInContext('refresh()', context);
-  assert.match(treeText(overview.children[0]), /Unresolved QA findings: None reported/);
-  missions = [base('blocked', { id: 'ci-blocked', brief: { objective: 'Verify candidate' }, candidate: 'abc',
-    blocker: { during: 'ci', reason: 'CI did not complete' }, assurance: { passed: false } })];
-  await vm.runInContext('refresh()', context);
-  assert.match(treeText(overview.children[0]), /Outstanding issues: CI did not complete/);
-  missions = [base('engineering', { id: 'target-blocked', brief: { objective: 'Target checks' },
-    targetCheckBlocked: true, events: [{ message: 'Target advance check failed', evidence: { reason: 'remote unavailable' } }] })];
-  await vm.runInContext('refresh()', context);
-  assert.match(treeText(overview.children[0]), /Target branch check is blocked/);
-  missions = [base('engineering', { id: 'unknown', brief: { objective: 'Unknown activity' }, events: [
-    { role: 'QA', message: 'Model response' }, { role: 'Engineering', executionId: 'current', message: 'Model response' }
-  ] })];
-  await vm.runInContext('refresh()', context);
-  const unknown = treeText(overview.children[0]);
-  assert.match(unknown, /Current activity: engineering/);
-  missions = [base('queued', { id: 'queued', brief: { objective: 'Queued work' }, events: [] }),
-    base('blocked', { id: 'blocked', brief: { objective: 'Blocked work' }, blocker: { reason: 'Waiting' } }),
-    base('delivered', { id: 'complete', brief: { objective: 'Completed work' }, events: [] })];
-  await vm.runInContext('refresh()', context);
-  assert.equal(overview.children.length, 3);
-  assert.match(treeText(overview), /Queued/);
-  assert.match(treeText(overview), /Blocked/);
-  assert.match(treeText(overview), /Completed/);
-  missions = [];
-  await vm.runInContext('refresh()', context);
-  assert.equal(treeText(overview), 'No delivery pods with a reported execution state.');
-});
-
 
 test('concise titles derive from objective or original request while details preserve source content', () => {
   const { root, render } = setup();
@@ -258,5 +175,30 @@ test('details load errors are surfaced and can be retried by reopening the panel
   await details.listeners.toggle?.();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(count, 2);
+  const runLog = details.children.find(child => child.tagName === 'details');
+  runLog.open = true;
+  runLog.listeners.toggle();
   assert.match(treeText(details), /retry proof/);
+});
+
+
+test('a mission card shows its pod and only marks the executing agent as working', () => {
+  const { root, render } = setup();
+  const brief = { objective: 'Ship a verified change' };
+  const agentTotals = {
+    Engineering: { requests: 1, tokens: { count: 1, amount: 120 } },
+    QA: { requests: 2, tokens: { count: 1, amount: 52 } }
+  };
+  render(base('assurance', { brief, activeAgent: 'QA', agentTotals }));
+  const pod = root.children[0].children.find(child => child.className === 'mission-pod');
+  assert.equal(pod.hidden, false);
+  assert.deepEqual(pod.children[1].children.map(item => [
+    item.children[0].textContent, item.children[1].textContent
+  ]), [['Product Owner', 'Idle'], ['Mission Owner', 'Idle'], ['Engineering', 'Idle'], ['QA', 'Working']]);
+  assert.ok(pod.children[1].children.every(item => item.children[1].className === 'visually-hidden'));
+  assert.deepEqual(pod.children[1].children.filter(item => item.dataset.working === 'true')
+    .map(item => item.children[0].textContent), ['QA']);
+  assert.deepEqual(pod.children[1].children.map(item => item.children[2].textContent), ['0', '0', '120', '52+']);
+  render(base('ci', { brief, agentTotals }));
+  assert.ok(pod.children[1].children.every(item => item.children[1].textContent === 'Idle'));
 });

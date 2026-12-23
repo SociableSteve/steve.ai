@@ -1,0 +1,255 @@
+(() => {
+  const byId = id => document.getElementById(id);
+  const conversationWorkspace = byId('conversation-workspace');
+  const missionsWorkspace = byId('mission-workspace');
+  const conversationsNav = byId('conversations-nav');
+  const missionsNav = byId('missions-nav');
+  const list = byId('conversation-list');
+  const listEmpty = byId('conversation-list-empty');
+  const createButton = byId('new-conversation');
+  const title = byId('thread-title');
+  const target = byId('thread-target');
+  const content = byId('thread-content');
+  const empty = byId('thread-empty');
+  const transcript = byId('transcript');
+  const status = byId('thread-state');
+  const errorBox = byId('conversation-error');
+  const form = byId('conversation-form');
+  const input = byId('conversation-input');
+  const sendButton = byId('conversation-send');
+  const drafts = new Map();
+  let selectedId = null;
+  let selected = null;
+  let renderedId;
+  let renderedCount = 0;
+  const missionRefs = new Map();
+  let listKey;
+  let loadVersion = 0;
+  let busy = false;
+
+  const conversationHash = id => `#conversation/${encodeURIComponent(id)}`;
+  async function api(url, payload) {
+    const options = { signal: requestSignal() };
+    if (payload !== undefined) Object.assign(options, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+    });
+    const response = await fetch(url, options);
+    const value = await response.json();
+    if (!response.ok) throw new Error(value.error ?? 'The factory could not complete this request.');
+    return value;
+  }
+
+  function updateControls() {
+    const blocked = selected?.status === 'blocked';
+    input.disabled = blocked;
+    sendButton.disabled = busy || blocked || Boolean(selectedId && !selected) || selected?.status === 'working';
+  }
+
+  function renderError(message, failure, canRetry = false) {
+    const key = JSON.stringify([message, failure, canRetry]);
+    if (errorBox.dataset.renderKey === key) return;
+    errorBox.dataset.renderKey = key;
+    errorBox.replaceChildren();
+    if (!message) return;
+    add(errorBox, 'p', message);
+    const values = failure ? [
+      failure.httpStatus && `HTTP ${failure.httpStatus}`, failure.code, failure.model,
+      failure.turn && `Turn ${failure.turn}`, failure.requestId && `Request ID ${failure.requestId}`
+    ].filter(Boolean) : [];
+    if (values.length) add(errorBox, 'p', values.join(' · '));
+    if (failure?.kind === 'provider-policy') {
+      add(errorBox, 'p', 'The provider did not identify the exact trigger. Use the request ID when asking OpenAI to investigate.');
+    }
+    if (canRetry) {
+      const id = selectedId;
+      const button = add(errorBox, 'button', 'Retry reply');
+      button.addEventListener('click', async () => {
+        button.disabled = true;
+        try {
+          await api(`/api/conversations/${encodeURIComponent(id)}/retry`, {});
+          if (id === selectedId) await load();
+        } catch (error) {
+          if (id === selectedId) renderError(error.message, failure, true);
+        } finally { button.disabled = false; }
+      });
+    }
+  }
+
+  function renderConversation(thread) {
+    selected = thread;
+    title.textContent = thread?.title ?? (selectedId ? 'Loading conversation…' : 'Product Owner');
+    target.hidden = !thread?.target?.repository;
+    target.textContent = thread?.target ? `${thread.target.repository} · ${thread.target.base}` : '';
+    status.textContent = thread?.status === 'working' ? 'Product Owner is working…' : '';
+    empty.hidden = Boolean(thread?.messages.length);
+    renderError(thread?.error?.message, thread?.error?.failure,
+      ['failed', 'interrupted'].includes(thread?.status));
+    updateControls();
+    const nearBottom = content.scrollHeight - content.scrollTop - content.clientHeight < 120;
+    if (renderedId !== thread?.id || renderedCount > (thread?.messages.length ?? 0)) {
+      renderedId = thread?.id;
+      transcript.replaceChildren();
+      missionRefs.clear();
+      renderedCount = 0;
+    }
+    for (const message of thread?.messages.slice(renderedCount) ?? []) {
+      const item = add(transcript, 'li');
+      item.className = 'message';
+      item.dataset.role = message.role === 'Human' ? 'human' : 'product-owner';
+      if (message.role !== 'Human') {
+        const marker = add(item, 'span', 'PO');
+        marker.className = 'message-marker';
+        marker.setAttribute('aria-hidden', 'true');
+      }
+      const body = add(item, 'div');
+      body.className = 'message-body';
+      add(body, 'h3', message.role === 'Human' ? 'You' : 'Product Owner');
+      add(body, 'p', message.text);
+      if (message.missionId) {
+        const reference = add(body, 'div');
+        reference.className = 'mission-reference';
+        const link = add(reference, 'a', 'Open commissioned mission');
+        link.href = `#mission-${encodeURIComponent(message.missionId)}`;
+        const badge = add(reference, 'span');
+        badge.className = 'badge';
+        missionRefs.set(message.missionId, { link, badge });
+      }
+      renderedCount++;
+    }
+    for (const mission of thread?.missions ?? []) {
+      const ref = missionRefs.get(mission.id);
+      if (!ref) continue;
+      if (mission.objective && mission.objective !== ref.link.textContent) ref.link.textContent = mission.objective;
+      if (mission.status !== ref.badge.textContent) ref.badge.textContent = mission.status;
+      ref.badge.dataset.status = mission.status;
+    }
+    if (nearBottom) content.scrollTop = content.scrollHeight;
+  }
+
+  function renderList(state) {
+    const key = JSON.stringify([selectedId, state.map(({ id, title, status }) => [id, title, status])]);
+    if (listKey === key) return;
+    listKey = key;
+    list.replaceChildren();
+    listEmpty.hidden = state.length > 0;
+    for (const thread of state) {
+      const link = add(list, 'a', thread.title);
+      link.href = conversationHash(thread.id);
+      if (thread.id === selectedId) link.setAttribute('aria-current', 'page');
+      if (thread.status === 'working') add(link, 'small', 'Product Owner is working');
+      else if (['failed', 'interrupted', 'blocked'].includes(thread.status)) add(link, 'small', 'Needs attention');
+    }
+  }
+
+  async function load() {
+    const version = ++loadVersion;
+    const id = selectedId;
+    const messages = selected?.id === id ? selected.messages : [];
+    const offset = messages.length;
+    try {
+      const [threads, thread] = await Promise.all([
+        api('/api/conversations'), id ? api(`/api/conversations/${encodeURIComponent(id)}${offset ? '?after=' + offset : ''}`) : null
+      ]);
+      if (version !== loadVersion || conversationWorkspace.hidden) return;
+      if (offset && thread?.after !== offset) throw new Error('Could not update conversation history');
+      renderList(threads);
+      const history = thread?.messages?.length ? [...messages, ...thread.messages] : messages;
+      renderConversation(offset ? { ...thread, messages: history } : thread);
+    } catch (error) {
+      if (version === loadVersion && !conversationWorkspace.hidden) renderError(error.message);
+    }
+  }
+
+  function select(id) {
+    if (selectedId === id) return;
+    if (input.value) drafts.set(selectedId, input.value);
+    else drafts.delete(selectedId);
+    selectedId = id;
+    input.value = drafts.get(id) ?? '';
+    renderConversation(null);
+  }
+
+  async function route() {
+    const hash = location.hash;
+    const showMissions = hash === '#missions' || hash.startsWith('#mission-');
+    conversationWorkspace.hidden = showMissions;
+    missionsWorkspace.hidden = !showMissions;
+    const active = showMissions ? missionsNav : conversationsNav;
+    const inactive = showMissions ? conversationsNav : missionsNav;
+    active.setAttribute('aria-current', 'page');
+    inactive.removeAttribute('aria-current');
+    if (showMissions) {
+      try {
+        await refresh();
+        if (hash.startsWith('#mission-') && location.hash === hash) {
+          const id = decodeURIComponent(hash.slice('#mission-'.length));
+          let article = articles.get(id)?.article;
+          if (!article) {
+            await showArchive(!showingArchived);
+            article = articles.get(id)?.article;
+          }
+          if (article) {
+            const details = article.querySelector('details');
+            if (details) details.open = true;
+            article.scrollIntoView({ block: 'start' });
+          }
+        }
+      } catch (error) { byId('error').textContent = error.message; }
+    } else {
+      let id;
+      try { id = hash.startsWith('#conversation/') ? decodeURIComponent(hash.slice('#conversation/'.length)) : null; }
+      catch { id = null; }
+      select(id);
+      await load();
+    }
+  }
+
+  createButton.addEventListener('click', () => {
+    select(null);
+    location.hash = '#conversations';
+    input.focus();
+  });
+
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (busy || sendButton.disabled || !input.value.trim()) return;
+    const originId = selectedId;
+    const value = input.value;
+    busy = true;
+    renderError('');
+    updateControls();
+    try {
+      const id = originId ?? (await api('/api/conversations', {})).id;
+      await api(`/api/conversations/${encodeURIComponent(id)}/messages`, { text: value });
+      if (drafts.get(originId) === value) drafts.delete(originId);
+      if (selectedId === originId) {
+        if (input.value === value) input.value = '';
+        if (!originId) {
+          if (input.value) drafts.set(id, input.value);
+          input.value = '';
+          location.hash = conversationHash(id);
+        } else await load();
+      }
+    } catch (error) {
+      if (selectedId === originId) renderError(error.message);
+    } finally {
+      busy = false;
+      updateControls();
+    }
+  });
+
+  input.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+      event.preventDefault();
+      form.requestSubmit();
+    }
+  });
+
+  window.addEventListener('hashchange', route);
+  void route();
+  async function pollConversations() {
+    if (!conversationWorkspace.hidden) await load();
+    setTimeout(pollConversations, 1500);
+  }
+  setTimeout(pollConversations, 1500);
+})();
