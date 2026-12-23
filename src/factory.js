@@ -85,6 +85,7 @@ export function createFactory({ data, repository, base, agent, remote,
       return workspace;
     }
     try {
+      if (mission.cancelRequested || signal.aborted) throw signal.reason ?? new Error('Mission cancelled by request');
       if (mission.target && (mission.target.repository !== repository || mission.target.base !== base)) {
         throw new Error('Resume with the repository and base originally configured for this mission');
       }
@@ -471,6 +472,12 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
   let busy = false;
   const active = new Map();
   function start(mission) {
+    if (mission.cancelRequested) {
+      delete mission.cancelRequested;
+      mission.blocker = { during: 'queued', reason: 'Mission cancelled by request' };
+      phase(mission, 'cancelled', 'Runtime', 'Mission cancelled by request', mission.blocker);
+      return;
+    }
     busy = true;
     const controller = new AbortController();
     active.set(mission.id, controller);
@@ -504,6 +511,11 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
     record(mission, 'Runtime', 'Cancellation requested');
     const controller = active.get(id);
     if (controller) controller.abort(new Error('Mission cancelled by request'));
+    else if (mission.status === 'queued') {
+      delete mission.cancelRequested;
+      mission.blocker = { during: 'queued', reason: 'Mission cancelled by request' };
+      phase(mission, 'cancelled', 'Runtime', 'Mission cancelled by request', mission.blocker);
+    }
     return id;
   }
   function resume(id) {

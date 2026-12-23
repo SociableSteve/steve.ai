@@ -403,6 +403,25 @@ test('resume reconciles an already merged PR without publishing or merging again
   assert.equal(calls.filter(role => role === 'Merge').length, 1);
 });
 
+test('a queued mission cancelled before its turn is never executed', async (t) => {
+  const { factory, calls, url } = await fixture(t, { slowBriefing: true });
+  const first = await submit(url, 'Please do the first task.');
+  await waitFor(factory, first, ['briefing']);
+  for (let n = 0; n < 100 && !calls.length; n++) await delay(10);
+  assert.ok(calls.length, 'first mission entered execution');
+  const second = await submit(url, 'Please do the second task.');
+  const queued = factory.list().find(item => item.id === second);
+  assert.equal(queued.status, 'queued');
+  factory.cancel(second);
+  const cancelled = await waitFor(factory, second, ['cancelled']);
+  assert.equal(cancelled.blocker.during, 'queued');
+  await fetch(`${url}/api/missions/${first}/cancel`, { method: 'POST' });
+  await waitFor(factory, first, ['cancelled']);
+  await delay(50);
+  assert.equal(factory.list().find(item => item.id === second).status, 'cancelled');
+  assert.deepEqual(calls, ['Product Owner']);
+});
+
 test('cancelled missions remain terminal after startup recovery', async (t) => {
   const { factory, url, restart } = await fixture(t, { slowBriefing: true });
   const id = await submit(url);

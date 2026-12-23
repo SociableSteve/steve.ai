@@ -128,9 +128,11 @@
           }
         });
       }
-    } else if (mission.status === 'cancelled') {
-      view.replies.replaceChildren();
+    } else {
+      const cancel = view.replies.querySelector('[data-cancel]');
+      if (cancel) cancel.remove();
     }
+    if (mission.status === 'cancelled') view.replies.replaceChildren();
     if (mission.status === 'clarification' && !view.replies.querySelector('form')) {
       view.replies.replaceChildren();
       const form = add(view.replies, 'form');
