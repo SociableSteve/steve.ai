@@ -28,6 +28,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Required GitHub review | The mission displays an awaiting-review state after CI passes. The factory observes review completion across a restart and continues delivery on an unchanged verified candidate. The operator can cancel during the wait. |
 | Mission revised or candidate changed | Prior evidence remains historical; the final decision relates to the actual revised brief and candidate. |
 | Parallel missions | Independent pods can progress concurrently; overlapping changes are detected or reconciled without lost work or unsafe publication. |
+| Configured concurrency limit | Additional missions wait in order without consuming run time or model calls. Accepted work survives a restart, and a queued mission can be cancelled before implementation. |
 | Conversation independence | Independent histories can progress concurrently. A conversation can commission multiple linked missions, and the PO can inspect their pull requests without starting another mission. |
 | Pull request follow-up | The PO verifies the linked PR head against GitHub, including after the source branch is deleted, and uses available failed-check annotations to explain CI failures. |
 | Untrusted issue or review text | Relevant evidence can inform work, but cannot grant new access, evade isolation or override configured authority and delivery policies. |

@@ -23,8 +23,9 @@ async function fixture(t, {
   defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false,
   qaPasses, interruptEngineering = false, recoverAutonomously = false, recoveryTargetNonFastForward = false,
   recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [],
-  qaFollowUpModel, maxModelCalls, maxRunMs, slowBriefing = false, lostMergeResponse = false, loseInitialMergeLookup = false,
-  pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false, repositoryGuidance
+  qaFollowUpModel, maxModelCalls, maxRunMs, maxConcurrentMissions, slowBriefing = false, lostMergeResponse = false,
+  loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
+  repositoryGuidance
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
@@ -51,7 +52,7 @@ async function fixture(t, {
   let lostLookup = false;
   let target = initial;
   const options = {
-    data, repository, base: 'main', maxModelCalls, maxRunMs, escalationModels, reviewPollMs: 50,
+    data, repository, base: 'main', maxModelCalls, maxRunMs, maxConcurrentMissions, escalationModels, reviewPollMs: 50,
     agent: async (role, instructions, input, { directory, readOnly, record, beforeModel, signal, modelOverride }) => {
       beforeModel();
       calls.push(role);
@@ -672,6 +673,30 @@ test('a slow CI run does not prevent another mission from publishing and merging
     factory.cancel(waiting);
     await waitFor(factory, waiting, ['cancelled']);
   }
+});
+
+test('a configured concurrency limit retains queued missions in order across a restart', async t => {
+  const { factory, calls, url, restartAfterShutdown } = await fixture(t, { pendingChecks: true, maxConcurrentMissions: 1 });
+  const first = await submit(url);
+  await waitFor(factory, first, ['ci']);
+  const second = await submit(url);
+  const cancelled = await submit(url);
+  const third = await submit(url);
+  for (const id of [second, cancelled, third]) assert.equal(factory.detail(id).status, 'queued');
+  assert.equal(calls.filter(role => role === 'Engineering').length, 1);
+  const restarted = await restartAfterShutdown();
+  await waitFor(restarted, first, ['ci']);
+  assert.equal(restarted.detail(second).status, 'queued');
+  assert.equal(restarted.detail(third).status, 'queued');
+  restarted.cancel(cancelled);
+  restarted.cancel(first);
+  await waitFor(restarted, second, ['ci']);
+  assert.equal(restarted.detail(third).status, 'queued');
+  restarted.cancel(second);
+  await waitFor(restarted, third, ['ci']);
+  assert.equal(restarted.detail(cancelled).status, 'cancelled');
+  restarted.cancel(third);
+  await waitFor(restarted, third, ['cancelled']);
 });
 
 test('startup continues CI on the exact published candidate without repeating Engineering or QA', async t => {
