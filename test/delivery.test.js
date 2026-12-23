@@ -272,9 +272,10 @@ async function fixture(t, {
         assert.equal(await git(remote, 'rev-parse', branch), candidate);
         return [{ name: 'test', state: 'SUCCESS' }];
       },
-      async merge(number, candidate, expectedBase) {
+      async merge(number, candidate, expectedBase, { reconciledActiveTarget } = {}) {
         calls.push('Merge');
         assert.equal(expectedBase, target);
+        if (requiredReview && target !== initial) assert.equal(reconciledActiveTarget, true);
         if (stale) throw new Error('Candidate SHA no longer matches PR head');
         await git(remote, 'update-ref', 'refs/heads/main', candidate, target);
         if (lostMergeResponse) {
@@ -717,6 +718,19 @@ test('cancelling a parked review prevents an approval from resuming it', async t
   await delay(120);
   assert.equal(factory.detail(id).status, 'cancelled');
   assert.ok(!calls.includes('Merge'));
+});
+
+test('a base advance during review is independently reverified with the strict merge guard', async t => {
+  const { factory, calls, url, advanceTarget, approveReview } = await fixture(t, { requiredReview: true });
+  const id = await submit(url);
+  const waiting = await waitFor(factory, id, ['awaiting-review']);
+  const target = await advanceTarget();
+  approveReview();
+  const delivered = await waitFor(factory, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', delivered.blocker?.reason);
+  assert.notEqual(delivered.candidate, waiting.candidate);
+  assert.equal(delivered.integratedBase, target);
+  assert.equal(calls.filter(role => role === 'QA').length, 2);
 });
 
 test('a failing GitHub check wakes a parked mission while review is still required', async t => {

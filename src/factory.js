@@ -508,7 +508,7 @@ For an engineering or assurance action, you may optionally include {model, model
         }
         const baseBeforeIntegration = currentBase();
         const conflicts = targetTip && !deferTargetReconciliation ? await integrateTarget() : [];
-        if (targetTip && (conflicts.length || currentBase() !== baseBeforeIntegration) && autonomousRecovery) {
+        if (targetTip && (conflicts.length || currentBase() !== baseBeforeIntegration) && (autonomousRecovery || parkedReview)) {
           mission.targetAdvance = { revision: targetTip, state: conflicts.length ? 'conflict' : 'integrated' };
         }
         const candidate = await git(engineering, 'rev-parse', 'HEAD');
