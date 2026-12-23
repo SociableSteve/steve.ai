@@ -60,6 +60,20 @@ test('passing CI cannot advance while GitHub requires review', async () => {
   assert.equal(reads, 3);
 });
 
+test('a factory with a durable review monitor can release CI immediately while approval is required', async () => {
+  let reads = 0;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], pollMs: 50, waitMs: 500,
+    async execute() {
+      reads++;
+      return JSON.stringify({ ...checked, reviewDecision: 'REVIEW_REQUIRED' });
+    }
+  });
+  await assert.rejects(remote.waitForChecks(1, branch, candidate, { deferReview: true }),
+    error => error.failure.kind === 'github-review-required');
+  assert.equal(reads, 1);
+});
+
 test('failed checks report the exact check that requires investigation', async () => {
   const broken = { name: 'browser', conclusion: 'FAILURE', detailsUrl: 'https://github.com/example/workspace/actions/runs/1' };
   const remote = github({

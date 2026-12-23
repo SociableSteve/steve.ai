@@ -57,13 +57,9 @@
     errorBox.replaceChildren();
     if (!message) return;
     add(errorBox, 'p', message);
-    const values = failure ? [
-      failure.httpStatus && `HTTP ${failure.httpStatus}`, failure.code, failure.model,
-      failure.turn && `Turn ${failure.turn}`, failure.requestId && `Request ID ${failure.requestId}`
-    ].filter(Boolean) : [];
-    if (values.length) add(errorBox, 'p', values.join(' · '));
-    if (failure?.kind === 'provider-policy') {
-      add(errorBox, 'p', 'The provider did not identify the exact trigger. Use the request ID when asking OpenAI to investigate.');
+    if (failure) {
+      const details = providerRejection(failure) ?? { heading: 'Model execution details', failure };
+      renderProviderDetails(errorBox, details);
     }
     if (canRetry) {
       const id = selectedId;
@@ -158,7 +154,8 @@
       const ref = missionRefs.get(mission.id);
       if (!ref) continue;
       if (mission.objective && mission.objective !== ref.link.textContent) ref.link.textContent = mission.objective;
-      if (mission.status !== ref.badge.textContent) ref.badge.textContent = mission.status;
+      const label = mission.status === 'awaiting-review' ? 'Awaiting review' : mission.status;
+      if (label !== ref.badge.textContent) ref.badge.textContent = label;
       ref.badge.dataset.status = mission.status;
     }
     if (nearBottom) content.scrollTop = content.scrollHeight;
