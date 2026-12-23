@@ -246,7 +246,10 @@ test('a replayed message ID commissions one mission while pending and after rest
     if (input.previousAction) return { action: 'ready', summary: 'Existing behavior meets the brief.' };
     return { engineering: 'Check the behavior.', assurance: 'Verify the README.' };
   });
-  const thread = await f.create();
+  const conversationId = '0ea3f873-be76-4cd3-a432-592e7e36e8ba';
+  const thread = await f.post('/api/conversations', { id: conversationId });
+  assert.equal(thread.id, conversationId);
+  assert.deepEqual(await f.post('/api/conversations', { id: conversationId }), thread);
   const endpoint = `/api/conversations/${thread.id}/messages`;
   const request = { text: 'Please deliver the requested behavior.', requestId: 'f538d3b4-cc49-4024-8b0b-a6442c8366e9' };
   assert.deepEqual(await f.post(endpoint, request), { id: thread.id });
@@ -262,6 +265,8 @@ test('a replayed message ID commissions one mission while pending and after rest
   assert.equal(complete.messages.length, 2);
   assert.deepEqual(await f.post(endpoint, request), { id: thread.id });
   const reopened = await f.restart();
+  assert.equal(reopened.conversation.create(conversationId).id, conversationId);
+  assert.equal(reopened.conversation.list().length, 1);
   assert.equal(reopened.conversation.submit(thread.id, request.text, request.requestId), thread.id);
   assert.equal(reopened.list().length, 1);
   assert.equal(commissions, 1);

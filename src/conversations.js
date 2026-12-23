@@ -3,6 +3,8 @@ import { marked } from 'marked';
 import { repositoryGuidanceInstructions } from './repository-guidance.js';
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
+const uuid = value => typeof value === 'string' &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
 
 export function validBrief(brief) {
   return text(brief?.objective) && ['requirements', 'acceptance', 'constraints', 'assumptions']
@@ -111,10 +113,16 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     }
   }
 
-  function create() {
+  function create(id = randomUUID()) {
     const at = new Date().toISOString();
     if (closed) throw new Error('The factory is stopping');
-    const conversation = { id: randomUUID(), title: 'New conversation', createdAt: at, updatedAt: at, status: 'ready', target, messages: [] };
+    if (!uuid(id)) throw new Error('Enter a valid conversation ID');
+    const saved = store.readConversation(id);
+    if (saved) {
+      if (!matchesTarget(saved)) throw new Error('This conversation belongs to a different repository or base branch');
+      return saved;
+    }
+    const conversation = { id, title: 'New conversation', createdAt: at, updatedAt: at, status: 'ready', target, messages: [] };
     store.saveConversation(conversation);
     return conversation;
   }
@@ -248,7 +256,7 @@ Inspect relevant files before you respond, and cite their paths and relevant che
 
   function submit(id, request, requestId = randomUUID()) {
     if (!text(request) || request.length > 20_000) throw new Error('Enter a message of up to 20,000 characters');
-    if (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(requestId)) {
+    if (!uuid(requestId)) {
       throw new Error('Enter a valid message request ID');
     }
     const conversation = store.readConversation(id);

@@ -68,9 +68,9 @@ export function web(factory) {
       if (request.method === 'GET') return json(200, factory.conversation?.list() ?? []);
       if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
       try {
-        await readJson(request);
+        const { id } = await readJson(request);
         if (!factory.conversation) return json(503, { error: 'Conversations are unavailable' });
-        return json(201, factory.conversation.create());
+        return json(201, factory.conversation.create(id));
       } catch (error) { return json(error.status ?? 400, { error: error.message }); }
     }
     const conversationMatch = /^\/api\/conversations\/([^/]+)(?:\/(messages|retry|title))?$/.exec(url.pathname);
