@@ -44,20 +44,29 @@ test('passing CI cannot advance while GitHub requires review', async () => {
 test('changes requested expose blocking review summaries and unresolved current inline comments', async () => {
   const url = checked.url + '#review';
   const comment = { author: { login: 'reviewer' }, body: 'Handle the missing input', url };
+  const blockingReview = { ...comment, state: 'CHANGES_REQUESTED' };
+  let pages = 0;
   const remote = github({
     repository: 'example/workspace', base: 'main', checks: ['test'],
     async execute(_file, args) {
       if (args[0] === 'pr') return JSON.stringify({ ...checked, reviewDecision: 'CHANGES_REQUESTED' });
       assert.equal(args[1], 'graphql');
-      assert.deepEqual(args.slice(-6), ['-f', 'owner=example', '-f', 'name=workspace', '-F', 'number=1']);
+      assert.deepEqual(args.slice(4, 10), ['-f', 'owner=example', '-f', 'name=workspace', '-F', 'number=1']);
+      assert.match(args[3], /latestOpinionatedReviews\(first:20,writersOnly:true\)/);
+      const next = ++pages === 2;
+      if (next) assert.deepEqual(args.slice(10), ['-f', 'after=next']);
       return JSON.stringify({ data: { repository: { pullRequest: {
-        latestReviews: { nodes: [{ ...comment, state: 'CHANGES_REQUESTED' }] },
-        reviewThreads: { nodes: [
-          { path: 'source.js', line: 20, comments: { nodes: [comment] } },
-          { isResolved: true, comments: { nodes: [comment] } },
-          { isOutdated: true, comments: { nodes: [comment] } },
-          { comments: { nodes: [{ ...comment, author: { login: 'other-reviewer' } }] } }
-        ] }
+        headRefOid: candidate, reviewDecision: 'CHANGES_REQUESTED',
+        latestOpinionatedReviews: { nodes: [blockingReview] },
+        reviewThreads: {
+          pageInfo: { hasNextPage: !next, endCursor: next ? null : 'next' },
+          nodes: next ? [
+            { path: 'source.js', line: 20, comments: { nodes: [{ ...comment, author: { login: 'other-reviewer' } }, comment] } }
+          ] : [
+            { isResolved: true, comments: { nodes: [comment] } },
+            { isOutdated: true, comments: { nodes: [comment] } }
+          ]
+        }
       } } } });
     }
   });
@@ -66,8 +75,25 @@ test('changes requested expose blocking review summaries and unresolved current 
     const expected = { reviewer: 'reviewer', body: comment.body, url };
     assert.deepEqual(error.failure.reviews, [expected]);
     assert.deepEqual(error.failure.comments, [{ ...expected, path: 'source.js', line: 20 }]);
+    assert.equal(error.failure.feedbackTruncated, false);
     return true;
   });
+  assert.equal(pages, 2);
+});
+
+test('review feedback read after approval does not trigger remediation', async () => {
+  let views = 0;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], pollMs: 1, waitMs: 500,
+    async execute(_file, args) {
+      if (args[0] === 'pr') return JSON.stringify({
+        ...checked, reviewDecision: ++views === 1 ? 'CHANGES_REQUESTED' : 'APPROVED'
+      });
+      return JSON.stringify({ data: { repository: { pullRequest: { headRefOid: candidate, reviewDecision: 'APPROVED' } } } });
+    }
+  });
+  await remote.waitForChecks(1, branch, candidate);
+  assert.equal(views, 2);
 });
 
 test('failed checks report the exact check that requires investigation', async () => {

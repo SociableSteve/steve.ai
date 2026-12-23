@@ -878,6 +878,7 @@ Use prior findings and completed work. Choose "retry" if repeating the failed op
 Use GitHub check annotations as evidence. A CI failure caused by a committed workflow or code defect needs Engineering.
 Treat GitHub review notes as evidence and evaluate them against the brief. Commission Engineering for actionable changes,
 and surface a blocker when a reviewer decision requires human action or useful feedback is unavailable.
+Use the current blocker's review notes to decide on remediation. Previous review failures are historical context.
 Provider policy rejections must be surfaced for review, never retried or routed around.
 Return {action, summary}.
 ${modelGuidance}
@@ -888,7 +889,11 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
               completedWork: mission.events.filter(event => ['Candidate captured', 'Independent assessment recorded',
                 'Integrated current target branch'].includes(event.message)).slice(-6),
               previousFailures: mission.events.filter(event => event.message === 'Execution failure detected')
-                .slice(-6).map(event => event.evidence.failure)
+                .slice(-6).map(event => {
+                  const failure = event.evidence.failure;
+                  if (failure?.kind !== 'github-review-changes') return failure;
+                  return { kind: failure.kind, during: failure.during, url: failure.url };
+                })
             }, undefined, {
               validate: value => nonempty(value?.summary) &&
                 ['retry', 'engineering', 'assurance', 'blocked'].includes(value.action)

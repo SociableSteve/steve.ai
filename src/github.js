@@ -54,36 +54,54 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
   const failedCheckDetails = (rollup, { signal } = {}) => Promise.all(
     describeChecks(rollup).filter(check => unsuccessful.has(check.state)).slice(0, 4).map(check => addAnnotations(check, signal))
   );
-  async function reviewFeedback(number, signal) {
+  async function reviewFeedback(number, candidate, signal) {
     const [owner, name] = repository.split('/');
-    const query = `query($owner:String!,$name:String!,$number:Int!) {
+    const query = `query($owner:String!,$name:String!,$number:Int!,$after:String) {
       repository(owner:$owner,name:$name) {
         pullRequest(number:$number) {
-          latestReviews(first:20) { nodes { state author { login } body url } }
-          reviewThreads(first:25) { nodes {
-            isResolved isOutdated path line
-            comments(first:1) { nodes { author { login } body url } }
-          } }
+          headRefOid reviewDecision
+          latestOpinionatedReviews(first:20,writersOnly:true) { pageInfo { hasNextPage } nodes { state author { login } body url } }
+          reviewThreads(first:25,after:$after) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              isResolved isOutdated path line
+              comments(first:5) { pageInfo { hasNextPage } nodes { author { login } body url } }
+            }
+          }
         }
       }
     }`;
+    const summary = ({ author, body, url }) => ({
+      reviewer: author?.login, body: body?.slice(0, 1000).toWellFormed(), url
+    });
+    let reviews = [];
+    let comments = [];
+    let after;
+    let truncated = false;
     try {
-      const response = await read(() => gh(['api', 'graphql', '-f', `query=${query}`,
-        '-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${number}`], signal), signal);
-      const pull = response.data?.repository?.pullRequest;
-      const summary = ({ author, body, url }) => ({
-        reviewer: author?.login, body: body?.slice(0, 1000).toWellFormed(), url
-      });
-      const reviews = (pull?.latestReviews?.nodes ?? []).filter(review => review.state === 'CHANGES_REQUESTED')
-        .slice(0, 5).map(summary);
-      const reviewers = new Set(reviews.map(review => review.reviewer).filter(Boolean));
-      const comments = (pull?.reviewThreads?.nodes ?? []).filter(thread => !thread.isResolved && !thread.isOutdated)
-        .flatMap(thread => {
-          const comment = thread.comments?.nodes?.[0];
-          if (!comment || !reviewers.has(comment.author?.login)) return [];
-          return [{ ...summary(comment), path: thread.path, line: thread.line }];
-        }).slice(0, 8);
-      return { reviews, comments };
+      for (let page = 0; page < 3; page++) {
+        const response = await read(() => gh(['api', 'graphql', '-f', `query=${query}`,
+          '-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${number}`,
+          ...(after ? ['-f', `after=${after}`] : [])], signal), signal);
+        const pull = response.data?.repository?.pullRequest;
+        if (!pull) return { feedbackUnavailable: true };
+        if (pull.headRefOid !== candidate || pull.reviewDecision !== 'CHANGES_REQUESTED') return { changed: true };
+        const blocking = pull.latestOpinionatedReviews.nodes.filter(review => review.state === 'CHANGES_REQUESTED');
+        reviews = blocking.slice(0, 5).map(summary);
+        const reviewers = new Set(blocking.map(review => review.author?.login).filter(Boolean));
+        comments = comments.filter(comment => reviewers.has(comment.reviewer));
+        truncated ||= blocking.length > 5 || Boolean(pull.latestOpinionatedReviews.pageInfo?.hasNextPage);
+        for (const thread of pull.reviewThreads.nodes) {
+          if (thread.isResolved || thread.isOutdated) continue;
+          truncated ||= Boolean(thread.comments.pageInfo?.hasNextPage);
+          for (const comment of thread.comments.nodes) {
+            if (reviewers.has(comment.author?.login)) comments.push({ ...summary(comment), path: thread.path, line: thread.line });
+          }
+        }
+        after = pull.reviewThreads.pageInfo.hasNextPage ? pull.reviewThreads.pageInfo.endCursor : undefined;
+        if (!after || comments.length >= 8) break;
+      }
+      return { reviews, comments: comments.slice(0, 8), feedbackTruncated: truncated || comments.length > 8 || Boolean(after) };
     } catch {
       signal?.throwIfAborted();
       return { feedbackUnavailable: true };
@@ -128,8 +146,8 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       if (assuranceWorkflow && !assuranceKey) throw new Error('Missing the required assurance key');
       const requiredChecks = assuranceKey && !checks.includes(assuranceCheck) ? [...checks, assuranceCheck] : checks;
       const deadline = Date.now() + waitMs;
-      let rollup;
-      let missing;
+      let rollup = [];
+      let missing = requiredChecks;
       let reviewRequired;
       let reportedReviewWait = false;
       do {
@@ -140,9 +158,12 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           throw new Error('PR no longer targets the approved candidate and base');
         }
         if (current.reviewDecision === 'CHANGES_REQUESTED') {
-          throw failure('github-review-changes', 'PR review requests changes', {
-            url: current.url, ...await reviewFeedback(number, signal)
-          });
+          const feedback = await reviewFeedback(number, candidate, signal);
+          if (feedback.changed) {
+            await delay(Math.min(pollMs, Math.max(0, deadline - Date.now())), undefined, { signal });
+            continue;
+          }
+          throw failure('github-review-changes', 'PR review requests changes', { url: current.url, ...feedback });
         }
         reviewRequired = current.reviewDecision === 'REVIEW_REQUIRED';
         rollup = describeChecks(current.statusCheckRollup);
