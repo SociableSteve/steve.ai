@@ -75,6 +75,37 @@
     }
   }
 
+  function linkEnd(text, start) {
+    let depth = 0;
+    for (let index = start; index < text.length; index++) {
+      const character = text[index];
+      if (character === ')' && depth === 0) return index;
+      if (character === '(') depth++;
+      if (character === ')') depth--;
+      if (/\s/.test(character)) break;
+    }
+  }
+
+  function renderReply(parent, text) {
+    const inline = /\x60([^\x60\n]+)\x60|\[([^\[\]\n]+)\]\(/g;
+    let offset = 0;
+    for (const match of text.matchAll(inline)) {
+      if (match.index < offset) continue;
+      const start = match.index + match[0].length;
+      const end = match[1] ? start : linkEnd(text, start);
+      if (end === undefined) continue;
+      parent.append(text.slice(offset, match.index));
+      if (match[1]) add(parent, 'code', match[1]);
+      else {
+        const url = externalUrl(text.slice(start, end));
+        if (url) externalLink(parent, match[2], url);
+        else parent.append(text.slice(match.index, end + 1));
+      }
+      offset = match[1] ? end : end + 1;
+    }
+    parent.append(text.slice(offset));
+  }
+
   function renderConversation(thread) {
     selected = thread;
     title.textContent = thread?.title ?? (selectedId ? 'Loading conversation…' : 'Product Owner');
@@ -104,7 +135,8 @@
       const body = add(item, 'div');
       body.className = 'message-body';
       add(body, 'h3', message.role === 'Human' ? 'You' : 'Product Owner');
-      add(body, 'p', message.text);
+      if (message.role === 'Human') add(body, 'p', message.text);
+      else renderReply(add(body, 'p'), message.text);
       if (message.missionId) {
         const reference = add(body, 'div');
         reference.className = 'mission-reference';
