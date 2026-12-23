@@ -12,6 +12,15 @@ const describeChecks = rollup => (rollup ?? []).map(check => ({
   url: check.detailsUrl ?? check.targetUrl
 }));
 const failedChecks = rollup => rollup.filter(check => unsuccessful.has(check.state));
+const reviewQuery = `query($owner:String!,$repo:String!,$number:Int!){
+  repository(owner:$owner,name:$repo){pullRequest(number:$number){
+    headRefOid reviewDecision
+    reviews(last:12){totalCount nodes{
+      author{login} state commit{oid} url body
+      comments(last:5){totalCount nodes{path line url body}}
+    }}
+  }}
+}`;
 
 export function github({ repository, base, checks, deploymentEnvironment, assuranceWorkflow,
   pollMs = 10_000, waitMs = 20 * 60_000, execute = run }) {
@@ -209,6 +218,45 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     async refreshReviewFeedback(number, branch, candidate, { signal } = {}) {
       return withReviewBudget(number, Date.now() + waitMs, signal, reviewSignal =>
         reviewFeedback(number, branch, candidate, reviewSignal));
+    },
+    async reviewDetails({ number, headRefOid }, { signal } = {}) {
+      if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid pull request number');
+      const [owner, repo] = repository.split('/');
+      try {
+        const response = await read(() => gh(['api', 'graphql', '-f', `query=${reviewQuery}`,
+          '-f', `owner=${owner}`, '-f', `repo=${repo}`, '-F', `number=${number}`], signal), signal);
+        const current = response.data?.repository?.pullRequest;
+        if (!current?.reviews || response.errors?.length) return { unavailable: true };
+        if (current.headRefOid !== headRefOid) return { headChanged: true };
+        const submitted = current.reviews.nodes.filter(item => item?.commit?.oid && item.state !== 'PENDING').reverse();
+        const comparable = submitted.filter(item => item.commit.oid === headRefOid);
+        const historical = submitted.filter(item => item.commit.oid !== headRefOid);
+        let truncated = comparable.length > 4 || historical.length > 2 ||
+          current.reviews.totalCount > current.reviews.nodes.length;
+        function details(items, limit) {
+          return items.slice(0, limit).map(item => {
+            const commentsTruncated = item.comments.totalCount > item.comments.nodes.length ||
+              item.comments.nodes.some(comment => comment.body.length > 500 || comment.path.length > 200);
+            const summaryTruncated = item.body?.length > 750;
+            truncated ||= summaryTruncated || commentsTruncated;
+            return {
+              reviewer: item.author?.login, state: item.state, commit: item.commit.oid, url: item.url,
+              summary: item.body?.slice(0, 750).toWellFormed(), summaryTruncated,
+              comments: item.comments.nodes.map(comment => ({
+                path: comment.path.slice(0, 200).toWellFormed(), line: comment.line, url: comment.url,
+                text: comment.body.slice(0, 500).toWellFormed()
+              })),
+              commentsTruncated
+            };
+          });
+        }
+        return {
+          decision: current.reviewDecision, current: details(comparable, 4), earlier: details(historical, 2), truncated
+        };
+      } catch {
+        signal?.throwIfAborted();
+        return { unavailable: true };
+      }
     },
     hasFailedChecks(current, { assuranceKey } = {}) {
       return failedChecks(describeChecks(current.statusCheckRollup)).some(check => !assuranceKey || check.name !== assuranceCheck);

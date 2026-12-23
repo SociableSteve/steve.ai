@@ -1321,7 +1321,10 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         };
         if (pull) {
           inspection.pr = { number: pull.number, url: pull.url, state: pull.state };
-          inspection.failedChecks = await remote.failedCheckDetails?.(pull.statusCheckRollup, { signal });
+          [inspection.failedChecks, inspection.reviews] = await Promise.all([
+            remote.failedCheckDetails?.(pull.statusCheckRollup, { signal }),
+            remote.reviewDetails?.(pull, { signal })
+          ]);
         }
         return await callback(workspace, inspection);
       } finally { await rm(directory, { force: true, recursive: true }); }
