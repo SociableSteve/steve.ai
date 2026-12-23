@@ -38,9 +38,9 @@
   h3 { font-size: 1.02rem; line-height: 1.35; }
   h4 { font-size: .9rem; }
   .intro > p, .hint, .workspace-status { color: var(--muted); }
-  form, article, .pod-overview { min-width: 0; }
+  form, article { min-width: 0; }
   form { margin: 0; }
-  article, .pod-overview { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+  article { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
   label { display: block; font-weight: 700; }
   textarea { display: block; width: 100%; min-height: 5.4rem; resize: vertical; margin: .55rem 0 .8rem; padding: .72rem .82rem; font: inherit; color: inherit; background: #fafbfe; border: 1px solid #bac4da; border-radius: 10px; }
   textarea::placeholder { color: var(--muted); }
@@ -55,9 +55,7 @@
   a { color: var(--accent); text-underline-offset: .17em; }
   .provider-note button { margin-top: .55rem; font-size: .81rem; }
   #error:not(:empty), .provider-note { margin-top: .8rem; padding: .75rem .9rem; background: var(--warning-soft); color: var(--warning); border-radius: 9px; }
-  [data-archive="true"] .dashboard { grid-template-columns: minmax(0, 1fr); }
-  [data-archive="true"] .pod-overview { display: none; }
-  .dashboard { display: grid; align-items: start; grid-template-columns: minmax(0, 1fr) minmax(16rem, 22rem); gap: 1.25rem; margin-top: 2rem; }
+  .mission-list { margin-top: 2rem; }
   .mission-toolbar { margin-bottom: .7rem; min-height: 2.5rem; }
   .mission-toolbar button { font-size: .82rem; }
   .workspace-status { margin: 0 0 .65rem; }
@@ -113,13 +111,6 @@
   .resources table { min-width: 42rem; width: 100%; border-collapse: collapse; font-size: .81rem; }
   .resources th, .resources td { text-align: left; padding: .39rem; border-bottom: 1px solid var(--line); }
   .resources td:not(:first-child), .resources th:not(:first-child) { text-align: right; }
-  .pod-overview { padding: 1.05rem; }
-  .pod-overview h2 { margin-bottom: .65rem; }
-  #active-pods > p { color: var(--muted); font-size: .86rem; }
-  #active-pods > section + section { margin-top: 1rem; }
-  #active-pods h3 { color: var(--muted); font-size: .82rem; }
-  .pod-card { padding: .74rem; margin-top: .45rem; border-radius: 10px; background: #fafbfe; font-size: .83rem; }
-  .pod-card p { margin: .25rem 0; color: var(--muted); }
   .topbar-nav { display: flex; align-items: stretch; align-self: stretch; gap: .35rem; margin-left: 1.5rem; }
   .topbar-nav a { display: grid; place-items: center; padding: .2rem .75rem; color: #cad4ed; text-decoration: none; font-size: .9rem; border-bottom: 2px solid transparent; }
   .topbar-nav a:hover, .topbar-nav a[aria-current] { color: white; background: #ffffff0c; }
@@ -166,7 +157,6 @@
     .topbar-nav { margin-left: auto; }
     .topbar-label { display: none; }
   }
-  @media (max-width: 52rem) { .dashboard { grid-template-columns: minmax(0,1fr); } }
   @media (max-width: 30rem) {
     .topbar-inner, main { width: calc(100% - 1.5rem); }
     main { padding-top: 1.5rem; }
@@ -229,25 +219,18 @@
     <p>Follow delivery, review evidence, and intervene when a mission needs you.</p>
   </div>
   <p id="error" role="status"></p>
-  <div class="dashboard">
-    <section aria-labelledby="missions-heading">
-      <div class="mission-toolbar">
-        <h2 id="missions-heading">Missions</h2>
-        <button id="archive-toggle" type="button" aria-pressed="false">View archived missions</button>
-      </div>
-      <p id="workspace-status" class="workspace-status">Loading missions…</p>
-      <p id="mission-empty" class="empty" hidden></p>
-      <div id="missions"></div>
-    </section>
-    <aside class="pod-overview" aria-labelledby="active-pods-heading">
-      <h2 id="active-pods-heading">Delivery pods</h2>
-      <div id="active-pods"><p>Loading delivery pods…</p></div>
-    </aside>
-  </div>
+  <section class="mission-list" aria-labelledby="missions-heading">
+    <div class="mission-toolbar">
+      <h2 id="missions-heading">Missions</h2>
+      <button id="archive-toggle" type="button" aria-pressed="false">View archived missions</button>
+    </div>
+    <p id="workspace-status" class="workspace-status">Loading missions…</p>
+    <p id="mission-empty" class="empty" hidden></p>
+    <div id="missions"></div>
+  </section>
 </main>
 <script>
   const missions = document.querySelector('#missions');
-  const activePods = document.querySelector('#active-pods');
   const error = document.querySelector('#error');
   const missionWorkspace = document.querySelector('#mission-workspace');
   const archiveToggle = document.querySelector('#archive-toggle');
@@ -255,13 +238,11 @@
   const missionEmpty = document.querySelector('#mission-empty');
   let showingArchived = false;
   let refreshVersion = 0;
-  let overviewKey;
   const activeStatuses = new Set(['queued', 'briefing', 'inspection', 'planning', 'engineering',
     'implementation', 'evaluation', 'assurance', 'publication', 'ci', 'merge', 'deployment', 'recovering']);
   async function showArchive(archived) {
     if (archived !== showingArchived) {
       showingArchived = archived;
-      if (missionWorkspace) missionWorkspace.dataset.archive = String(archived);
       archiveToggle.textContent = showingArchived ? 'View active missions' : 'View archived missions';
       archiveToggle.setAttribute('aria-pressed', String(showingArchived));
       articles.clear();
@@ -567,12 +548,13 @@
     view.progress.hidden = !progress;
     const blocker = mission.blocker?.reason ?? mission.blocker?.failure?.message;
     const openIssue = ['blocked', 'interrupted', 'clarification'].includes(mission.status) ||
-      deploymentState === 'failed' || deploymentState === 'unconfirmed';
+      deploymentState === 'failed' || deploymentState === 'unconfirmed' || mission.targetCheckBlocked;
     const issue = blocker ?? (['blocked', 'interrupted'].includes(mission.status) && mission.blocker?.during === 'ci' &&
       (mission.candidate || assurance) && !assurance?.passed ? 'Candidate verification is unconfirmed' :
       mission.status === 'clarification' ? 'Awaiting clarification' :
       deploymentState === 'failed' ? 'Deployment failed' :
-      deploymentState === 'unconfirmed' ? 'Deployment outcome unconfirmed' : 'Details unavailable');
+      deploymentState === 'unconfirmed' ? 'Deployment outcome unconfirmed' :
+      mission.targetCheckBlocked ? 'Target branch check is blocked' : 'Details unavailable');
     view.issues.textContent = 'Outstanding issues: ' + (openIssue ? issue : 'None reported');
     view.issues.hidden = !openIssue || mission.status === 'clarification';
     const outcomeEvent = events.findLast(event => event.message === 'Reported delivery outcome');
@@ -777,58 +759,6 @@
     }
     if (!estimate.reported) add(section, 'p', 'The factory needs model rates and reported token counts to estimate cost.');
   }
-  function renderActivePods(state) {
-    function normalizedFindings(value) {
-      if (value == null) return [];
-      return (Array.isArray(value) ? value : [value]).map(finding =>
-        typeof finding === 'string' ? finding : finding?.id ?? finding?.finding ?? finding?.text ?? finding?.description
-      ).filter(finding => typeof finding === 'string' && finding.length);
-    }
-    const groups = [
-      ['Actively executing', mission => ['briefing', 'inspection', 'planning', 'engineering', 'implementation', 'evaluation', 'assurance', 'publication', 'ci', 'merge', 'deployment', 'recovering'].includes(mission.status)],
-      ['Blocked', mission => ['blocked', 'interrupted'].includes(mission.status)],
-      ['Queued', mission => mission.status === 'queued'],
-      ['Completed', mission => ['delivered', 'satisfied', 'answered'].includes(mission.status)],
-      ['Awaiting clarification', mission => mission.status === 'clarification']
-    ];
-    activePods.replaceChildren();
-    let count = 0;
-    for (const [label, predicate] of groups) {
-      const matching = state.filter(mission => mission.brief && predicate(mission));
-      if (!matching.length) continue;
-      const section = add(activePods, 'section');
-      add(section, 'h3', label);
-      for (const mission of matching) {
-        count++;
-        const card = add(section, 'article');
-        card.className = 'pod-card';
-        add(card, 'h4', mission.brief.objective);
-        add(card, 'p', 'Status: ' + mission.status);
-        const latestActivity = mission.currentActivity;
-        if (latestActivity !== 'Shell command') add(card, 'p', 'Current activity: ' + (latestActivity ?? mission.status ?? 'Unavailable'));
-        const assurance = mission.verification ?? mission.assurance;
-        const unresolved = normalizedFindings(assurance?.passed ? [] : assurance?.findings);
-        add(card, 'p', 'Unresolved QA findings: ' + (unresolved.length ? unresolved.join('; ') :
-          assurance?.passed === false ? 'Unreported' : 'None reported'));
-        const issues = [];
-        if (['blocked', 'interrupted'].includes(mission.status)) {
-          const reason = mission.blocker?.reason ?? mission.blocker?.failure?.message;
-          issues.push(reason || (mission.status === 'interrupted' ? 'Execution interrupted' : 'Blocked'));
-        }
-        if (mission.status === 'clarification') issues.push('Awaiting clarification');
-        if (mission.targetCheckBlocked) {
-          const reason = mission.targetCheckBlocker?.reason ?? mission.targetCheckFailure?.reason;
-          issues.push(reason ? `Target branch check is blocked: ${reason}` : 'Target branch check is blocked');
-        }
-        if ((mission.deploymentState ?? mission.deployment?.state) === 'failed') issues.push('Deployment failed');
-        if ((mission.deploymentState ?? mission.deployment?.state) === 'unconfirmed') issues.push('Deployment outcome unconfirmed');
-        add(card, 'p', 'Outstanding issues: ' + (issues.length ? [...new Set(issues)].join('; ') : 'None reported'));
-        const detailsLink = add(card, 'a', 'Open mission details');
-        detailsLink.href = `#mission-${encodeURIComponent(mission.id)}`;
-      }
-    }
-    if (!count) add(activePods, 'p', 'No delivery pods with a reported execution state.');
-  }
   async function refresh() {
     const version = ++refreshVersion;
     const archived = showingArchived;
@@ -837,13 +767,6 @@
     const result = await response.json();
     if (version !== refreshVersion) return;
     const state = result.filter(mission => (mission.archived === true) === archived);
-    if (!archived) {
-      const key = JSON.stringify(state.map(({ eventCount, updatedAt, ...mission }) => mission));
-      if (key !== overviewKey) {
-        overviewKey = key;
-        renderActivePods(state);
-      }
-    }
     const visible = new Set(state.map(mission => mission.id));
     for (const [id, view] of articles) {
       if (!visible.has(id)) {
