@@ -604,14 +604,16 @@ Return {action, summary}.`, {
         clearTimeout(deadlineTimer);
         active.delete(mission.id);
         activeMissions.delete(mission.id);
+        const next = list().reverse().find(item => queued.has(item.id));
+        if (next) start(next);
         targetCheckFailures.delete(mission.id);
         if (!active.size && targetPoll) { clearInterval(targetPoll); targetPoll = undefined; }
       }
     }
   }
 
-  // A single asynchronous pod is sufficient for this increment.
-  let busy = false;
+  // Each mission owns its own controller, workspace, and resource ledger.
+  const queued = new Set();
   const active = new Map();
   const activeMissions = new Map();
   let checkingTargets = false;
@@ -661,13 +663,13 @@ Return {action, summary}.`, {
     }
   }
   function start(mission) {
+    queued.delete(mission.id);
     if (mission.cancelRequested) {
       delete mission.cancelRequested;
       mission.blocker = { during: 'queued', reason: 'Mission cancelled by request' };
       phase(mission, 'cancelled', 'Runtime', 'Mission cancelled by request', mission.blocker);
       return;
     }
-    busy = true;
     const controller = new AbortController();
     active.set(mission.id, controller);
     activeMissions.set(mission.id, mission);
@@ -681,15 +683,11 @@ Return {action, summary}.`, {
       targetPoll.unref();
     }
     phase(mission, 'queued', 'Runtime', 'Request queued');
-    void execute(mission, controller).finally(() => {
-      busy = false;
-      const next = list().reverse().find(item => item.status === 'queued');
-      if (next) start(next);
-    });
+    void execute(mission, controller);
   }
   function enqueue(mission) {
-    if (busy) phase(mission, 'queued', 'Runtime', 'Request queued');
-    else start(mission);
+    queued.delete(mission.id);
+    start(mission);
   }
   function submit(text, id) {
     if (!nonempty(text) || text.length > 20_000) throw new Error('Enter a request of up to 20,000 characters');
@@ -698,7 +696,10 @@ Return {action, summary}.`, {
       throw new Error('This mission is not awaiting a reply');
     }
     mission.messages.push({ role: 'Human', text: text.trim() });
-    enqueue(mission);
+    if (active.size) {
+      queued.add(mission.id);
+      phase(mission, 'queued', 'Runtime', 'Request queued');
+    } else enqueue(mission);
     return mission.id;
   }
   function cancel(id) {
@@ -710,7 +711,8 @@ Return {action, summary}.`, {
     record(mission, 'Runtime', 'Cancellation requested');
     const controller = active.get(id);
     if (controller) controller.abort(new Error('Mission cancelled by request'));
-    else if (mission.status === 'queued') {
+    if (!controller && mission.status === 'queued' && queued.has(id)) {
+      queued.delete(id);
       delete mission.cancelRequested;
       mission.blocker = { during: 'queued', reason: 'Mission cancelled by request' };
       phase(mission, 'cancelled', 'Runtime', 'Mission cancelled by request', mission.blocker);
