@@ -1149,6 +1149,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
   const conversation = conversations({
     store, agent, repository, base, maxModelCalls, maxRunMs, recoverOnStartup,
     listMissions: store.conversationMissions,
+    lookupIssue: remote.issue,
     async inspect(signal, mission, callback) {
       const directory = await mkdtemp(join(data, 'conversation-inspection-'));
       const workspace = join(directory, 'repository');

@@ -12,6 +12,7 @@
     "test:browser": "node --test verification/browser.js"
   },
   "dependencies": {
+    "marked": "^18.4.4",
     "playwright-core": "^1.66.1"
   }
 }
