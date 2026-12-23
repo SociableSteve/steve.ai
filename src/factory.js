@@ -11,6 +11,8 @@ const digest = (value) => createHash('sha256').update(JSON.stringify(value)).dig
 const nonempty = (value) => typeof value === 'string' && value.trim().length > 0;
 const strings = (value) => Array.isArray(value) && value.every(nonempty);
 const failedAssessmentLimit = 3;
+const assessmentEvents = new Set(['Independent assessment failed to complete',
+  'Independent assessment recorded', 'Independent QA reported material verification gaps']);
 const requiresReview = failure => failure?.kind === 'provider-policy' || failure?.rejectionUnclassified === true;
 const stopRecovery = failure => requiresReview(failure) || failure?.retryDeferred ||
   ['provider-request', 'provider-quota', 'github-review-required', 'assurance-no-progress'].includes(failure?.kind);
@@ -399,10 +401,7 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
         return true;
       }
       let implementation = mission.events.findLast(event => event.message === 'Candidate captured')?.evidence;
-      let assessmentFailure = mission.events.findLast(event =>
-        event.message === 'Independent assessment failed to complete' ||
-        event.message === 'Independent assessment recorded' ||
-        event.message === 'Independent QA reported material verification gaps');
+      let assessmentFailure = mission.events.findLast(event => assessmentEvents.has(event.message));
       assessmentFailure = assessmentFailure?.message === 'Independent assessment failed to complete'
         ? assessmentFailure.evidence : undefined;
       let productGuidance = mission.events.findLast(event => event.message === 'Recorded product guidance')?.evidence?.guidance;
@@ -660,9 +659,13 @@ This consultation does not revise the brief or accept the candidate. Return {gui
           record(mission, 'Product Owner', 'Recorded product guidance', { attempt, guidance: productGuidance });
         } else {
           if (failedAssessments() >= failedAssessmentLimit) {
+            const latest = mission.events.findLast(event => event.role === 'QA' &&
+              assessmentEvents.has(event.message) && event.evidence?.candidate === mission.candidate);
+            const executionFailure = latest?.message === 'Independent assessment failed to complete';
             throw Object.assign(new Error('Independent QA could not verify the same candidate after three attempts.'), {
               failure: { kind: 'assurance-no-progress', candidate: mission.candidate,
-                failedAssessments: failedAssessments(), gaps: mission.assurance?.gaps, assessmentFailure }
+                failedAssessments: failedAssessments(), gaps: latest?.evidence.gaps, findings: latest?.evidence.findings,
+                assessmentFailure: executionFailure ? latest.evidence : undefined }
             });
           }
           const qa = join(directory, `qa-${randomUUID()}`);

@@ -85,6 +85,9 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
           return { action: 'assurance', summary: 'Run independent QA again after the execution failure.' };
         }
         if (qaDirectories.length <= extraAssessments) {
+          if (browserGap && qaDirectories.length === 3) {
+            return { action: 'engineering', summary: 'Try to verify the browser behavior without changing the candidate.' };
+          }
           return {
             action: 'assurance', summary: 'Check the next outstanding scenario.',
             ...(qaFollowUpModel && { model: qaFollowUpModel, modelReason: 'Reassess the edge case with deeper independent analysis.' })
@@ -182,7 +185,7 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
       assert.ok(['engineering', 'assurance'].includes(input.findings.previousAction));
       if (input.findings.previousAction === 'assurance' && input.findings.priorAssurance) {
         assert.equal(input.findings.priorAssurance.candidate, input.candidate);
-        assert.equal(input.findings.priorAssurance.passed, true);
+        assert.equal(input.findings.priorAssurance.passed, !browserGap);
       }
       if (input.findings.assessmentFailure) {
         assert.match(input.findings.assessmentFailure.reason, /QA process timed out|QA runner unavailable/);
@@ -531,7 +534,13 @@ test('repeated inconclusive QA on an unchanged candidate stops without publishin
   const mission = await waitFor(factory, id, ['blocked', 'delivered']);
   assert.equal(mission.status, 'blocked');
   assert.equal(mission.blocker?.failure?.kind, 'assurance-no-progress');
+  assert.deepEqual(mission.blocker.failure.gaps, ['Could not verify form submission in Chromium']);
+  assert.equal(mission.blocker.failure.findings, 'Saw 43');
   assert.equal(calls.filter(role => role === 'QA').length, 3);
+  assert.equal(calls.filter(role => role === 'Engineering').length, 2);
+  const events = factory.detail(id).events;
+  assert.equal(events.filter(event => event.message === 'Independent QA reported material verification gaps').length, 3);
+  assert.ok(!events.some(event => event.message === 'Independent assessment failed to complete'));
   assert.equal(calls.includes('CI'), false);
 });
 
