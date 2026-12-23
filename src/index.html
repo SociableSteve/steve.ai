@@ -111,6 +111,17 @@
     });
   }
   bind(request, outcome);
+  function missionTitle(mission) {
+    const objective = typeof mission.brief?.objective === 'string' ? mission.brief.objective : '';
+    const requestText = mission.messages?.find(message => message.role === 'Human' && typeof message.text === 'string')?.text ??
+      mission.messages?.find(message => typeof message.text === 'string')?.text ?? '';
+    const source = objective.trim() || requestText.trim();
+    if (!source) return 'Mission';
+    // Use the first meaningful sentence/line; keep the underlying content untouched.
+    const concise = source.split(/(?<=[.!?])\s+|\r?\n/)[0].trim();
+    const maxLength = 88;
+    return concise.length > maxLength ? concise.slice(0, maxLength - 1).trimEnd() + '…' : concise;
+  }
   function render(mission) {
     const existing = articles.get(mission.id);
     if (existing && existing.archived !== (mission.archived === true)) {
@@ -124,13 +135,17 @@
       const summary = add(article, 'section');
       summary.className = 'mission-summary';
       const details = add(article, 'details');
-      add(details, 'summary', 'Execution history and evidence');
+      add(details, 'summary', 'Mission details and execution history');
+      const originalRequest = add(details, 'section');
+      originalRequest.className = 'original-request';
+      const missionBrief = add(details, 'section');
+      missionBrief.className = 'mission-brief';
       const actions = add(article, 'div');
       view = {
         article, archived: mission.archived === true, actions,
         title: add(header, 'h3'), status: add(header, 'p'), outcome: add(header, 'p'),
         activity: add(summary, 'p'), progress: add(summary, 'p'), issues: add(summary, 'p'),
-        details, answer: add(details, 'p'), link: add(details, 'a'), resources: add(details, 'section'), replies: add(details, 'div'),
+        details, originalRequest, missionBrief, answer: add(details, 'p'), link: add(details, 'a'), resources: add(details, 'section'), replies: add(details, 'div'),
         events: add(details, 'ol'), eventsShown: 0
       };
       article.id = `mission-${mission.id}`;
@@ -155,7 +170,16 @@
         } catch (failure) { error.textContent = failure.message; button.disabled = false; }
       });
     }
-    view.title.textContent = mission.brief?.objective ?? mission.messages?.[0]?.text ?? 'Mission';
+    view.title.textContent = missionTitle(mission);
+    const originalText = mission.messages?.find(message => message.role === 'Human' && typeof message.text === 'string')?.text ??
+      mission.messages?.find(message => typeof message.text === 'string')?.text ?? '';
+    view.originalRequest.replaceChildren();
+    if (originalText) { add(view.originalRequest, 'h4', 'Original request'); add(view.originalRequest, 'p', originalText); }
+    view.missionBrief.replaceChildren();
+    if (mission.brief && typeof mission.brief === 'object') {
+      add(view.missionBrief, 'h4', 'Mission brief');
+      add(view.missionBrief, 'pre', JSON.stringify(mission.brief, null, 2));
+    }
     view.status.textContent = [mission.status,
       mission.deployment ? 'Deployment ' + mission.deployment.state : ''].filter(Boolean).join(' · ');
     const events = mission.events ?? [];

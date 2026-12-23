@@ -184,3 +184,25 @@ test('active pod overview presents activity, assigned roles, issues, and exclude
   await vm.runInContext('refresh()', context);
   assert.equal(treeText(overview), 'No delivery pods with a reported execution state.');
 });
+
+
+test('concise titles derive from objective or original request while details preserve source content', () => {
+  const { root, render } = setup();
+  const objective = 'Add concise, useful mission titles. Preserve all original details.';
+  const request = 'Please improve the mission list. Keep the original request and full brief available.';
+  const brief = { objective, requirements: ['Keep original text intact'], acceptance: ['Details remain available'], constraints: [], assumptions: [] };
+  render(base('engineering', { brief, messages: [{ role: 'Human', text: request }] }));
+  let article = root.children[0];
+  assert.equal(article.children[0].children[0].textContent, 'Add concise, useful mission titles.');
+  const details = viewFrom(article).details;
+  assert.match(treeText(details), new RegExp(request.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(treeText(details), /\"objective\": \"Add concise, useful mission titles\./);
+  assert.match(treeText(details), /\"requirements\":/);
+  assert.equal(brief.objective, objective);
+  render(base('queued', { messages: [{ role: 'Human', text: request }] }));
+  article = root.children[0];
+  assert.equal(article.children[0].children[0].textContent, 'Please improve the mission list.');
+  assert.match(treeText(viewFrom(article).details), /Please improve the mission list/);
+  render(base('queued'));
+  assert.equal(root.children[0].children[0].children[0].textContent, 'Mission');
+});
