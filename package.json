@@ -9,7 +9,8 @@
     "start": "node src/server.js",
     "test": "node --test",
     "browser:install": "PLAYWRIGHT_BROWSERS_PATH=0 playwright-core install --only-shell chromium",
-    "test:browser": "node --test verification/browser.js"
+    "test:browser": "node --test verification/browser.js",
+    "test:browser:ui": "node --test --test-skip-pattern='Engineering and QA independently exercise a browser on isolated loopback' verification/browser.js"
   },
   "dependencies": {
     "marked": "^18.4.4",
