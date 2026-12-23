@@ -73,7 +73,7 @@ For each reply, the runtime can read up to three distinct configured-repository 
 
 The runtime keeps conversations, mission state, and sequenced mission events in SQLite. Mission Control reads summaries and requests details on demand. Run logs preserve individual model and shell events. Estimated usage is aggregated by run and agent role when token counts and model rates are available.
 
-Product Owner execution events are persisted against their conversation as they occur. The conversation export includes those events whether a reply informs discussion, fails during execution, or commissions work.
+Product Owner execution events are persisted as they occur and linked to the human message and reply attempt. The conversation export streams a fixed snapshot in bounded event batches whether a reply informs discussion, fails during execution, or commissions work.
 
 ## Delivery coordination
 

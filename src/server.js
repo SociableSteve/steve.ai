@@ -1,6 +1,8 @@
 import { createServer } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 import { createAgents } from './agents.js';
 import { createFactory } from './factory.js';
@@ -9,6 +11,21 @@ import { defaultModel, isModelId, modelPrices } from './models.js';
 
 const page = readFileSync(new URL('./index.html', import.meta.url));
 const conversationScript = readFileSync(new URL('./conversation-ui.js', import.meta.url));
+
+async function* conversationExport({ thread, events }) {
+  const { messages, ...metadata } = thread;
+  yield JSON.stringify(metadata).slice(0, -1);
+  for (const [name, records] of [['messages', messages], ['events', events]]) {
+    yield `,"${name}":[`;
+    let delimiter = '';
+    for (const record of records) {
+      yield delimiter + JSON.stringify(record);
+      delimiter = ',';
+    }
+    yield ']';
+  }
+  yield '}';
+}
 
 function historyOffset(url) {
   const after = url.searchParams.get('after');
@@ -84,8 +101,12 @@ export function web(factory) {
           const log = factory.conversation?.log(id);
           if (!log) return json(404, { error: 'Conversation not found' });
           const name = id.replace(/[^a-z0-9-]/gi, '_').slice(0, 100);
-          response.setHeader('Content-Disposition', `attachment; filename="steve-conversation-${name}.json"`);
-          return json(200, log);
+          response.writeHead(200, {
+            'Content-Type': 'application/json', 'Cache-Control': 'no-store',
+            'Content-Disposition': `attachment; filename="steve-conversation-${name}.json"`
+          });
+          await pipeline(Readable.from(conversationExport(log), { objectMode: false }), response);
+          return;
         }
         if (posting) {
           const { text, title } = await readJson(request);
@@ -97,7 +118,10 @@ export function web(factory) {
         const conversation = factory.conversation?.get(id, offset ?? 0);
         return conversation ? json(200, { ...conversation, ...(offset !== null && { after: offset }) }) :
           json(404, { error: 'Conversation not found' });
-      } catch (error) { return json(error.status ?? 400, { error: error.message }); }
+      } catch (error) {
+        if (response.headersSent || response.destroyed) return response.destroy();
+        return json(error.status ?? 400, { error: error.message });
+      }
     }
     const detailMatch = /^\/api\/missions\/([^/]+)\/details$/.exec(url.pathname);
     if (detailMatch) {

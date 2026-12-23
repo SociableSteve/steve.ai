@@ -120,7 +120,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
 
   function log(id) {
     const thread = get(id);
-    if (thread) return { ...thread, events: store.conversationEvents(id) };
+    if (thread) return { thread, events: store.conversationEvents(id) };
   }
 
   function rename(id, title) {
@@ -141,6 +141,8 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const timer = setTimeout(() => controller.abort(new Error('The Product Owner response reached the time limit.')), maxRunMs);
     timer.unref();
     const signal = controller.signal;
+    const replyAttemptId = randomUUID();
+    const sourceMessageId = conversation.messages.at(-1)?.id;
     let calls = 0;
     const messages = conversation.messages.slice(-24).map(({ role, text, missionId }) => ({ role, text, missionId }));
     const linked = listMissions(conversation.id).slice(0, 12);
@@ -163,7 +165,8 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
           calls++;
         },
         record(message, evidence) {
-          const event = { at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId };
+          const event = { at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
+            replyAttemptId, sourceMessageId };
           turnEvents.push(event);
           const blocked = reviewRequired(evidence);
           if (blocked) {

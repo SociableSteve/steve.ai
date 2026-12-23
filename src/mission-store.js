@@ -35,7 +35,11 @@ export function missionStore(data, prices = modelPrices()) {
     INSERT INTO conversation_event
     SELECT ?, coalesce(max(sequence), 0) + 1, ? FROM conversation_event WHERE conversation_id = ?
   `);
-  const conversationEvents = db.prepare('SELECT body FROM conversation_event WHERE conversation_id = ? ORDER BY sequence');
+  const lastConversationEvent = db.prepare('SELECT max(sequence) AS sequence FROM conversation_event WHERE conversation_id = ?');
+  const conversationEventBatch = db.prepare(`
+    SELECT sequence, body FROM conversation_event WHERE conversation_id = ? AND sequence > ? AND sequence <= ?
+    ORDER BY sequence LIMIT 32
+  `);
   const allConversations = db.prepare("SELECT body FROM conversation WHERE json_extract(body, '$.status') = 'working'");
   const conversationSummaries = db.prepare(`
     SELECT json_remove(body, '$.messages', '$.error') AS body
@@ -130,7 +134,20 @@ export function missionStore(data, prices = modelPrices()) {
         if (updatedConversation) saveConversation(updatedConversation);
       });
     },
-    conversationEvents: id => conversationEvents.all(id).map(row => priced(parse(row))),
+    conversationEvents(id) {
+      const through = lastConversationEvent.get(id).sequence ?? 0;
+      return (function* () {
+        let cursor = 0;
+        while (cursor < through) {
+          const rows = conversationEventBatch.all(id, cursor, through);
+          if (!rows.length) return;
+          for (const row of rows) {
+            cursor = row.sequence;
+            yield priced(parse(row));
+          }
+        }
+      })();
+    },
     readConversation: id => {
       const row = getConversation.get(id);
       return row && parse(row);

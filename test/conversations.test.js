@@ -227,9 +227,10 @@ test('exploratory conversation events are downloadable before and after the repl
   let finishReply;
   const release = new Promise(resolve => { finishReply = resolve; });
   t.after(() => finishReply());
-  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel, record, signal }) => {
+  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel, record, signal, directory }) => {
     beforeModel();
     record('Model response', { usage: { total_tokens: 7 } });
+    if (!directory) return { action: 'inspect' };
     await Promise.race([release, delay(4500, undefined, { signal, ref: false })]);
     return { action: 'reply', text: 'The report is available.' };
   });
@@ -245,14 +246,18 @@ test('exploratory conversation events are downloadable before and after the repl
   const inProgress = await until(getLog, item => item.events.length > 0);
   assert.equal(inProgress.status, 'working');
   assert.equal(inProgress.events[0].evidence.usage.total_tokens, 7);
+  assert.equal(inProgress.events[0].sourceMessageId, inProgress.messages[0].id);
+  assert.ok(inProgress.events[0].replyAttemptId);
   assert.equal((await f.detail(thread.id)).events, undefined);
   assert.deepEqual(f.factory.list(), []);
   finishReply();
   const complete = await until(getLog, item => item.status === 'ready');
   assert.equal(complete.messages.length, 2);
-  assert.equal(complete.events.length, 1);
+  assert.equal(complete.events.length, 2);
+  assert.equal(complete.events[0].replyAttemptId, complete.events[1].replyAttemptId);
+  assert.notEqual(complete.events[0].executionId, complete.events[1].executionId);
   const restarted = await f.restart();
-  assert.deepEqual(restarted.conversation.log(thread.id).events, complete.events);
+  assert.deepEqual([...restarted.conversation.log(thread.id).events], complete.events);
 });
 
 test('renaming a conversation survives a concurrent Product Owner reply and a restart', async t => {

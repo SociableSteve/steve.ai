@@ -60,6 +60,25 @@ test('a rejected model request records actionable details without the API key', 
   assert.doesNotMatch(JSON.stringify(events), /test-secret|Work on the mission/);
 });
 
+test('interrupted Product Owner shell work remains visible in the execution record', async t => {
+  const controller = new AbortController();
+  const events = [];
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: {
+    tool_calls: [{ id: 'inspect', function: { name: 'shell', arguments: '{"command":"cat README.md"}' } }]
+  } }] }));
+  const agent = createAgents({
+    apiKey: 'test-key',
+    async executeShell() { controller.abort(new Error('Inspection timed out')); return ''; }
+  });
+  await assert.rejects(agent('Product Owner', 'Inspect the repository.', {}, {
+    directory: '/unused', signal: controller.signal, record: (message, evidence) => events.push({ message, evidence })
+  }), /Inspection timed out/);
+  assert.deepEqual(events.filter(event => event.message === 'Shell command started'), [
+    { message: 'Shell command started', evidence: { command: 'cat README.md', turn: 1, toolCallId: 'inspect' } }
+  ]);
+  assert.ok(!events.some(event => event.message === 'Shell command'));
+});
+
 
 test('tool-enabled agents continue without a configured turn cap', async (t) => {
   let requests = 0;
