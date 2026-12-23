@@ -440,7 +440,7 @@ the resolution. Decide how best to verify the changes. Report any important beha
 not verify and why. Return {summary, verification, gaps}. The first two are strings and gaps
 is an array of strings about material unverified behavior. Use an empty array when there are no such gaps.`, {
             brief, guidance, previousAssurance, previousImplementation: implementation, recovery,
-            findings: { previousAssurance, assessmentFailure, recovery }
+            findings: { previousAssurance, recovery }
           }, engineering);
           if (!nonempty(implementation?.summary) || !nonempty(implementation.verification) || !strings(implementation.gaps)) {
             throw new Error('Engineering returned an incomplete implementation report');

@@ -33,6 +33,7 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
   const calls = [];
   const qaDirectories = [];
   const qaInputs = [];
+  const engineeringInputs = [];
   const data = join(root, 'factory');
   const repository = 'owner/test';
   let mergedCandidate;
@@ -98,10 +99,13 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
       }
       if (role === 'Mission Owner') return { engineering: 'Update the answer', assurance: 'Read the answer from the candidate' };
       if (role === 'Engineering') {
+        engineeringInputs.push({ instructions, input });
         assert.match(instructions, /may edit tracked source/);
         assert.match(instructions, /Work on the brief/);
         assert.doesNotMatch(instructions, /Do not edit tracked source files/);
         assert.equal(input.findings?.previousAssurance, input.previousAssurance);
+        assert.equal(Object.hasOwn(input.findings ?? {}, 'assessmentFailure'), false);
+        assert.equal(Object.hasOwn(input, 'assessmentFailure'), false);
         assert.ok(!readOnly);
         if (recoveryFailureType === 'policy') {
           throw Object.assign(new Error('Provider flagged the request'), { failure: {
@@ -258,7 +262,7 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
     target = await git(remote, 'rev-parse', 'main');
     return target;
   }
-  return { factory, calls, git, remote, initial, url, restart, advanceTarget, qaInputs };
+  return { factory, calls, git, remote, initial, url, restart, advanceTarget, qaInputs, engineeringInputs };
 }
 
 async function submit(url, text = 'Please set the answer.') {
@@ -373,7 +377,7 @@ test('Mission Owner can obtain product guidance before deciding on a verificatio
 });
 
 test('a QA execution failure is recorded separately and can trigger a fresh assessment', async (t) => {
-  const { factory, calls, url, qaInputs } = await fixture(t, { followUp: 'assurance', failingQaAttempt: 1 });
+  const { factory, calls, url, qaInputs, engineeringInputs } = await fixture(t, { followUp: 'assurance', failingQaAttempt: 1 });
   const mission = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
   assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
   assert.equal(calls.filter(role => role === 'Engineering').length, 1);
@@ -381,6 +385,9 @@ test('a QA execution failure is recorded separately and can trigger a fresh asse
   assert.equal(qaInputs[1].findings.assessmentFailure.reason, 'QA process timed out');
   assert.equal(qaInputs[1].findings.assessmentFailure.kind, 'structured-response');
   assert.equal(qaInputs[1].findings.assessmentFailure.finishReason, 'length');
+  assert.equal(engineeringInputs.length, 1);
+  assert.equal(Object.hasOwn(engineeringInputs[0].input.findings, 'assessmentFailure'), false);
+  assert.equal(Object.hasOwn(engineeringInputs[0].input, 'assessmentFailure'), false);
   assert.match(mission.events.find(event => event.message === 'Independent assessment failed to complete').evidence.reason,
     /timed out/);
 });
