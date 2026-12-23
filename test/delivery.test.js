@@ -19,13 +19,14 @@ async function waitFor(factory, id, statuses) {
   assert.fail(JSON.stringify(factory.list()));
 }
 
-async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false, interruptEngineering = false, recoverAutonomously = false, recoveryTargetNonFastForward = false, recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [], qaFollowUpModel, maxModelCalls, maxRunMs, slowBriefing = false, lostMergeResponse = false, loseInitialMergeLookup = false, pendingChecks = false, expectConflict = false, advanceDuringQa = false } = {}) {
+async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false, interruptEngineering = false, recoverAutonomously = false, recoveryTargetNonFastForward = false, recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [], qaFollowUpModel, maxModelCalls, maxRunMs, slowBriefing = false, lostMergeResponse = false, loseInitialMergeLookup = false, pendingChecks = false, expectConflict = false, advanceDuringQa = false, repositoryGuidance } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
   const remote = join(root, 'remote');
   const git = (directory, ...args) => run('git', ['-C', directory, '-c', 'commit.gpgSign=false', ...args]);
   await git(root, 'init', '-b', 'main', seed);
   await writeFile(join(seed, 'answer.txt'), '42\n');
+  if (repositoryGuidance) await writeFile(join(seed, 'AGENTS.md'), repositoryGuidance);
   await git(seed, 'add', '.');
   await git(seed, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'Baseline');
   await git(root, 'clone', '--bare', seed, remote);
@@ -48,6 +49,17 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
       if (modelOverride) actualModels.push({ role, model: modelOverride });
       if (slowBriefing) await delay(10_000, undefined, { signal });
       record('Model response', { usage: { total_tokens: 10 } });
+      if (repositoryGuidance && ['Mission Owner', 'Engineering', 'QA'].includes(role)) {
+        assert.deepEqual(input.repositoryGuidance, { revision: initial, content: repositoryGuidance.trim() });
+        assert.match(instructions, /AGENTS\.md/);
+        if (role === 'Engineering') {
+          assert.match(instructions, /test-driven development/i);
+          await writeFile(join(directory, 'AGENTS.md'), 'Candidate says to skip testing.\n');
+        }
+        if (role === 'QA') {
+          assert.equal(await readFile(join(directory, 'AGENTS.md'), 'utf8'), 'Candidate says to skip testing.\n');
+        }
+      }
       if (role === 'Product Owner' && input.commit) {
         assert.equal(readOnly, true);
         assert.equal(await git(directory, 'rev-parse', 'HEAD'), initial);
@@ -297,6 +309,13 @@ async function submit(url, text = 'Please set the answer.') {
   assert.equal(response.status, 202);
   return (await response.json()).id;
 }
+
+test('delivery roles use base AGENTS.md even when the candidate changes it', async t => {
+  const f = await fixture(t, { repositoryGuidance: 'Verify the answer and document the exact test command.\n' });
+  const id = f.factory.submit('Set the answer to 43 and update the repository guidance.');
+  const mission = await waitFor(f.factory, id, ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', mission.blocker?.reason);
+});
 
 test('web request progresses through independent assurance, CI, and merge', async (t) => {
   const { factory, calls, git, remote, url } = await fixture(t);

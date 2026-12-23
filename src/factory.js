@@ -6,6 +6,7 @@ import { isActivity, missionStore } from './mission-store.js';
 import { run } from './process.js';
 import { conversations, validBrief } from './conversations.js';
 import { defaultModel } from './models.js';
+import { engineeringDefaults, publicationGuidance, repositoryGuidance, repositoryGuidanceInstructions } from './repository-guidance.js';
 
 const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const nonempty = (value) => typeof value === 'string' && value.trim().length > 0;
@@ -160,6 +161,8 @@ An API policy or unclassified rejection always requires review and is never a re
     const signal = controller.signal;
     const git = (directory, ...args) => runGit(signal, directory, ...args);
     const resources = runState ?? { deadline, modelCalls: 0, failedAssessments: new Map() };
+    let guidanceWorkspace;
+    let loadedGuidance;
     let terminalDecision = false;
     function checkTime() {
       if (signal.aborted) throw signal.reason ?? new Error('Mission execution time limit reached');
@@ -180,7 +183,20 @@ An API policy or unclassified rejection always requires review and is never a re
       mission.activeAgent = role;
       save(mission);
       try {
-        const result = await agent(role, `${authority}\n${instructions}`, input, {
+        const revision = mission.integratedBase ?? mission.original;
+        if (guidanceWorkspace && loadedGuidance?.revision !== revision) {
+          loadedGuidance = await repositoryGuidance(git, guidanceWorkspace, revision);
+          if (loadedGuidance.content || loadedGuidance.oversized) {
+            record(mission, 'Runtime', 'Loaded repository guidance', {
+              revision, path: 'AGENTS.md', includedInPrompt: Boolean(loadedGuidance.content)
+            });
+          }
+        }
+        const guidance = loadedGuidance ?? input.repositoryGuidance;
+        const prompt = [authority, instructions, engineeringDefaults[role], revision && publicationGuidance,
+          guidance && repositoryGuidanceInstructions]
+          .filter(Boolean).join('\n');
+        const result = await agent(role, prompt, guidance ? { ...input, repositoryGuidance: guidance } : input, {
           directory, readOnly, beforeModel, signal, validate, modelOverride,
           record: (message, evidence) => record(mission, role, message, evidence, executionId)
         });
@@ -240,7 +256,7 @@ The objective is a string and the four other fields are arrays of strings.`, {
 in /work. Inspect the relevant files. Identify the source paths for your claims and explain
 any important evidence gaps. For a small repository, describe what is present on its own terms.
 Return {answer} as a plain-text string for the user.`, {
-            repository, commit, messages: mission.messages
+            repository, commit, messages: mission.messages, repositoryGuidance: await repositoryGuidance(git, workspace, commit)
           }, workspace, {
             readOnly: true, validate: value => nonempty(value?.answer) ? undefined : 'Product Owner returned no answer'
           });
@@ -254,8 +270,26 @@ Return {answer} as a plain-text string for the user.`, {
         phase(mission, 'planning', 'Product Owner', 'Commissioned the delivery pod', brief);
       }
       const { brief } = mission;
+      if (!mission.plan && mission.status !== 'planning') phase(mission, 'planning', 'Mission Owner', 'Planning delivery');
+      const existingCheckout = join(directory, 'engineering');
+      const engineering = existsSync(join(existingCheckout, '.git')) ? existingCheckout : await checkout('engineering');
+      if ((await git(engineering, 'remote')).split('\n').includes('origin')) {
+        await git(engineering, 'remote', 'remove', 'origin');
+      }
+      mission.branch ??= `factory/v2-${mission.id}`;
+      if (!mission.original) {
+        const reflog = await git(engineering, 'reflog', 'show', '--format=%H', 'HEAD');
+        mission.original = reflog.split('\n').at(-1) || await git(engineering, 'rev-parse', 'HEAD');
+      }
+      if (!mission.target) {
+        // Older records predate persisted target identity. Confirm the saved checkout belongs to the configured base.
+        await git(engineering, 'fetch', '--no-tags', '--', remote.remote, `refs/heads/${base}`);
+        await git(engineering, 'merge-base', '--is-ancestor', mission.original, 'FETCH_HEAD');
+        mission.target = { repository, base };
+      }
+      guidanceWorkspace = engineering;
+      save(mission);
       if (!mission.plan) {
-        if (mission.status !== 'planning') phase(mission, 'planning', 'Mission Owner', 'Planning delivery');
         const plan = await ask('Mission Owner', `Plan this mission and commission Engineering and independent QA.
 Describe the delivery approach and what QA should challenge. Return {engineering, assurance} as strings.
 ${modelGuidance}
@@ -273,23 +307,6 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
         mission.plan = plan;
         save(mission);
       }
-      const existingCheckout = join(directory, 'engineering');
-      const engineering = existsSync(join(existingCheckout, '.git')) ? existingCheckout : await checkout('engineering');
-      if ((await git(engineering, 'remote')).split('\n').includes('origin')) {
-        await git(engineering, 'remote', 'remove', 'origin');
-      }
-      mission.branch ??= `factory/v2-${mission.id}`;
-      if (!mission.original) {
-        const reflog = await git(engineering, 'reflog', 'show', '--format=%H', 'HEAD');
-        mission.original = reflog.split('\n').at(-1) || await git(engineering, 'rev-parse', 'HEAD');
-      }
-      if (!mission.target) {
-        // Older records predate persisted target identity. Confirm the saved checkout belongs to the configured base.
-        await git(engineering, 'fetch', '--no-tags', '--', remote.remote, `refs/heads/${base}`);
-        await git(engineering, 'merge-base', '--is-ancestor', mission.original, 'FETCH_HEAD');
-        mission.target = { repository, base };
-      }
-      save(mission);
       function evidenceApplies() {
         const briefId = digest(mission.brief);
         return mission.assurance?.passed && [mission.assurance, mission.acceptance].every(evidence =>
@@ -1105,6 +1122,8 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         const pull = mission && await lookupMissionPull(mission, signal);
         const branch = pull?.headRefName ?? base;
         await cloneBranch(signal, directory, workspace, remote.remote, base);
+        const git = (directory, ...args) => runGit(signal, directory, ...args);
+        const baseCommit = await git(workspace, 'rev-parse', 'HEAD');
         if (pull) {
           const number = mission.pr.number;
           if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid linked pull request number');
@@ -1112,11 +1131,13 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
           await runGit(signal, workspace, 'checkout', '--detach', 'FETCH_HEAD');
         }
         await runGit(signal, workspace, 'remote', 'remove', 'origin');
-        const commit = await runGit(signal, workspace, 'rev-parse', 'HEAD');
+        const commit = pull ? await git(workspace, 'rev-parse', 'HEAD') : baseCommit;
         if (pull && pull.headRefOid !== commit) {
           throw new Error('The pull request changed during inspection. Retry to inspect its current revision.');
         }
-        const inspection = { branch, commit };
+        const inspection = {
+          branch, commit, repositoryGuidance: await repositoryGuidance(git, workspace, baseCommit)
+        };
         if (pull) {
           inspection.pr = { number: pull.number, url: pull.url, state: pull.state };
           inspection.failedChecks = await remote.failedCheckDetails?.(pull.statusCheckRollup, { signal });

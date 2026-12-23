@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { repositoryGuidanceInstructions } from './repository-guidance.js';
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
 
@@ -94,7 +95,9 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const turnEvents = [];
     function ask(instructions, directory, inspection) {
       const executionId = randomUUID();
-      return agent('Product Owner', instructions, { ...input, inspection }, {
+      const { repositoryGuidance, ...evidence } = inspection ?? {};
+      const prompt = repositoryGuidance ? `${instructions}\n${repositoryGuidanceInstructions}` : instructions;
+      return agent('Product Owner', prompt, { ...input, inspection: inspection && evidence, repositoryGuidance }, {
         directory, readOnly: true, signal,
         validate: decision => validate(decision, directory ? undefined : missions),
         beforeModel() {
