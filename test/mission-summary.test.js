@@ -279,6 +279,9 @@ test('a mission card shows its pod and only marks the executing agent as working
   assert.deepEqual(pod.children[1].children.map(item => [
     item.children[0].textContent, item.children[1].textContent
   ]), [['Product Owner', 'Idle'], ['Mission Owner', 'Idle'], ['Engineering', 'Idle'], ['QA', 'Working']]);
+  assert.ok(pod.children[1].children.every(item => item.children[1].className === 'visually-hidden'));
+  assert.deepEqual(pod.children[1].children.filter(item => item.dataset.working === 'true')
+    .map(item => item.children[0].textContent), ['QA']);
   render(base('ci', { brief }));
   assert.ok(pod.children[1].children.every(item => item.children[1].textContent === 'Idle'));
 });

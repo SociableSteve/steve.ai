@@ -23,6 +23,7 @@
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
+  .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   body { margin: 0; background: var(--canvas); color: var(--ink); }
   .topbar { background: var(--dark); color: white; }
   .topbar-inner, main { width: min(100% - 3rem, 77rem); margin-inline: auto; }
@@ -78,11 +79,12 @@
   .mission-summary .issue { color: var(--warning); }
   .mission-pod { margin: .8rem 0; }
   .mission-pod h4 { font-size: .82rem; margin-bottom: .35rem; }
-  .pod-roles { display: flex; flex-wrap: wrap; gap: .4rem; list-style: none; margin: 0; padding: 0; }
-  .pod-roles li { display: flex; align-items: center; gap: .45rem; padding: .27rem .55rem; background: var(--canvas); color: var(--muted); border-radius: 7px; font-size: .78rem; }
-  .pod-roles li[data-working="true"] { background: var(--accent-soft); color: var(--accent); }
-  .pod-roles small { font-size: .74rem; }
-  .pod-roles li[data-working="true"] small { font-weight: 750; }
+  .pod-roles, .usage-totals { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(7rem, 100%), 1fr)); gap: .55rem; }
+  .pod-roles { list-style: none; margin: .55rem 0 0; padding: 0; }
+  .pod-roles li, .usage-totals div { padding: .6rem .72rem; background: var(--canvas); border-radius: 8px; }
+  .pod-roles li { color: var(--muted); border: 2px solid transparent; font-size: .82rem; font-weight: 600; }
+  .pod-roles li[data-working="true"] { background: var(--success-soft); border-color: #2d936e; color: var(--success); }
+  .pod-roles li[data-working="true"]::after { content: ''; display: inline-block; width: .44rem; height: .44rem; margin-left: .42rem; border-radius: 50%; background: currentColor; vertical-align: .08rem; }
   .mission-actions, .mission-replies { display: flex; gap: .55rem; align-items: center; flex-wrap: wrap; font-size: .84rem; }
   .mission-replies:not(:empty), .mission-actions:not(:empty) { margin-top: .75rem; }
   .mission-replies form { width: 100%; }
@@ -101,8 +103,7 @@
   .mission-usage { margin: .85rem 0; }
   .mission-usage h4 { font-size: .82rem; }
   .mission-usage:empty { display: none; }
-  .usage-totals { display: grid; grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr)); gap: .55rem; margin: .65rem 0 .35rem; }
-  .usage-totals div { padding: .6rem .72rem; background: var(--canvas); border-radius: 8px; }
+  .usage-totals { margin: .65rem 0 .35rem; }
   .usage-totals dt { color: var(--muted); font-size: .76rem; }
   .usage-totals dd { margin: 0; font-size: 1.08rem; font-weight: 750; font-variant-numeric: tabular-nums; }
   .usage-count, .resources > p { color: var(--muted); font-size: .81rem; margin: .4rem 0; }
@@ -452,7 +453,9 @@
       const podRoles = ['Product Owner', 'Mission Owner', 'Engineering', 'QA'].map(role => {
         const item = add(roles, 'li');
         add(item, 'span', role);
-        return { role, item, status: add(item, 'small') };
+        const status = add(item, 'span');
+        status.className = 'visually-hidden';
+        return { role, item, status };
       });
       const usage = add(article, 'section');
       usage.className = 'mission-usage';
