@@ -326,8 +326,10 @@
     section.className = 'resources';
     section.replaceChildren();
     add(section, 'h4', 'Model resource usage');
-    const rows = events.filter(event => event.message === 'Model response' && event.evidence?.usage &&
-      typeof event.evidence.usage === 'object');
+    const requestEvents = new Set(['Model response', 'Model request rejected',
+      'Model transport failed', 'Model response could not be decoded', 'Model request interrupted']);
+    const rows = events.filter(event => requestEvents.has(event.message) && event.evidence);
+    const hasUsage = rows.some(event => event.evidence.usage && typeof event.evidence.usage === 'object');
     const table = add(section, 'table');
     const head = add(table, 'thead');
     const header = add(head, 'tr');
@@ -339,11 +341,11 @@
       if (!groups.has(id)) groups.set(id, { role: event.role, usages: [] });
       groups.get(id).usages.push(event.evidence.usage);
     }
-    const valid = (usage, key) => Number.isFinite(usage[key]) && usage[key] >= 0;
+    const valid = (usage, key) => Number.isFinite(usage?.[key]) && usage[key] >= 0;
     const sum = usages => resourceFields.map(([, key]) => {
       if (!usages.length) return null;
       if (key === 'cached_tokens') {
-        return usages.every(usage => valid(usage, 'cached_tokens') || usage.cached_tokens == null)
+        return usages.every(usage => usage && (valid(usage, 'cached_tokens') || usage.cached_tokens == null))
           ? usages.reduce((total, usage) => total + (valid(usage, 'cached_tokens') ? usage.cached_tokens : 0), 0) : null;
       }
       if (key === 'total_tokens') {
@@ -361,10 +363,7 @@
       values.forEach(value => add(row, 'td', value === null ? 'Unavailable' : value.toLocaleString()));
     }
     addRow('Mission total', rows.length ? String(rows.length) : 'Unavailable', sum(rows.map(event => event.evidence.usage)));
-    if (!rows.length) {
-      add(section, 'p', 'No model usage data is available for this mission.');
-      return;
-    }
+    if (!hasUsage) add(section, 'p', 'No model usage data is available for this mission.');
     const roles = new Map();
     for (const [id, group] of groups) {
       if (!roles.has(group.role)) roles.set(group.role, []);

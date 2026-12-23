@@ -7,6 +7,7 @@ import { run } from './process.js';
 const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const nonempty = (value) => typeof value === 'string' && value.trim().length > 0;
 const strings = (value) => Array.isArray(value) && value.every(nonempty);
+const stopRecovery = failure => failure?.kind === 'provider-policy' || failure?.rejectionUnclassified === true;
 const cleanGitEnv = {
   ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_TERMINAL_PROMPT: '0'
@@ -72,7 +73,7 @@ export function createFactory({ data, repository, base, agent, remote,
       if (maxModelCalls !== undefined && resources.modelCalls >= maxModelCalls) throw new Error('Mission model call limit reached');
       resources.modelCalls++;
     }
-    async function ask(role, instructions, input, directory, readOnly) {
+    async function ask(role, instructions, input, directory, { readOnly, validate } = {}) {
       checkTime();
       const authority = role === 'Engineering'
         ? 'Engineering may edit tracked source and tests within the brief, including during remediation. QA restrictions apply only to QA.'
@@ -80,15 +81,19 @@ export function createFactory({ data, repository, base, agent, remote,
           ? 'Engineering retains authority to edit tracked files within the brief. QA-only restrictions and statements in prior reports do not change Engineering authority.'
           : '';
       const executionId = randomUUID();
-      const result = await agent(role, `${authority}\n${instructions}`, input, {
-        directory, readOnly, beforeModel, signal,
-        record: (message, evidence) => record(mission, role, message, evidence, executionId)
-      }).catch(error => {
-        error.failure = { kind: role === 'QA' ? 'qa-execution' : 'agent-execution', ...error.failure, role };
+      try {
+        const result = await agent(role, `${authority}\n${instructions}`, input, {
+          directory, readOnly, beforeModel, signal, validate,
+          record: (message, evidence) => record(mission, role, message, evidence, executionId)
+        });
+        checkTime();
+        const issue = validate?.(result);
+        if (issue) throw Object.assign(new Error(issue), { failure: { kind: 'structured-response' } });
+        return result;
+      } catch (error) {
+        error.failure = { kind: role === 'QA' ? 'qa-execution' : 'agent-execution', ...error.failure, role, executionId };
         throw error;
-      });
-      checkTime();
-      return result;
+      }
     }
     const directory = join(data, mission.id);
     async function checkout(name) {
@@ -113,6 +118,14 @@ Proceed with reasonable low-risk assumptions. For consequential ambiguity return
 For delivery return {objective, requirements, acceptance, constraints, assumptions}.
 The objective is a string and the four other fields are arrays of strings.`, {
           repository, messages: mission.messages
+        }, undefined, {
+          validate: value => {
+            if (nonempty(value?.question) || value?.inspect === true) return;
+            if (!nonempty(value?.objective) || !['requirements', 'acceptance', 'constraints', 'assumptions']
+              .every(key => strings(value[key])) || !value.requirements.length || !value.acceptance.length) {
+              return 'Product Owner returned an incomplete mission brief';
+            }
+          }
         });
         if (nonempty(brief?.question)) {
           mission.messages.push({ role: 'Product Owner', text: brief.question });
@@ -128,16 +141,13 @@ in /work. Inspect the relevant files. Identify the source paths for your claims 
 any important evidence gaps. For a small repository, describe what is present on its own terms.
 Return {answer} as a plain-text string for the user.`, {
             repository, commit, messages: mission.messages
-          }, workspace, true);
-          if (!nonempty(result?.answer)) throw new Error('Product Owner returned no answer');
+          }, workspace, {
+            readOnly: true, validate: value => nonempty(value?.answer) ? undefined : 'Product Owner returned no answer'
+          });
           mission.answer = result.answer.trim();
           mission.messages.push({ role: 'Product Owner', text: mission.answer });
           phase(mission, 'answered', 'Product Owner', 'Answered from the repository', { repository, commit });
           return;
-        }
-        if (!nonempty(brief?.objective) || !['requirements', 'acceptance', 'constraints', 'assumptions']
-          .every(key => strings(brief[key])) || !brief.requirements.length || !brief.acceptance.length) {
-          throw new Error('Product Owner returned an incomplete mission brief');
         }
         mission.brief = brief;
         mission.briefId = digest(brief);
@@ -146,10 +156,10 @@ Return {answer} as a plain-text string for the user.`, {
       const { brief } = mission;
       if (!mission.plan) {
         const plan = await ask('Mission Owner', `Plan this mission and commission Engineering and independent QA.
-Describe the delivery approach and what QA should challenge. Return {engineering, assurance} as strings.`, brief);
-        if (!nonempty(plan?.engineering) || !nonempty(plan.assurance)) {
-          throw new Error('Mission Owner returned an incomplete delivery plan');
-        }
+Describe the delivery approach and what QA should challenge. Return {engineering, assurance} as strings.`, brief, undefined, {
+          validate: value => nonempty(value?.engineering) && nonempty(value.assurance)
+            ? undefined : 'Mission Owner returned an incomplete delivery plan'
+        });
         mission.plan = plan;
         save(mission);
       }
@@ -301,11 +311,11 @@ Return {action, summary} with the reason and concrete guidance for any follow-up
             modelCallsUsed: resources.modelCalls,
             secondsRemaining: Math.max(0, Math.floor((deadline - performance.now()) / 1000))
           }
+        }, undefined, {
+          validate: value => nonempty(value?.summary) &&
+            ['ready', 'engineering', 'assurance', 'product', 'blocked'].includes(value.action)
+            ? undefined : 'Mission Owner returned an incomplete outcome'
         });
-        if (!nonempty(decision?.summary) ||
-            !['ready', 'engineering', 'assurance', 'product', 'blocked'].includes(decision?.action)) {
-          throw new Error('Mission Owner returned an incomplete outcome');
-        }
         const evidence = { ...decision, attempt };
         record(mission, 'Mission Owner', 'Reported delivery outcome', evidence);
         history.push(evidence);
@@ -441,10 +451,10 @@ not verify and why. Return {summary, verification, gaps}. The first two are stri
 is an array of strings about material unverified behavior. Use an empty array when there are no such gaps.`, {
             brief, guidance, previousAssurance, previousImplementation: implementation, recovery,
             findings: { previousAssurance, recovery }
-          }, engineering);
-          if (!nonempty(implementation?.summary) || !nonempty(implementation.verification) || !strings(implementation.gaps)) {
-            throw new Error('Engineering returned an incomplete implementation report');
-          }
+          }, engineering, {
+            validate: value => nonempty(value?.summary) && nonempty(value.verification) && strings(value.gaps)
+              ? undefined : 'Engineering returned an incomplete implementation report'
+          });
           await git(engineering, 'add', '--all');
           const resolving = mergeInProgress();
           if (resolving) await git(engineering, 'diff', '--cached', '--check');
@@ -476,8 +486,9 @@ is an array of strings about material unverified behavior. Use an empty array wh
 Use the current brief and delegated authority. Identify any decision that requires the human.
 This consultation does not revise the brief or accept the candidate. Return {guidance} as a string.`, {
             brief, guidance, implementation, assurance: mission.assurance, assessmentFailure
+          }, undefined, {
+            validate: value => nonempty(value?.guidance) ? undefined : 'Product Owner returned no guidance'
           });
-          if (!nonempty(advice?.guidance)) throw new Error('Product Owner returned no guidance');
           productGuidance = advice.guidance;
           record(mission, 'Product Owner', 'Recorded product guidance', { attempt, guidance: productGuidance });
         } else {
@@ -510,11 +521,13 @@ of strings identifying material behavior you could not verify and why. Use an em
 there are no material gaps. A lack of observed defects does not establish readiness. Only pass
 when the evidence supports readiness, including coverage of material behavior.`, {
               brief, original: currentBase(), candidate: mission.candidate, guidance: focus, findings: evidence
-            }, qa);
-            if (typeof assessment?.passed !== 'boolean' || !nonempty(assessment.findings) ||
-                !nonempty(assessment.verification) || !strings(assessment.gaps) ||
-                await git(qa, 'status', '--porcelain', '--untracked-files=no')) {
-              throw new Error('QA did not produce a valid assessment on the unchanged candidate');
+            }, qa, {
+              validate: value => typeof value?.passed === 'boolean' && nonempty(value.findings) &&
+                nonempty(value.verification) && strings(value.gaps)
+                ? undefined : 'QA returned an incomplete assessment'
+            });
+            if (await git(qa, 'status', '--porcelain', '--untracked-files=no')) {
+              throw new Error('QA did not assess the unchanged candidate');
             }
             mission.assurance = {
               briefId: mission.briefId, candidate: mission.candidate,
@@ -525,7 +538,7 @@ when the evidence supports readiness, including coverage of material behavior.`,
               ? 'Independent QA reported material verification gaps'
               : 'Independent assessment recorded', mission.assurance);
           } catch (error) {
-            if (error.failure?.kind === 'provider-policy') throw error;
+            if (stopRecovery(error.failure)) throw error;
             assessmentFailure = { kind: 'qa-execution', ...error.failure,
               briefId: mission.briefId, candidate: mission.candidate, reason: error.message
             };
@@ -539,10 +552,11 @@ when the evidence supports readiness, including coverage of material behavior.`,
         const acceptance = await ask('Product Owner', `Make the final product decision using the brief and pod evidence.
 Accept only when the brief is satisfied. Return {accepted, reason} as a boolean and a string.`, {
           brief, outcome, assurance: mission.assurance
+        }, undefined, {
+          validate: value => typeof value?.accepted === 'boolean' && nonempty(value.reason)
+            ? undefined : 'Product Owner returned an incomplete acceptance decision'
         });
-        if (acceptance?.accepted !== true || !nonempty(acceptance.reason)) {
-          throw new Error(nonempty(acceptance?.reason) ? acceptance.reason : 'Product Owner did not accept delivery');
-        }
+        if (!acceptance.accepted) throw new Error(acceptance.reason);
         mission.acceptance = { briefId: mission.briefId, candidate: mission.candidate, reason: acceptance.reason };
         record(mission, 'Product Owner', 'Accepted the candidate', mission.acceptance);
       }
@@ -632,7 +646,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         // Record the underlying cause before any recovery attempt. Investigation errors are
         // secondary evidence and must never replace the operation failure.
         record(mission, 'Runtime', 'Execution failure detected', mission.blocker);
-        const canInvestigate = !terminalDecision && mission.brief && mission.plan && !signal.aborted &&
+        const canInvestigate = !stopRecovery(failure) && !terminalDecision && mission.brief && mission.plan && !signal.aborted &&
           (maxModelCalls === undefined || resources.modelCalls < maxModelCalls);
         if (canInvestigate) {
           try {
@@ -642,17 +656,19 @@ Use prior findings and completed work. Choose "retry" if repeating the failed op
 Provider policy rejections must be surfaced for review, never retried or routed around.
 Return {action, summary}.`, {
               brief: mission.brief, plan: mission.plan,
-              blocker: failure.kind === 'provider-policy' ? { during, failure } : mission.blocker,
+              blocker: mission.blocker,
               candidate: mission.candidate, assurance: mission.assurance,
               completedWork: mission.events.filter(event => ['Candidate captured', 'Independent assessment recorded',
                 'Integrated current target branch'].includes(event.message)).slice(-6),
               previousFailures: mission.events.filter(event => event.message === 'Execution failure detected')
                 .slice(-6).map(event => event.evidence.failure)
+            }, undefined, {
+              validate: value => nonempty(value?.summary) &&
+                ['retry', 'engineering', 'assurance', 'blocked'].includes(value.action)
+                ? undefined : 'Mission Owner returned an incomplete recovery decision'
             });
-            if (!['retry', 'engineering', 'assurance', 'blocked'].includes(investigation?.action) ||
-                !nonempty(investigation.summary)) throw new Error('Mission Owner returned an incomplete recovery decision');
             record(mission, 'Mission Owner', 'Investigated execution failure', investigation);
-            if (investigation.action !== 'blocked' && failure.kind !== 'provider-policy') {
+            if (investigation.action !== 'blocked') {
               const retryAction = during === 'implementation' || !mission.candidate ? 'engineering' : 'assurance';
               mission.recovery = {
                 action: investigation.action === 'retry' ? retryAction : investigation.action,
@@ -663,8 +679,12 @@ Return {action, summary}.`, {
               return await execute(mission, controller, resources);
             }
           } catch (investigationError) {
+            const investigationFailure = { reason: investigationError.message, failure: investigationError.failure };
+            if (stopRecovery(investigationError.failure)) {
+              mission.blocker.investigationFailure = investigationFailure;
+            }
             record(mission, 'Mission Owner', 'Failure investigation could not complete', {
-              reason: investigationError.message, blocker: mission.blocker
+              ...investigationFailure, blocker: mission.blocker
             });
           }
         }
@@ -809,6 +829,7 @@ Return {action, summary}.`, {
       throw new Error('Only blocked or interrupted missions can be resumed');
     }
     if (mission.blocker?.failure?.kind === 'provider-policy' ||
+        mission.blocker?.investigationFailure?.failure?.kind === 'provider-policy' ||
         /flagged as potentially violating|usage policy/i.test(mission.blocker?.reason ?? '')) {
       throw new Error('Provider policy rejection requires review before this mission can continue');
     }

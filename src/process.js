@@ -6,7 +6,9 @@ export function run(file, args, options = {}) {
       (error, stdout, stderr) => {
         if (!error) return resolve(stdout.trim());
         const detail = (stderr || stdout || error.message).trim().slice(0, 4000);
-        reject(new Error(`${file} exited with ${error.code ?? error.signal}: ${detail}`));
+        reject(Object.assign(new Error(`${file} exited with ${error.code ?? error.signal}: ${detail}`), {
+          code: error.code, signal: error.signal
+        }));
       });
   });
 }
