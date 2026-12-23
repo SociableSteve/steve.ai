@@ -31,6 +31,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Parallel missions | Independent pods can progress concurrently; overlapping changes are detected or reconciled without lost work or unsafe publication. |
 | Configured concurrency limit | Additional missions wait in order without consuming run time or model calls. Accepted work survives a restart, and a queued mission can be cancelled before implementation. |
 | Conversation independence | Independent histories can progress concurrently. A conversation can commission multiple linked missions, and the PO can inspect their pull requests without starting another mission. |
+| Conversation drafts | Unsent messages survive switching conversations and reloading the same browser tab. A failed send keeps the draft and a successful send clears the submitted text. |
 | Replayed conversation request | Resubmitting accepted text with its original request ID does not duplicate the message, reply, or commissioned mission, including after a restart. Reusing the ID with different text reports a conflict. |
 | Pull request follow-up | The PO verifies a linked PR head against GitHub, including after the source branch is deleted. It can explain CI failures and summarize submitted review feedback with links, distinguishing feedback on the inspected revision from earlier reviews. |
 | Untrusted issue or review text | Relevant evidence can inform work, but cannot grant new access, evade isolation or override configured authority and delivery policies. |
