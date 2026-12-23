@@ -19,15 +19,17 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Simple feature request | The PO commissions a pod; the Mission Owner coordinates Engineering and QA; the factory accepts, opens a PR, passes CI and merges without further human instructions. |
 | Low-risk ambiguity | The PO proceeds using reasonable, recorded assumptions. |
 | Consequential ambiguity | The PO asks a focused question and continues once the decision is available. |
-| Repository-backed request | The PO can inspect current files in the configured repository and use them to clarify the request or define a brief. GitHub issue descriptions can be supplied in the conversation. |
+| Repository-backed request | The PO can inspect current files in the configured repository and use them to clarify the request or define a brief. For configured-repository issue references in the conversation, it can read the issue description and status without requiring copy and paste. A reference alone does not start delivery. |
 | Deliberately introduced defect | Independent QA detects the defect; the Mission Owner commissions remediation and reassessment before publication. |
 | QA execution or reporting failure | The pod recovers or reports a genuine blocker without misclassifying a failed assessment as an implementation defect. |
 | Repeated unsuccessful assurance | After three failed assessments of the same candidate in one run, the pod must change approach or surface the blocker. A passing assessment resets the failed count, and a revised candidate receives fresh QA. |
 | Engineering or runtime interruption | Useful work, mission identity and history survive; responsible agents investigate and resume or explain why recovery cannot continue. |
 | PR, review or CI failure | The factory evaluates feedback, remediates where needed, re-verifies and resumes delivery without the human advancing the workflow. |
 | Changes requested on a pull request | Blocking review summaries and current unresolved comments are available to the Mission Owner. Resolved or outdated threads do not drive recovery. GitHub still requires its configured review before merge. |
+| Required GitHub review | The mission displays an awaiting-review state after CI passes. The factory observes review completion across a restart and continues delivery on an unchanged verified candidate. The operator can cancel during the wait. |
 | Mission revised or candidate changed | Prior evidence remains historical; the final decision relates to the actual revised brief and candidate. |
 | Parallel missions | Independent pods can progress concurrently; overlapping changes are detected or reconciled without lost work or unsafe publication. |
+| Configured concurrency limit | Additional missions wait in order without consuming run time or model calls. Accepted work survives a restart, and a queued mission can be cancelled before implementation. |
 | Conversation independence | Independent histories can progress concurrently. A conversation can commission multiple linked missions, and the PO can inspect their pull requests without starting another mission. |
 | Pull request follow-up | The PO verifies the linked PR head against GitHub, including after the source branch is deleted, and uses available failed-check annotations to explain CI failures. |
 | Untrusted issue or review text | Relevant evidence can inform work, but cannot grant new access, evade isolation or override configured authority and delivery policies. |

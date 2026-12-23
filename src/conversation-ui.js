@@ -8,6 +8,11 @@
   const listEmpty = byId('conversation-list-empty');
   const createButton = byId('new-conversation');
   const title = byId('thread-title');
+  const renameButton = byId('rename-conversation');
+  const renameForm = byId('conversation-rename');
+  const renameInput = byId('conversation-name');
+  const renameSave = renameForm.querySelector('button[type="submit"]');
+  const renameError = byId('rename-error');
   const target = byId('thread-target');
   const content = byId('thread-content');
   const empty = byId('thread-empty');
@@ -52,13 +57,9 @@
     errorBox.replaceChildren();
     if (!message) return;
     add(errorBox, 'p', message);
-    const values = failure ? [
-      failure.httpStatus && `HTTP ${failure.httpStatus}`, failure.code, failure.model,
-      failure.turn && `Turn ${failure.turn}`, failure.requestId && `Request ID ${failure.requestId}`
-    ].filter(Boolean) : [];
-    if (values.length) add(errorBox, 'p', values.join(' · '));
-    if (failure?.kind === 'provider-policy') {
-      add(errorBox, 'p', 'The provider did not identify the exact trigger. Use the request ID when asking OpenAI to investigate.');
+    if (failure) {
+      const details = providerRejection(failure) ?? { heading: 'Model execution details', failure };
+      renderProviderDetails(errorBox, details);
     }
     if (canRetry) {
       const id = selectedId;
@@ -109,6 +110,7 @@
   function renderConversation(thread) {
     selected = thread;
     title.textContent = thread?.title ?? (selectedId ? 'Loading conversation…' : 'Product Owner');
+    renameButton.hidden = !thread || !renameForm.hidden;
     target.hidden = !thread?.target?.repository;
     target.textContent = thread?.target ? `${thread.target.repository} · ${thread.target.base}` : '';
     status.textContent = thread?.status === 'working' ? 'Product Owner is working…' : '';
@@ -152,7 +154,8 @@
       const ref = missionRefs.get(mission.id);
       if (!ref) continue;
       if (mission.objective && mission.objective !== ref.link.textContent) ref.link.textContent = mission.objective;
-      if (mission.status !== ref.badge.textContent) ref.badge.textContent = mission.status;
+      const label = mission.status === 'awaiting-review' ? 'Awaiting review' : mission.status;
+      if (label !== ref.badge.textContent) ref.badge.textContent = label;
       ref.badge.dataset.status = mission.status;
     }
     if (nearBottom) content.scrollTop = content.scrollHeight;
@@ -198,6 +201,8 @@
     else drafts.delete(selectedId);
     selectedId = id;
     input.value = drafts.get(id) ?? '';
+    renameForm.hidden = true;
+    renameError.textContent = '';
     renderConversation(null);
   }
 
@@ -241,6 +246,40 @@
     select(null);
     location.hash = '#conversations';
     input.focus();
+  });
+
+  function closeRename() {
+    renameForm.hidden = true;
+    renameError.textContent = '';
+    renameButton.hidden = !selected;
+    renameButton.focus();
+  }
+  renameButton.addEventListener('click', () => {
+    renameInput.value = selected.title;
+    renameForm.hidden = false;
+    renameButton.hidden = true;
+    renameInput.focus();
+    renameInput.select();
+  });
+  byId('cancel-rename').addEventListener('click', closeRename);
+  renameForm.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !event.isComposing) closeRename();
+  });
+  renameForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!selectedId || renameSave.disabled) return;
+    const id = selectedId;
+    renameSave.disabled = true;
+    renameError.textContent = '';
+    try {
+      await api(`/api/conversations/${encodeURIComponent(id)}/title`, { title: renameInput.value });
+      if (id === selectedId) {
+        closeRename();
+        await load();
+      }
+    } catch (error) {
+      if (id === selectedId) renameError.textContent = error.message;
+    } finally { renameSave.disabled = false; }
   });
 
   form.addEventListener('submit', async event => {

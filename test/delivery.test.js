@@ -19,7 +19,14 @@ async function waitFor(factory, id, statuses) {
   assert.fail(JSON.stringify(factory.list()));
 }
 
-async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false, qaPasses, interruptEngineering = false, recoverAutonomously = false, recoveryTargetNonFastForward = false, recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [], qaFollowUpModel, maxModelCalls, maxRunMs, slowBriefing = false, lostMergeResponse = false, loseInitialMergeLookup = false, pendingChecks = false, expectConflict = false, advanceDuringQa = false, repositoryGuidance } = {}) {
+async function fixture(t, {
+  defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false,
+  qaPasses, interruptEngineering = false, recoverAutonomously = false, recoveryTargetNonFastForward = false,
+  recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [],
+  qaFollowUpModel, maxModelCalls, maxRunMs, maxConcurrentMissions, slowBriefing = false, lostMergeResponse = false,
+  loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
+  repositoryGuidance
+} = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
   const remote = join(root, 'remote');
@@ -39,10 +46,13 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
   const data = join(root, 'factory');
   const repository = 'owner/test';
   let mergedCandidate;
+  let publishedCandidate;
+  let reviewDecision = requiredReview ? 'REVIEW_REQUIRED' : undefined;
+  let failingReviewChecks = false;
   let lostLookup = false;
   let target = initial;
   const options = {
-    data, repository, base: 'main', maxModelCalls, maxRunMs, escalationModels,
+    data, repository, base: 'main', maxModelCalls, maxRunMs, maxConcurrentMissions, escalationModels, reviewPollMs: 50,
     agent: async (role, instructions, input, { directory, readOnly, record, beforeModel, signal, modelOverride }) => {
       beforeModel();
       calls.push(role);
@@ -235,27 +245,38 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
         }
         return {
           state: mergedCandidate ? 'MERGED' : 'OPEN',
-          headRefOid: mergedCandidate?.candidate, headRefName: mergedCandidate?.branch,
-          baseRefName: 'main', mergeCommit: { oid: mergedCandidate?.candidate }
+          headRefOid: (mergedCandidate ?? publishedCandidate)?.candidate,
+          headRefName: (mergedCandidate ?? publishedCandidate)?.branch,
+          baseRefName: 'main', mergeCommit: { oid: mergedCandidate?.candidate }, reviewDecision, failingReviewChecks
         };
       },
+      hasFailedChecks: current => current.failingReviewChecks,
       async publish({ branch, candidate, assurance }) {
         calls.push('Publish');
         assert.equal(assurance.candidate, candidate);
         assert.equal(await git(remote, 'rev-parse', branch), candidate);
+        publishedCandidate = { branch, candidate };
         return { number: 1, url: 'https://github.com/owner/test/pull/1', branch };
       },
-      async waitForChecks(number, branch, candidate, { signal }) {
+      async waitForChecks(number, branch, candidate, { signal, deferReview }) {
         calls.push('CI');
+        if (failingReviewChecks) {
+          throw Object.assign(new Error('CI failed while review was pending'), { failure: { kind: 'github-ci-failed' } });
+        }
+        if (reviewDecision === 'REVIEW_REQUIRED') {
+          assert.equal(deferReview, true);
+          throw Object.assign(new Error('Review required'), { failure: { kind: 'github-review-required', number } });
+        }
         if (pendingChecks === true || (pendingChecks === 'first' && calls.filter(role => role === 'CI').length === 1)) await delay(10_000, undefined, { signal });
         const content = await git(remote, 'show', `${branch}:answer.txt`);
         assert.equal(content, '43');
         assert.equal(await git(remote, 'rev-parse', branch), candidate);
         return [{ name: 'test', state: 'SUCCESS' }];
       },
-      async merge(number, candidate, expectedBase) {
+      async merge(number, candidate, expectedBase, { reconciledActiveTarget } = {}) {
         calls.push('Merge');
         assert.equal(expectedBase, target);
+        if (requiredReview && target !== initial) assert.equal(reconciledActiveTarget, true);
         if (stale) throw new Error('Candidate SHA no longer matches PR head');
         await git(remote, 'update-ref', 'refs/heads/main', candidate, target);
         if (lostMergeResponse) {
@@ -298,7 +319,9 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
     target = await git(remote, 'rev-parse', 'main');
     return target;
   }
-  return { factory, calls, actualModels, git, remote, initial, url, restart, restartAfterShutdown, advanceTarget, qaInputs, engineeringInputs };
+  return { factory, calls, actualModels, git, remote, initial, url, restart, restartAfterShutdown, advanceTarget, qaInputs, engineeringInputs,
+    approveReview() { reviewDecision = 'APPROVED'; },
+    failReviewChecks() { failingReviewChecks = true; } };
 }
 
 async function submit(url, text = 'Please set the answer.') {
@@ -652,6 +675,30 @@ test('a slow CI run does not prevent another mission from publishing and merging
   }
 });
 
+test('a configured concurrency limit retains queued missions in order across a restart', async t => {
+  const { factory, calls, url, restartAfterShutdown } = await fixture(t, { pendingChecks: true, maxConcurrentMissions: 1 });
+  const first = await submit(url);
+  await waitFor(factory, first, ['ci']);
+  const second = await submit(url);
+  const cancelled = await submit(url);
+  const third = await submit(url);
+  for (const id of [second, cancelled, third]) assert.equal(factory.detail(id).status, 'queued');
+  assert.equal(calls.filter(role => role === 'Engineering').length, 1);
+  const restarted = await restartAfterShutdown();
+  await waitFor(restarted, first, ['ci']);
+  assert.equal(restarted.detail(second).status, 'queued');
+  assert.equal(restarted.detail(third).status, 'queued');
+  restarted.cancel(cancelled);
+  restarted.cancel(first);
+  await waitFor(restarted, second, ['ci']);
+  assert.equal(restarted.detail(third).status, 'queued');
+  restarted.cancel(second);
+  await waitFor(restarted, third, ['ci']);
+  assert.equal(restarted.detail(cancelled).status, 'cancelled');
+  restarted.cancel(third);
+  await waitFor(restarted, third, ['cancelled']);
+});
+
 test('startup continues CI on the exact published candidate without repeating Engineering or QA', async t => {
   const { factory, calls, url, restartAfterShutdown } = await fixture(t, { pendingChecks: 'first' });
   const id = await submit(url);
@@ -666,6 +713,60 @@ test('startup continues CI on the exact published candidate without repeating En
   assert.equal(calls.filter(role => role === 'QA').length, 1);
   assert.equal(calls.filter(role => role === 'Publish').length, 1);
   assert.equal(calls.filter(role => role === 'CI').length, 2);
+});
+
+test('a required GitHub review parks a mission and automatically resumes it after restart', async t => {
+  const { factory, calls, url, restartAfterShutdown, approveReview } = await fixture(t, { requiredReview: true });
+  const id = await submit(url);
+  const waiting = await waitFor(factory, id, ['awaiting-review']);
+  const restarted = await restartAfterShutdown();
+  assert.equal(restarted.detail(id).status, 'awaiting-review');
+  await delay(100);
+  assert.equal(restarted.detail(id).status, 'awaiting-review');
+  assert.equal(calls.filter(role => role === 'CI').length, 1);
+  approveReview();
+  const delivered = await waitFor(restarted, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', delivered.blocker?.reason);
+  assert.equal(delivered.candidate, waiting.candidate);
+  assert.equal(calls.filter(role => role === 'Engineering').length, 1);
+  assert.equal(calls.filter(role => role === 'QA').length, 1);
+  assert.equal(calls.filter(role => role === 'Publish').length, 1);
+  assert.equal(calls.filter(role => role === 'CI').length, 2);
+});
+
+test('cancelling a parked review prevents an approval from resuming it', async t => {
+  const { factory, calls, url, approveReview } = await fixture(t, { requiredReview: true });
+  const id = await submit(url);
+  await waitFor(factory, id, ['awaiting-review']);
+  assert.equal(factory.cancel(id), id);
+  approveReview();
+  await delay(120);
+  assert.equal(factory.detail(id).status, 'cancelled');
+  assert.ok(!calls.includes('Merge'));
+});
+
+test('a base advance during review is independently reverified with the strict merge guard', async t => {
+  const { factory, calls, url, advanceTarget, approveReview } = await fixture(t, { requiredReview: true });
+  const id = await submit(url);
+  const waiting = await waitFor(factory, id, ['awaiting-review']);
+  const target = await advanceTarget();
+  approveReview();
+  const delivered = await waitFor(factory, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', delivered.blocker?.reason);
+  assert.notEqual(delivered.candidate, waiting.candidate);
+  assert.equal(delivered.integratedBase, target);
+  assert.equal(calls.filter(role => role === 'QA').length, 2);
+});
+
+test('a failing GitHub check wakes a parked mission while review is still required', async t => {
+  const { factory, calls, url, failReviewChecks } = await fixture(t, { requiredReview: true });
+  const id = await submit(url);
+  await waitFor(factory, id, ['awaiting-review']);
+  failReviewChecks();
+  const blocked = await waitFor(factory, id, ['blocked']);
+  assert.equal(blocked.blocker.failure.kind, 'github-ci-failed');
+  assert.equal(calls.filter(role => role === 'CI').length, 2);
+  assert.ok(!calls.includes('Merge'));
 });
 
 test('factory publication reconciles a real same-target conflict, refreshes QA, and accepts intake during active work', async (t) => {

@@ -53,6 +53,8 @@ The Mission Owner may challenge findings, commission another independent assessm
 
 The runtime provides agent execution, tool access, durable state, workspace isolation, lifecycle events, resource accounting and GitHub operations. Delivery can progress asynchronously as work completes or fails; it does not require a human turn to advance each step.
 
+The shell tool uses a strict provider schema for its command argument. The runtime also validates tool calls before execution and gives agents a chance to repair malformed or truncated responses.
+
 The PO and Mission Owner make contextual decisions. Deterministic software enforces operational invariants:
 
 - Configured repository, credential and tool permissions; isolated mission work and independent QA access to the candidate being assessed.
@@ -67,15 +69,21 @@ Provide actionable failures and enough persisted context for the responsible age
 
 The Product Owner inspects a configured base or a linked pull request in a read-only checkout. A linked PR is fetched from GitHub's retained PR head ref and checked against the reported head commit. The runtime retrieves bounded failure annotations for GitHub Actions jobs in the configured repository. Agents receive annotations as evidence in PR investigations and CI recovery. Engineering and QA can use optional offline Node.js and Rust toolchains.
 
+For each reply, the runtime can read up to three distinct configured-repository issues referenced in recent human messages, starting with the latest turn. References can be issue URLs, qualified issue numbers, or `#number`. The runtime supplies bounded issue details as evidence and marks failed lookups as unavailable. Issue lookups do not change the repository or start delivery on their own.
+
 The runtime keeps conversations, mission state, and sequenced mission events in SQLite. Mission Control reads summaries and requests details on demand. Run logs preserve individual model and shell events. Estimated usage is aggregated by run and agent role when token counts and model rates are available.
 
 ## Delivery coordination
 
 The PO may commission several pods without waiting for existing missions to finish. Pods may operate across subsystem boundaries. The PO considers expected overlap and dependencies, while the runtime provides isolated work and conflict-safe publication. The Mission Owner discovers and communicates changes in scope or dependencies during delivery.
 
+When an operator configures a concurrency limit, work beyond the available delivery slots is stored as queued and admitted in order as slots free up. Waiting work does not consume an active run budget, persists across restarts, and can be cancelled before it starts.
+
 The PO owns the final delivery decision, with the runtime carrying out authorised GitHub and existing deployment operations. Review findings must be evaluated against mission intent and evidence rather than followed blindly.
 
 When GitHub reports changes requested, the runtime supplies the Mission Owner with bounded summaries and current unresolved inline feedback from blocking reviewers. The pod can address findings within the brief and rerun independent QA on any changed candidate. Required GitHub review remains a merge gate.
+
+Once required checks pass, a mission waiting on GitHub review releases its active run and keeps the published candidate and approval evidence. The runtime polls the PR after a restart and resumes GitHub verification when the review state changes or CI fails. Changed candidates or bases still require fresh verification.
 
 ## Repository guidance
 

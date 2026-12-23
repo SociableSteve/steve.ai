@@ -21,6 +21,7 @@ const shell = {
   type: 'function',
   function: {
     name: 'shell',
+    strict: true,
     description: 'Run a command in a fresh isolated process under /work. Filesystem edits under /work persist across calls; processes and loopback networks do not. /tmp is a per-call temporary mount; cross-call persistence or cleanup is not guaranteed. Save reusable browser test scripts in the mission checkout and run them in the same call as the app/server.',
     parameters: {
       type: 'object',
@@ -107,6 +108,7 @@ export function createAgents({
     const messages = [
       { role: 'system', content: `${instructions}
 ${toolInstructions}
+${directory ? 'Keep shell calls focused. Split large edits into smaller complete commands and check their results before continuing.' : ''}
 ${directory && nodeToolchain ? 'The sandbox provides node and npm. Run repository scripts with npm. Dependency installation is offline, and the npm cache is temporary for each shell call.' : ''}
 ${role === 'Mission Owner' && nodeToolchain ? 'Engineering and QA have node and npm for repository scripts. They can recheck work blocked by a missing Node.js runtime or npm.' : ''}
 ${browser && rustToolchain ? 'The sandbox has rustc and Cargo with offline dependency resolution. If a Rust lockfile is missing or incomplete, Engineering can regenerate it using cargo generate-lockfile --offline, then verify with locked builds and tests. Build outputs use CARGO_TARGET_DIR in the per-call scratch space. If you need to run a compiled binary directly, build and run it in the same shell call.' : ''}

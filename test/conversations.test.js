@@ -124,6 +124,40 @@ test('a Product Owner inspects a linked pull request with a deleted head branch 
   assert.equal(reply.messages.at(-1).text, 'The workflow differs on the mission branch.');
 });
 
+test('the Product Owner reads configured-repo issue references as conversation evidence', async t => {
+  const lookups = [];
+  const issue = { number: 34, title: 'Update filters', url: 'https://github.com/example/workspace/issues/34' };
+  const f = await fixture(t, async (_role, _instructions, input, { beforeModel }) => {
+    beforeModel();
+    const expected = input.messages.length === 1 ? [issue, { number: 51, unavailable: true }, { number: 72 }] :
+      [{ number: 75, unavailable: true }, issue, { number: 51, unavailable: true }];
+    assert.deepEqual(input.issues, expected);
+    return { action: 'reply', text: `Issue #34 is titled "${input.issues.find(item => item.number === 34).title}".` };
+  }, async remote => {
+    remote.issue = async (number, { signal }) => {
+      signal.throwIfAborted();
+      lookups.push(number);
+      if (number === 34) return issue;
+      if (number === 72) return { number };
+      throw new Error('Issue unavailable');
+    };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, `What are [#14](https://github.com/other/repo/issues/14),
+[#15](https://github.com/other/repo/issues/15 "Details"), [#16](<https://github.com/other/repo/issues/16>),
+[Issue [#17]](https://github.com/other/repo/issues/17), [Issue
+#18](https://github.com/other/repo/issues/18), other/repo#23, and https://example.com/docs#33 about?
+Please explain ${issue.url}! Then #51 and [\`#72\`].`);
+  const reply = await until(() => f.detail(thread.id), item => item.status !== 'working');
+  assert.equal(reply.status, 'ready', reply.error?.message);
+  assert.match(reply.messages.at(-1).text, /Update filters/);
+  assert.deepEqual(lookups, [34, 51, 72]);
+  await f.send(thread.id, 'And how does it relate to `https://github.com/example/workspace/issues/75`?');
+  await until(() => f.detail(thread.id), item => item.status === 'ready' && item.messages.length === 4);
+  assert.deepEqual(lookups, [34, 51, 72, 75, 34, 51]);
+  assert.deepEqual(f.factory.list(), []);
+});
+
 test('independent PO conversations retain context, and only an explicit commission starts delivery', async t => {
   let releaseFirst;
   const firstReply = new Promise(resolve => { releaseFirst = resolve; });
@@ -189,13 +223,35 @@ test('independent PO conversations retain context, and only an explicit commissi
   assert.equal(reopened.list().length, 1);
 });
 
+test('renaming a conversation survives a concurrent Product Owner reply and a restart', async t => {
+  let finishReply;
+  const replyGate = new Promise(resolve => { finishReply = resolve; });
+  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel }) => {
+    beforeModel();
+    await replyGate;
+    return { action: 'reply', text: 'Here are the current requirements.' };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'Tell me about the product');
+  assert.equal((await f.detail(thread.id)).status, 'working');
+  const renamed = await f.post(`/api/conversations/${thread.id}/title`, { title: '  Release planning  ' });
+  assert.equal(renamed.title, 'Release planning');
+  finishReply();
+  const complete = await until(() => f.detail(thread.id), item => item.status === 'ready');
+  assert.equal(complete.title, 'Release planning');
+  assert.equal(complete.messages.length, 2);
+  const restarted = await f.restart();
+  assert.equal(restarted.conversation.get(thread.id).title, 'Release planning');
+});
+
 test('a PO policy rejection preserves diagnostics, blocks replay, and leaves another conversation available', async t => {
   let calls = 0;
   const f = await fixture(t, async (_role, _instructions, input, { beforeModel, record }) => {
     beforeModel();
     calls++;
     if (input.messages.at(-1).text === 'Continue this conversation') {
-      const failure = { kind: 'provider-policy', code: 'invalid_prompt', requestId: 'req_conv_test', httpStatus: 400 };
+      const failure = { kind: 'provider-policy', code: 'invalid_prompt', requestId: 'req_conv_test', httpStatus: 400,
+        parameter: 'messages', policySignal: 'error-code' };
       record('Model request rejected', { ...failure, request: { turn: 1, bodyBytes: 800 } });
       throw Object.assign(new Error('Provider rejected the request'), { failure: { ...failure, turn: 1, bodyBytes: 800 } });
     }
@@ -207,6 +263,9 @@ test('a PO policy rejection preserves diagnostics, blocks replay, and leaves ano
   assert.equal(failed.error.failure.requestId, 'req_conv_test');
   assert.equal(failed.error.failure.turn, 1);
   assert.equal(failed.error.failure.bodyBytes, 800);
+  assert.equal(failed.error.failure.parameter, 'messages');
+  assert.equal(failed.error.failure.policySignal, 'error-code');
+  assert.ok(Number.isFinite(Date.parse(failed.error.failure.receivedAt)));
   assert.throws(() => f.factory.conversation.submit(thread.id, 'Try again'), /requires review/);
   assert.equal(calls, 1);
   const independent = await f.create();

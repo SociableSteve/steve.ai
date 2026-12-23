@@ -11,6 +11,7 @@ const describeChecks = rollup => (rollup ?? []).map(check => ({
   name: check.name ?? check.context, state: check.conclusion || check.state || check.status,
   url: check.detailsUrl ?? check.targetUrl
 }));
+const failedChecks = rollup => rollup.filter(check => unsuccessful.has(check.state));
 
 export function github({ repository, base, checks, deploymentEnvironment, assuranceWorkflow,
   pollMs = 10_000, waitMs = 20 * 60_000, execute = run }) {
@@ -179,7 +180,17 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     remote: `https://github.com/${repository}.git`,
     ...(assuranceWorkflow && { publishAssurance }),
     lookup: view,
+    async issue(number, { signal } = {}) {
+      if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid issue number');
+      const issue = await read(() => gh(['issue', 'view', String(number), '--repo', repository,
+        '--json', 'number,title,body,state,url'], signal), signal);
+      return { number: issue.number, title: issue.title, state: issue.state, url: issue.url,
+        body: issue.body?.slice(0, 8000).toWellFormed(), truncated: issue.body?.length > 8000 };
+    },
     failedCheckDetails,
+    hasFailedChecks(current, { assuranceKey } = {}) {
+      return failedChecks(describeChecks(current.statusCheckRollup)).some(check => !assuranceKey || check.name !== assuranceCheck);
+    },
     async publish({ branch, candidate, brief, id }, { signal } = {}) {
       const existing = await read(() => pr('list', [
         '--head', branch, '--base', base, '--state', 'all', '--json', 'number'
@@ -190,7 +201,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       ], signal)).pathname.split('/').at(-1));
       return view(number, { signal });
     },
-    async waitForChecks(number, branch, candidate, { signal, onReviewWait, targetAdvanced, assuranceKey } = {}) {
+    async waitForChecks(number, branch, candidate, { signal, onReviewWait, deferReview, targetAdvanced, assuranceKey } = {}) {
       if (assuranceWorkflow && !assuranceKey) throw new Error('Missing the required assurance key');
       const requiredChecks = assuranceKey && !checks.includes(assuranceCheck) ? [...checks, assuranceCheck] : checks;
       const deadline = Date.now() + waitMs;
@@ -246,7 +257,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           const run = await assuranceRun(candidate, assuranceKey, signal);
           if (run) rollup.push({ name: assuranceCheck, state: 'SUCCESS', url: run.details_url });
         }
-        const failed = rollup.filter(check => unsuccessful.has(check.state));
+        const failed = failedChecks(rollup);
         if (failed.length) {
           const checks = await Promise.all(failed.slice(0, 4).map(check => addAnnotations(check, signal)));
           throw failure('github-ci-failed', `CI failed: ${failed.map(check => check.name).join(', ')}`, { checks });
@@ -254,6 +265,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
         if (!missing.length && rollup.every(check => successful.has(check.state))) {
           if (!reviewRequired) return rollup;
+          if (deferReview) throw failure('github-review-required', 'GitHub still requires a PR review', { number });
           if (!reportedReviewWait) onReviewWait?.();
           reportedReviewWait = true;
         }

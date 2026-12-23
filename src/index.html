@@ -143,6 +143,12 @@
   .thread { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-height: 32rem; }
   .thread-header { border-bottom: 1px solid var(--line); padding: .95rem 1.2rem; display: grid; gap: .1rem; }
   .thread-header h2 { overflow-wrap: anywhere; }
+  .thread-title-row { display: flex; align-items: start; justify-content: space-between; gap: .6rem; }
+  .thread-title-row button { flex-shrink: 0; font-size: .8rem; }
+  .thread-rename { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem; margin-top: .4rem; }
+  .thread-rename input { min-width: 0; flex: 1 1 10rem; padding: .4rem .6rem; border: 1px solid var(--line); border-radius: 7px; font: inherit; color: var(--ink); }
+  .thread-rename p { flex-basis: 100%; }
+  .thread-rename p:empty { display: none; }
   .thread-header p { color: var(--muted); font-size: .84rem; }
   .thread-content { min-width: 0; max-height: max(28rem, calc(100dvh - 24rem)); overflow-y: auto; padding: 1.2rem; }
   .thread-empty { min-height: 14rem; display: grid; place-content: center; text-align: center; color: var(--muted); }
@@ -203,8 +209,17 @@
     </aside>
     <section class="thread" aria-labelledby="thread-title">
       <header class="thread-header">
-        <h2 id="thread-title">Product Owner</h2>
+        <div class="thread-title-row">
+          <h2 id="thread-title">Product Owner</h2>
+          <button id="rename-conversation" type="button" hidden>Rename</button>
+        </div>
         <p id="thread-target" hidden></p>
+        <form id="conversation-rename" class="thread-rename" hidden>
+          <input id="conversation-name" type="text" aria-label="Conversation name" maxlength="64" required>
+          <button type="submit">Save name</button>
+          <button id="cancel-rename" type="button">Cancel</button>
+          <p id="rename-error" role="status"></p>
+        </form>
       </header>
       <div id="thread-content" class="thread-content">
         <div id="thread-empty" class="thread-empty">
@@ -432,14 +447,9 @@
     })();
     return view.detailPromise;
   }
-  function rejectionInfo(mission) {
-    const blocker = mission.blocker;
-    const investigation = blocker?.investigationFailure;
-    const rejection = [investigation, blocker].find(item => item?.failure &&
-      (item.failure.kind?.startsWith('provider-') || item.failure.rejectionUnclassified ||
-        item.failure.kind === 'transient' && item.failure.httpStatus));
-    if (!rejection) return null;
-    const failure = rejection.failure;
+  function providerRejection(failure) {
+    if (!failure || !(failure.kind?.startsWith('provider-') || failure.rejectionUnclassified ||
+        failure.kind === 'transient' && failure.httpStatus)) return null;
     const heading = failure.kind === 'provider-policy' ? 'Provider policy rejection' :
       failure.rejectionUnclassified ? 'Unclassified provider rejection' :
       failure.kind === 'transient' ? 'Temporary provider failure' :
@@ -454,10 +464,7 @@
       : failure.parameter ? 'Check the rejected setting against the configured model’s supported options.' : '';
     return { heading, failure, advice, review: failure.kind === 'provider-policy' || failure.rejectionUnclassified };
   }
-  function renderRejection(parent, rejection, events) {
-    parent.replaceChildren();
-    if (!rejection) return;
-    parent.className = 'provider-note';
+  function renderProviderDetails(parent, rejection, events = []) {
     const { heading, failure, advice } = rejection;
     add(parent, 'h4', heading);
     const event = events.findLast(item => item.evidence && item.evidence.kind === failure.kind &&
@@ -468,6 +475,8 @@
     const metadata = [
       failure.httpStatus && `HTTP ${failure.httpStatus}`, failure.code,
       failure.role, failure.model, turn && `Turn ${turn}`,
+      failure.parameter && `Parameter ${failure.parameter}`,
+      failure.stage === 'response-body' && 'Response body could not be read',
       requestBytes && `${requestBytes.toLocaleString()} request bytes`,
       recordedAt && new Date(recordedAt).toLocaleString()
     ].filter(Boolean);
@@ -480,18 +489,18 @@
       'finish-reason': 'Content filter finish reason', refusal: 'Model refusal' };
     if (signalLabels[failure.policySignal]) add(parent, 'p', signalLabels[failure.policySignal]);
     if (advice) add(parent, 'p', advice);
-    if (failure.requestId && globalThis.navigator?.clipboard) {
+    if ((metadata.length || failure.requestId || signalLabels[failure.policySignal]) && globalThis.navigator?.clipboard) {
       const copy = add(parent, 'button', 'Copy diagnostic details');
       const status = add(parent, 'span');
       status.setAttribute('role', 'status');
       copy.addEventListener('click', async () => {
-        const detail = [heading, metadata.join(' · '), `Request ID ${failure.requestId}`,
-          signalLabels[failure.policySignal]].filter(Boolean).join('\n');
+        const detail = [heading, metadata.join(' · '), failure.requestId && `Request ID ${failure.requestId}`,
+          recordedAt && `Observed at ${recordedAt}`, signalLabels[failure.policySignal]].filter(Boolean).join('\n');
         try {
           await navigator.clipboard.writeText(detail);
           status.textContent = ' Copied.';
         } catch {
-          status.textContent = ' Could not copy. The request ID can be selected above.';
+          status.textContent = ' Could not copy. The diagnostic text can be selected above.';
         }
       });
     }
@@ -647,7 +656,8 @@
     }
     renderUsageOverview(view.usage, mission.modelTotals);
     view.status.dataset.status = mission.status;
-    view.status.textContent = [mission.status, deploymentState && deploymentState !== 'not-configured'
+    const statusLabel = mission.status === 'awaiting-review' ? 'Awaiting review' : mission.status;
+    view.status.textContent = [statusLabel, deploymentState && deploymentState !== 'not-configured'
       ? 'Deployment ' + deploymentState : ''].filter(Boolean).join(' · ');
     const events = view.detail?.events ?? [];
     let progress = '';
@@ -661,7 +671,10 @@
       else if (during === 'publication') progress = 'Candidate verified; publication is blocked';
       else if ((mission.candidate || assurance) && !assurance?.passed) progress = 'Candidate prepared; verification is outstanding';
     }
-    if (mission.status === 'ci' && mission.currentActivity === 'Waiting for a required GitHub review') progress = 'Waiting for required review';
+    if (mission.status === 'awaiting-review') progress = mission.currentActivity === 'GitHub review status unavailable'
+      ? 'GitHub review status is unavailable. The factory will retry.'
+      : 'Delivery resumes automatically after GitHub review';
+    else if (mission.status === 'ci' && mission.currentActivity === 'Waiting for a required GitHub review') progress = 'Waiting for required review';
     view.progress.textContent = progress;
     view.progress.hidden = !progress;
     const blocker = mission.blocker?.reason ?? mission.blocker?.failure?.message;
@@ -685,8 +698,13 @@
     view.outcome.textContent = (mission.status === 'clarification' ? mission.currentActivity : null) ?? mission.answer ?? mission.outcome?.summary ??
       (typeof recordedResult === 'string' ? recordedResult : null) ?? deliveryEvent?.message ?? '';
     view.outcome.hidden = !view.outcome.textContent;
-    const rejection = rejectionInfo(mission);
-    renderRejection(view.provider, rejection, events);
+    const rejection = providerRejection(mission.blocker?.investigationFailure?.failure) ??
+      providerRejection(mission.blocker?.failure);
+    view.provider.replaceChildren();
+    if (rejection) {
+      view.provider.className = 'provider-note';
+      renderProviderDetails(view.provider, rejection, events);
+    }
     if (view.details.dataset.initialized !== 'true') {
       view.details.open = false;
       view.details.dataset.initialized = 'true';
@@ -716,7 +734,8 @@
     view.actions.hidden = !view.archiveControl && view.link.hidden && view.conversation.hidden;
     const replyType = showingArchived ? '' : mission.status === 'clarification' ? 'reply' :
       ['blocked', 'interrupted'].includes(mission.status) && !rejection?.review ? 'resume' :
-      activeStatuses.has(mission.status) && !['merge', 'deployment'].includes(mission.status) ? 'cancel' : '';
+      (mission.status === 'awaiting-review' ||
+        activeStatuses.has(mission.status) && !['merge', 'deployment'].includes(mission.status)) ? 'cancel' : '';
     if (replyType !== view.replyType) {
       view.replyType = replyType;
       view.replies.replaceChildren();

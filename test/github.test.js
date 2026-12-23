@@ -27,6 +27,25 @@ test('a temporary GitHub read failure retries without restarting the CI wait or 
   assert.ok(calls.every(([, command, action]) => command === 'pr' && action === 'view'));
 });
 
+test('issue reads are scoped to the configured repo and return bounded context', async () => {
+  const issue = { number: 34, title: 'Verification', state: 'CLOSED',
+    url: 'https://github.com/example/workspace/issues/34', body: 'a'.repeat(7999) + '🙂 tail' };
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'],
+    async execute(file, args) {
+      assert.equal(file, 'gh');
+      assert.deepEqual(args, ['issue', 'view', '34', '--repo', 'example/workspace', '--json', 'number,title,body,state,url']);
+      return JSON.stringify(issue);
+    }
+  });
+  const view = await remote.issue(34);
+  assert.equal(view.title, issue.title);
+  assert.equal(view.body.length, 8000);
+  assert.equal(view.body.isWellFormed(), true);
+  assert.equal(view.truncated, true);
+  await assert.rejects(remote.issue('34'), /Invalid issue number/);
+});
+
 test('passing CI cannot advance while GitHub requires review', async () => {
   let waiting = 0;
   let reads = 0;
@@ -130,6 +149,20 @@ test('review feedback reads share the remaining CI time budget', async () => {
   });
   await assert.rejects(remote.waitForChecks(1, branch, candidate),
     error => error.failure?.kind === 'github-review-recheck-timeout');
+});
+
+test('a factory with a durable review monitor can release CI immediately while approval is required', async () => {
+  let reads = 0;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], pollMs: 50, waitMs: 500,
+    async execute() {
+      reads++;
+      return JSON.stringify({ ...checked, reviewDecision: 'REVIEW_REQUIRED' });
+    }
+  });
+  await assert.rejects(remote.waitForChecks(1, branch, candidate, { deferReview: true }),
+    error => error.failure.kind === 'github-review-required');
+  assert.equal(reads, 1);
 });
 
 test('failed checks report the exact check that requires investigation', async () => {
