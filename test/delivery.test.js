@@ -32,6 +32,8 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
   const initial = await git(remote, 'rev-parse', 'main');
   const calls = [];
   const qaDirectories = [];
+  const qaInputs = [];
+  const engineeringInputs = [];
   const data = join(root, 'factory');
   const repository = 'owner/test';
   let mergedCandidate;
@@ -75,7 +77,8 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
           return { action: 'assurance', summary: 'Check the saved work.' };
         }
         if (input.previousAction === 'resume') return { action: 'ready', summary: 'Continue verified delivery.' };
-        if (input.assessmentFailure?.reason === 'QA runner unavailable') {
+        if (input.assessmentFailure?.reason === 'QA runner unavailable' ||
+            (input.assessmentFailure?.reason === 'QA process timed out' && failingQaAttempt === 1)) {
           return { action: 'assurance', summary: 'Run independent QA again after the execution failure.' };
         }
         if (qaDirectories.length <= extraAssessments) {
@@ -96,7 +99,13 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
       }
       if (role === 'Mission Owner') return { engineering: 'Update the answer', assurance: 'Read the answer from the candidate' };
       if (role === 'Engineering') {
+        engineeringInputs.push({ instructions, input });
         assert.match(instructions, /may edit tracked source/);
+        assert.match(instructions, /Work on the brief/);
+        assert.doesNotMatch(instructions, /Do not edit tracked source files/);
+        assert.equal(input.findings?.previousAssurance, input.previousAssurance);
+        assert.equal(Object.hasOwn(input.findings ?? {}, 'assessmentFailure'), false);
+        assert.equal(Object.hasOwn(input, 'assessmentFailure'), false);
         assert.ok(!readOnly);
         if (recoveryFailureType === 'policy') {
           throw Object.assign(new Error('Provider flagged the request'), { failure: {
@@ -141,6 +150,7 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
         return { summary: 'Set the answer', verification: 'Read the new value', gaps: [] };
       }
       assert.equal(role, 'QA');
+      qaInputs.push(input);
       assert.ok(!qaDirectories.includes(directory));
       qaDirectories.push(directory);
       if (recoverAutonomously && recoveryFailureType === 'qa' && qaDirectories.length === 1) {
@@ -153,6 +163,20 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
       assert.equal(await git(directory, 'remote'), '');
       assert.equal(input.implementation, undefined);
       assert.equal(input.original, target);
+      assert.match(instructions, /Independently evaluate/);
+      assert.match(instructions, /Do not edit tracked source files/);
+      assert.doesNotMatch(instructions, /may edit tracked source/);
+      assert.ok(input.findings && Object.hasOwn(input.findings, 'implementation'));
+      assert.equal(input.findings.implementation?.summary, 'Set the answer');
+      assert.ok(['engineering', 'assurance'].includes(input.findings.previousAction));
+      if (input.findings.previousAction === 'assurance' && input.findings.priorAssurance) {
+        assert.equal(input.findings.priorAssurance.candidate, input.candidate);
+        assert.equal(input.findings.priorAssurance.passed, true);
+      }
+      if (input.findings.assessmentFailure) {
+        assert.match(input.findings.assessmentFailure.reason, /QA process timed out|QA runner unavailable/);
+        assert.ok(['qa-execution', 'structured-response'].includes(input.findings.assessmentFailure.kind));
+      }
       if (target !== initial) {
         await git(directory, 'merge-base', '--is-ancestor', target, input.candidate);
         assert.equal(await readFile(join(directory, 'target.txt'), 'utf8'), 'Updated target\n');
@@ -238,7 +262,7 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
     target = await git(remote, 'rev-parse', 'main');
     return target;
   }
-  return { factory, calls, git, remote, initial, url, restart, advanceTarget };
+  return { factory, calls, git, remote, initial, url, restart, advanceTarget, qaInputs, engineeringInputs };
 }
 
 async function submit(url, text = 'Please set the answer.') {
@@ -316,13 +340,17 @@ test('a QA rejection triggers Engineering remediation and fresh QA before public
 });
 
 test('Mission Owner requests additional independent QA on the same candidate after a pass', async (t) => {
-  const { factory, calls, url } = await fixture(t, { followUp: 'assurance' });
+  const { factory, calls, url, qaInputs } = await fixture(t, { followUp: 'assurance' });
   const mission = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
   assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
   assert.equal(calls.filter(role => role === 'Engineering').length, 1);
   const reports = mission.events.filter(event => event.message === 'Independent assessment recorded');
   assert.equal(reports.length, 2);
   assert.equal(reports[0].evidence.candidate, reports[1].evidence.candidate);
+  assert.equal(qaInputs[1].findings.priorAssurance.candidate, reports[0].evidence.candidate);
+  assert.equal(qaInputs[1].findings.priorAssurance.passed, true);
+  const secondQa = mission.events.filter(event => event.message === 'Commissioned independent QA')[1];
+  assert.equal(secondQa.evidence.guidance, 'Check the outstanding edge case.');
   assert.match(mission.events.filter(event => event.message === 'Commissioned independent QA')[1].evidence.guidance,
     /outstanding edge case/);
 });
@@ -349,22 +377,30 @@ test('Mission Owner can obtain product guidance before deciding on a verificatio
 });
 
 test('a QA execution failure is recorded separately and can trigger a fresh assessment', async (t) => {
-  const { factory, calls, url } = await fixture(t, { followUp: 'assurance', failingQaAttempt: 1 });
+  const { factory, calls, url, qaInputs, engineeringInputs } = await fixture(t, { followUp: 'assurance', failingQaAttempt: 1 });
   const mission = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
   assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
   assert.equal(calls.filter(role => role === 'Engineering').length, 1);
   assert.equal(calls.filter(role => role === 'QA').length, 2);
+  assert.equal(qaInputs[1].findings.assessmentFailure.reason, 'QA process timed out');
+  assert.equal(qaInputs[1].findings.assessmentFailure.kind, 'structured-response');
+  assert.equal(qaInputs[1].findings.assessmentFailure.finishReason, 'length');
+  assert.equal(engineeringInputs.length, 1);
+  assert.equal(Object.hasOwn(engineeringInputs[0].input.findings, 'assessmentFailure'), false);
+  assert.equal(Object.hasOwn(engineeringInputs[0].input, 'assessmentFailure'), false);
   assert.match(mission.events.find(event => event.message === 'Independent assessment failed to complete').evidence.reason,
     /timed out/);
 });
 
 test('an earlier QA pass cannot authorize delivery after reassessment fails', async (t) => {
-  const { factory, calls, git, remote, initial, url } = await fixture(t, {
+  const { factory, calls, git, remote, initial, url, qaInputs } = await fixture(t, {
     followUp: 'assurance', failingQaAttempt: 2
   });
   const mission = await waitFor(factory, await submit(url), ['blocked', 'delivered']);
   assert.equal(mission.status, 'blocked');
   assert.equal(mission.assurance, undefined);
+  assert.equal(qaInputs[1].findings.priorAssurance.passed, true);
+  assert.equal(qaInputs[1].findings.priorAssurance.candidate, qaInputs[1].candidate);
   assert.ok(mission.events.some(event => event.message === 'Independent assessment recorded' && event.evidence.passed));
   assert.ok(!calls.includes('Publish'));
   assert.equal(await git(remote, 'rev-parse', 'main'), initial);
@@ -416,12 +452,15 @@ test('autonomous recovery integrates an advanced target and preserves unfinished
 });
 
 test('QA runner failure can autonomously continue with assurance', async (t) => {
-  const { factory, calls, url } = await fixture(t, { recoverAutonomously: true, recoveryFailureType: 'qa' });
+  const { factory, calls, url, qaInputs } = await fixture(t, { recoverAutonomously: true, recoveryFailureType: 'qa' });
   const mission = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
   assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
   assert.ok(mission.events.some(e => e.message === 'Reported delivery outcome' && e.evidence.action === 'assurance'));
   assert.ok(calls.filter(role => role === 'QA').length >= 2);
   assert.ok(mission.events.some(e => e.message === 'Independent assessment failed to complete' && /QA runner unavailable/.test(e.evidence.reason)));
+  const retryEvidence = qaInputs.find(input => input.findings.assessmentFailure)?.findings;
+  assert.equal(retryEvidence.assessmentFailure.reason, 'QA runner unavailable');
+  assert.equal(retryEvidence.assessmentFailure.kind, 'qa-execution');
 });
 
 test('a materially different Engineering retry failure is investigated with both causes retained', async (t) => {

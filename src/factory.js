@@ -439,7 +439,8 @@ preserve the intent of the mission and the target changes. The runtime stages an
 the resolution. Decide how best to verify the changes. Report any important behavior you could
 not verify and why. Return {summary, verification, gaps}. The first two are strings and gaps
 is an array of strings about material unverified behavior. Use an empty array when there are no such gaps.`, {
-            brief, guidance, previousAssurance, previousImplementation: implementation, recovery
+            brief, guidance, previousAssurance, previousImplementation: implementation, recovery,
+            findings: { previousAssurance, recovery }
           }, engineering);
           if (!nonempty(implementation?.summary) || !nonempty(implementation.verification) || !strings(implementation.gaps)) {
             throw new Error('Engineering returned an incomplete implementation report');
@@ -484,10 +485,19 @@ This consultation does not revise the brief or accept the candidate. Return {gui
           await git(directory, 'clone', '--no-local', '--no-tags', '--', engineering, qa);
           await git(qa, 'checkout', '--detach', mission.candidate);
           await git(qa, 'remote', 'remove', 'origin');
+          const priorAssurance = mission.assurance;
+          const priorAssessmentFailure = assessmentFailure;
           delete mission.assurance;
           assessmentFailure = undefined;
           assessedThisRun = true;
           const focus = attempt === 1 ? plan.assurance : guidance;
+          const evidence = {
+            implementation,
+            priorAssurance,
+            assessmentFailure: priorAssessmentFailure,
+            recovery,
+            previousAction: action
+          };
           phase(mission, 'assurance', 'Mission Owner', 'Commissioned independent QA', {
             attempt, candidate: mission.candidate, guidance: focus
           });
@@ -499,7 +509,7 @@ Return one concise JSON object {passed, findings, verification, gaps}. Summarize
 of strings identifying material behavior you could not verify and why. Use an empty array when
 there are no material gaps. A lack of observed defects does not establish readiness. Only pass
 when the evidence supports readiness, including coverage of material behavior.`, {
-              brief, original: currentBase(), candidate: mission.candidate, guidance: focus
+              brief, original: currentBase(), candidate: mission.candidate, guidance: focus, findings: evidence
             }, qa);
             if (typeof assessment?.passed !== 'boolean' || !nonempty(assessment.findings) ||
                 !nonempty(assessment.verification) || !strings(assessment.gaps) ||
