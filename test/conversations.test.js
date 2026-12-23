@@ -255,7 +255,7 @@ test('the Product Owner can resume an older linked mission explicitly requested 
   await f.send(thread.id, 'Please preserve the filters.');
   const blocked = await until(() => f.detail(thread.id), item => item.missions[0]?.status === 'blocked');
   const id = blocked.missions[0].id;
-  directive = `Continue the blocked filter mission ${id}. Check the preserved verification note before retrying.`;
+  directive = `Continue mission ${id}: ${brief.objective}. Check the preserved verification note before retrying.`;
   const store = missionStore(f.data);
   const preserved = store.read(id);
   preserved.recovery = { action: 'assurance', guidance: 'Continue the old plan.' };
@@ -263,7 +263,7 @@ test('the Product Owner can resume an older linked mission explicitly requested 
   for (let index = 0; index < 12; index++) {
     store.save({
       id: `unrelated-${index}`, conversationId: thread.id, target: thread.target, status: 'blocked',
-      brief: { ...brief, objective: `Different change ${index}` }
+      brief
     });
   }
   store.close();
