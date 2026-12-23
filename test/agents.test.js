@@ -44,7 +44,7 @@ test('a rejected model request records actionable details without the API key', 
   assert.deepEqual(events, [{
     message: 'Model request rejected',
     evidence: {
-      model: 'gpt-6-luna', httpStatus: 400, requestId: 'req_test',
+      kind: 'provider-request', model: 'gpt-6-luna', httpStatus: 400, requestId: 'req_test',
       code: 'unsupported_value', parameter: 'reasoning_effort'
     }
   }]);
@@ -86,4 +86,18 @@ test('tool-enabled agents enforce an explicitly configured turn budget', async (
     directory: '/unused', record() {}, beforeModel() {}
   }), /configured model turns/);
   assert.equal(requests, 2);
+});
+
+test('provider policy and transient responses are classified without retrying the request', async (t) => {
+  for (const [status, code, kind] of [[400, 'invalid_prompt', 'provider-policy'], [429, 'rate_limit_exceeded', 'transient']]) {
+    const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({
+      error: { code, message: 'Simulated provider response' }
+    }, { status }));
+    const agent = createAgents({ apiKey: 'test-key', model: 'gpt-6-luna' });
+    await assert.rejects(agent('Engineering', 'Work on the mission.', {}, {
+      directory: '/unused', record() {}
+    }), error => error.failure?.kind === kind && error.failure.code === code);
+    assert.equal(fetch.mock.callCount(), 1);
+    fetch.mock.restore();
+  }
 });

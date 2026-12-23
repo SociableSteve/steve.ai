@@ -49,29 +49,35 @@ export function createFactory({ data, repository, base, agent, remote,
     }
   }
 
-  async function execute(mission, controller) {
+  async function execute(mission, controller, runState) {
     const resumed = mission.resumeRequested === true;
+    const autonomousRecovery = Boolean(mission.recovery);
     const previousBlocker = mission.blocker ?? mission.events.findLast(event =>
       event.role === 'Runtime' && event.evidence?.during)?.evidence;
     delete mission.resumeRequested;
-    const deadline = performance.now() + maxRunMs;
-    const deadlineTimer = setTimeout(() => controller.abort(new Error('Mission execution time limit reached')), maxRunMs);
-    deadlineTimer.unref?.();
+    const deadline = runState?.deadline ?? performance.now() + maxRunMs;
+    const deadlineTimer = runState ? null :
+      setTimeout(() => controller.abort(new Error('Mission execution time limit reached')), maxRunMs);
+    deadlineTimer?.unref();
     const signal = controller.signal;
-    let modelCalls = 0;
+    const resources = runState ?? { deadline, modelCalls: 0 };
+    let terminalDecision = false;
     function checkTime() {
       if (signal.aborted) throw signal.reason ?? new Error('Mission execution time limit reached');
     }
     function beforeModel() {
       checkTime();
-      if (maxModelCalls !== undefined && modelCalls >= maxModelCalls) throw new Error('Mission model call limit reached');
-      modelCalls++;
+      if (maxModelCalls !== undefined && resources.modelCalls >= maxModelCalls) throw new Error('Mission model call limit reached');
+      resources.modelCalls++;
     }
     async function ask(role, instructions, input, directory, readOnly) {
       checkTime();
       const result = await agent(role, instructions, input, {
         directory, readOnly, beforeModel, signal,
         record: (message, evidence) => record(mission, role, message, evidence)
+      }).catch(error => {
+        error.failure = { kind: role === 'QA' ? 'qa-execution' : 'agent-execution', ...error.failure, role };
+        throw error;
       });
       checkTime();
       return result;
@@ -198,6 +204,7 @@ Describe the delivery approach and what QA should challenge. Return {engineering
       const commitOptions = ['-c', 'user.name=steve.ai', '-c', 'user.email=factory@users.noreply.github.com',
         '-c', 'commit.gpgSign=false'];
       let targetTip;
+      let deferTargetReconciliation = false;
       async function integrateTarget() {
         if (mergeInProgress()) {
           const paths = await conflictPaths();
@@ -248,8 +255,8 @@ target integration conflict must be reviewed by Engineering before it can become
 Return {action, summary} with the reason and concrete guidance for any follow-up.`, {
           brief, implementation, assurance: mission.assurance, assessmentFailure, productGuidance,
           previousAction, history, recovery, resources: {
-            modelCallsRemaining: maxModelCalls === undefined ? null : maxModelCalls - modelCalls,
-            modelCallsUsed: modelCalls,
+            modelCallsRemaining: maxModelCalls === undefined ? null : maxModelCalls - resources.modelCalls,
+            modelCallsUsed: resources.modelCalls,
             secondsRemaining: Math.max(0, Math.floor((deadline - performance.now()) / 1000))
           }
         });
@@ -270,10 +277,24 @@ Return {action, summary} with the reason and concrete guidance for any follow-up
         const savedHead = await git(engineering, 'rev-parse', 'HEAD');
         const dirty = Boolean(await git(engineering, 'status', '--porcelain'));
         const hadPendingWork = dirty || !mission.candidate || mission.candidate !== savedHead || mergeInProgress();
-        await git(engineering, 'fetch', '--no-tags', '--', remote.remote, `refs/heads/${base}`);
-        targetTip = await git(engineering, 'rev-parse', 'FETCH_HEAD');
-        if (await git(engineering, 'merge-base', currentBase(), targetTip) !== currentBase()) {
-          throw new Error('Target branch history changed non-fast-forward. The preserved checkout needs investigation.');
+        try {
+          await git(engineering, 'fetch', '--no-tags', '--', remote.remote, `refs/heads/${base}`);
+          targetTip = await git(engineering, 'rev-parse', 'FETCH_HEAD');
+          if (await git(engineering, 'merge-base', currentBase(), targetTip) !== currentBase()) {
+            throw new Error('Target branch history changed non-fast-forward. The preserved checkout needs investigation.');
+          }
+        } catch (error) {
+          if (!autonomousRecovery) throw error;
+          // Target reconciliation is one possible failed approach, not a reason to bypass the
+          // stored Mission Owner choice or discard preserved work. Continue against the saved base.
+          deferTargetReconciliation = true;
+          recovery = { previousBlocker, candidate: savedHead, unfinished: hadPendingWork,
+            targetUnavailable: true, reconciliationFailure: error.message, conflicts: [] };
+          record(mission, 'Runtime', 'Target reconciliation deferred during autonomous recovery',
+            { cause: error.message, candidate: savedHead });
+          const decision = mission.recovery;
+          delete mission.recovery;
+          outcome = { action: decision.action === 'retry' ? 'engineering' : decision.action, summary: decision.guidance };
         }
         if (dirty && targetTip !== currentBase() && !mergeInProgress()) {
           await git(engineering, 'add', '--all');
@@ -284,28 +305,39 @@ Return {action, summary} with the reason and concrete guidance for any follow-up
             });
           }
         }
-        const conflicts = await integrateTarget();
+        const conflicts = targetTip && !deferTargetReconciliation ? await integrateTarget() : [];
         const candidate = await git(engineering, 'rev-parse', 'HEAD');
         const unfinished = hadPendingWork || mergeInProgress();
+        if (!deferTargetReconciliation) recovery = undefined;
         if (!unfinished && candidate !== mission.candidate) {
           mission.candidate = candidate;
           delete mission.assurance;
           delete mission.acceptance;
           save(mission);
         }
-        recovery = { previousBlocker, candidate, unfinished, target: targetTip, conflicts };
-        outcome = await decide('resume', recovery);
+        if (!deferTargetReconciliation) {
+          recovery = { previousBlocker, candidate, unfinished, target: targetTip, conflicts };
+          outcome = mission.recovery
+            ? { action: mission.recovery.action === 'retry' ? 'engineering' : mission.recovery.action,
+                summary: mission.recovery.guidance }
+            : await decide('resume', recovery);
+          delete mission.recovery;
+        }
         if (unfinished && ['ready', 'assurance'].includes(outcome.action)) {
           outcome = { action: 'engineering', summary: `Review and capture the preserved work before QA. ${outcome.summary}` };
         }
       }
       for (;;) {
         checkTime();
-        if (outcome.action === 'blocked') throw new Error(outcome.summary);
+        if (outcome.action === 'blocked') {
+          phase(mission, 'blocked', 'Mission Owner', outcome.summary, { during: mission.status });
+          return;
+        }
         if (outcome.action === 'ready') {
           if (resumed && !assessedThisRun) {
             outcome = { action: 'assurance', summary: 'Independently verify the preserved candidate for renewed delivery.' };
           } else {
+            if (!mission.assurance?.passed) terminalDecision = true;
             if (mission.assurance?.gaps?.length) {
               throw new Error(`Material behavior remains unverified: ${mission.assurance.gaps.join('; ')}`);
             }
@@ -345,7 +377,7 @@ is an array of strings about material unverified behavior. Use an empty array wh
             await git(engineering, ...commitOptions, 'commit', '-m',
               resolving ? `Resolve ${base} integration conflicts` : brief.objective);
           }
-          if (targetTip) {
+          if (targetTip && !deferTargetReconciliation) {
             const conflicts = await integrateTarget();
             if (mergeInProgress()) {
               recovery = { previousBlocker, unfinished: true, target: targetTip, conflicts };
@@ -406,7 +438,8 @@ when the evidence supports readiness, including coverage of material behavior.`,
               ? 'Independent QA reported material verification gaps'
               : 'Independent assessment recorded', mission.assurance);
           } catch (error) {
-            assessmentFailure = {
+            if (error.failure?.kind === 'provider-policy') throw error;
+            assessmentFailure = { kind: 'qa-execution', ...error.failure,
               briefId: mission.briefId, candidate: mission.candidate, reason: error.message
             };
             record(mission, 'QA', 'Independent assessment failed to complete', assessmentFailure);
@@ -459,12 +492,59 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
       const reason = cancelled || signal.reason?.message === 'Mission cancelled by request'
         ? 'Mission cancelled by request'
         : signal.aborted ? 'Mission execution time limit reached' : error.message;
-      mission.blocker = { during: mission.status, reason };
+      const during = mission.status;
+      const failure = { kind: 'operation-execution', ...error.failure, during };
+      mission.blocker = { during, reason, failure };
       const wasCancelled = cancelled || signal.reason?.message === 'Mission cancelled by request';
-      phase(mission, wasCancelled ? 'cancelled' : 'blocked', 'Runtime', reason, mission.blocker);
+      if (wasCancelled) {
+        phase(mission, 'cancelled', 'Runtime', reason, mission.blocker);
+      } else {
+        // Record the underlying cause before any recovery attempt. Investigation errors are
+        // secondary evidence and must never replace the operation failure.
+        record(mission, 'Runtime', 'Execution failure detected', mission.blocker);
+        const canInvestigate = !terminalDecision && mission.brief && mission.plan && !signal.aborted &&
+          (maxModelCalls === undefined || resources.modelCalls < maxModelCalls);
+        if (canInvestigate) {
+          try {
+            const investigation = await ask('Mission Owner', `Decide whether and how to recover from this structured failure.
+Use prior findings and completed work. Choose "retry" if repeating the failed operation is justified,
+"engineering" to continue implementation, "assurance" for independent assessment, or "blocked" if no viable path remains.
+Provider policy rejections must be surfaced for review, never retried or routed around.
+Return {action, summary}.`, {
+              brief: mission.brief, plan: mission.plan,
+              blocker: failure.kind === 'provider-policy' ? { during, failure } : mission.blocker,
+              candidate: mission.candidate, assurance: mission.assurance,
+              completedWork: mission.events.filter(event => ['Candidate captured', 'Independent assessment recorded',
+                'Integrated current target branch'].includes(event.message)).slice(-6),
+              previousFailures: mission.events.filter(event => event.message === 'Execution failure detected')
+                .slice(-6).map(event => event.evidence.failure)
+            });
+            if (!['retry', 'engineering', 'assurance', 'blocked'].includes(investigation?.action) ||
+                !nonempty(investigation.summary)) throw new Error('Mission Owner returned an incomplete recovery decision');
+            record(mission, 'Mission Owner', 'Investigated execution failure', investigation);
+            if (investigation.action !== 'blocked' && failure.kind !== 'provider-policy') {
+              const retryAction = during === 'implementation' || !mission.candidate ? 'engineering' : 'assurance';
+              mission.recovery = {
+                action: investigation.action === 'retry' ? retryAction : investigation.action,
+                guidance: investigation.summary
+              };
+              mission.resumeRequested = true;
+              phase(mission, 'recovering', 'Mission Owner', 'Continuing autonomously from preserved work', mission.recovery);
+              return await execute(mission, controller, resources);
+            }
+          } catch (investigationError) {
+            record(mission, 'Mission Owner', 'Failure investigation could not complete', {
+              reason: investigationError.message, blocker: mission.blocker
+            });
+          }
+        }
+        phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
+      }
     } finally {
-      clearTimeout(deadlineTimer);
-      active.delete(mission.id);
+      if (!runState) {
+        clearTimeout(deadlineTimer);
+        active.delete(mission.id);
+      }
     }
   }
 
@@ -522,6 +602,10 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
     const mission = read(id);
     if (!mission || !['blocked', 'interrupted'].includes(mission.status)) {
       throw new Error('Only blocked or interrupted missions can be resumed');
+    }
+    if (mission.blocker?.failure?.kind === 'provider-policy' ||
+        /flagged as potentially violating|usage policy/i.test(mission.blocker?.reason ?? '')) {
+      throw new Error('Provider policy rejection requires review before this mission can continue');
     }
     mission.resumeRequested = true;
     record(mission, 'Runtime', 'Resume requested', { maxModelCalls: maxModelCalls ?? null, maxRunMs });
