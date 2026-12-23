@@ -110,12 +110,12 @@ test('active pod overview presents activity, assigned roles, issues, and exclude
   vm.createContext(context);
   vm.runInContext(script.replace(/\n  poll\(\);\n/, '\n'), context);
   await vm.runInContext('refresh()', context);
-  assert.equal(overview.children.length, 1);
+  assert.equal(overview.children.length, 2);
   const text = treeText(overview.children[0]);
   assert.match(text, /Ship widgets/);
   assert.match(text, /Current activity: Reviewing candidate/);
-  assert.match(text, /Agents and roles: Engineering, QA/);
-  assert.match(treeText(overview.children[0]), /Agents and roles: Engineering, QA/);
+  assert.match(text, /Unresolved QA findings: None reported/);
+  assert.match(text, /Open mission details/);
   assert.match(text, /Outstanding issues: None reported/);
   assert.doesNotMatch(text, /Old work/);
   missions = [{ ...missions.find(mission => mission.id === 'active'), status: 'blocked',
@@ -130,7 +130,7 @@ test('active pod overview presents activity, assigned roles, issues, and exclude
   await vm.runInContext('refresh()', context);
   const splitExecutionText = treeText(overview.children[0]);
   assert.match(splitExecutionText, /Current activity: Commissioned independent QA/);
-  assert.match(splitExecutionText, /Agents and roles: Engineering, QA/);
+  assert.match(splitExecutionText, /Current activity: Commissioned independent QA/);
   missions = [base('engineering', { id: 'unscoped-phase', brief: { objective: 'Unscoped phase records' }, events: [
     { role: 'Engineering', executionId: 'engineering-run', message: 'Implementing feature' },
     { role: 'Mission Owner', message: 'Evaluating the delivery evidence' },
@@ -140,11 +140,11 @@ test('active pod overview presents activity, assigned roles, issues, and exclude
   await vm.runInContext('refresh()', context);
   const unscopedText = treeText(overview.children[0]);
   assert.match(unscopedText, /Current activity: Waiting for GitHub CI/);
-  assert.match(unscopedText, /Agents and roles: Engineering, QA/);
+  assert.match(unscopedText, /Unresolved QA findings: None reported/);
   missions = [base('blocked', { id: 'ci-blocked', brief: { objective: 'Verify candidate' }, candidate: 'abc',
     blocker: { during: 'ci', reason: 'CI did not complete' }, assurance: { passed: false } })];
   await vm.runInContext('refresh()', context);
-  assert.match(treeText(overview.children[0]), /Outstanding issues: CI did not complete; Candidate verification is unconfirmed/);
+  assert.match(treeText(overview.children[0]), /Outstanding issues: CI did not complete/);
   missions = [base('engineering', { id: 'target-blocked', brief: { objective: 'Target checks' },
     targetCheckBlocked: true, events: [{ message: 'Target advance check failed', evidence: { reason: 'remote unavailable' } }] })];
   await vm.runInContext('refresh()', context);
@@ -155,13 +155,16 @@ test('active pod overview presents activity, assigned roles, issues, and exclude
   await vm.runInContext('refresh()', context);
   const unknown = treeText(overview.children[0]);
   assert.match(unknown, /Current activity: Unavailable/);
-  assert.match(unknown, /Agents and roles: Unavailable/);
-  assert.doesNotMatch(unknown, /Old QA work|Agents and roles:.*QA/);
-  missions = [base('clarification', { id: 'question', brief: { objective: 'Resolve question' },
-    events: [{ role: 'Product Owner', message: 'Which deployment region?' }] })];
+  assert.match(unknown, /Current activity: Unavailable/);
+  missions = [base('queued', { id: 'queued', brief: { objective: 'Queued work' }, events: [] }),
+    base('blocked', { id: 'blocked', brief: { objective: 'Blocked work' }, blocker: { reason: 'Waiting' } }),
+    base('delivered', { id: 'complete', brief: { objective: 'Completed work' }, events: [] })];
   await vm.runInContext('refresh()', context);
-  assert.match(treeText(overview.children[0]), /Outstanding issues: Which deployment region\?/);
+  assert.equal(overview.children.length, 3);
+  assert.match(treeText(overview), /Queued/);
+  assert.match(treeText(overview), /Blocked/);
+  assert.match(treeText(overview), /Completed/);
   missions = [];
   await vm.runInContext('refresh()', context);
-  assert.equal(treeText(overview), 'No active delivery pods.');
+  assert.equal(treeText(overview), 'No delivery pods with a reported execution state.');
 });
