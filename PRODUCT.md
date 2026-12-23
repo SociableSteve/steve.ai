@@ -9,7 +9,7 @@ The human is a requestor and source of product direction, not a delivery coordin
 ## Product behaviour
 
 - Provide a minimal web UI for conversing with the Product Owner and observing mission progress, outcomes, failures and resource usage.
-- Accept natural-language requests. The Product Owner interprets intent, discusses options and defines actionable missions with objectives, requirements, acceptance criteria and relevant constraints. It can inspect the configured repository or a pull request linked to the conversation. Reading GitHub issues directly is planned.
+- Accept natural-language requests. The Product Owner interprets intent, discusses options and defines actionable missions with objectives, requirements, acceptance criteria and relevant constraints. It can read referenced issues in the configured repository and inspect the repository or a pull request linked to the conversation.
 - Make reasonable assumptions and decisions within delegated authority. Seek clarification only for consequential ambiguity or decisions beyond that authority.
 - Commission a delivery pod for each mission and manage priorities and concurrency across missions.
 - Independently verify changes before publishing a PR. Investigate and remediate implementation, assurance, publication and CI failures without routine human intervention.

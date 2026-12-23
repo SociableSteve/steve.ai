@@ -1131,6 +1131,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
   const conversation = conversations({
     store, agent, repository, base, maxModelCalls, maxRunMs, recoverOnStartup,
     listMissions: store.conversationMissions,
+    lookupIssue: remote.issue,
     canResumeMission: mission => !mission.archived && isResumable(mission) && !blockedByProvider(mission),
     resumeMission: (conversation, reply, id, turnEvents) => resume(id, { conversation, reply, turnEvents }),
     async inspect(signal, mission, callback) {
