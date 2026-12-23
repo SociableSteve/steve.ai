@@ -362,11 +362,19 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
         '-c', 'commit.gpgSign=false'];
       let targetTip;
       let deferTargetReconciliation = false;
-      async function integrateTarget() {
+      async function integrateTarget({ markAdvance = false } = {}) {
+        function advance(state) {
+          if (markAdvance) mission.targetAdvance = { revision: targetTip, state };
+        }
         if (mergeInProgress()) {
           const paths = await conflictPaths();
-          return paths.length ? paths : mission.events.findLast(event =>
+          const conflicts = paths.length ? paths : mission.events.findLast(event =>
             event.message === 'Target integration needs conflict resolution')?.evidence.paths ?? [];
+          if (markAdvance && (mission.targetAdvance?.revision !== targetTip || mission.targetAdvance.state !== 'conflict')) {
+            advance('conflict');
+            record(mission, 'Runtime', 'Target integration needs conflict resolution', { target: targetTip, paths: conflicts });
+          }
+          return conflicts;
         }
         const head = await git(engineering, 'rev-parse', 'HEAD');
         if (await git(engineering, 'merge-base', head, targetTip) !== targetTip) {
@@ -375,15 +383,16 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
           } catch (error) {
             const paths = await conflictPaths();
             if (!mergeInProgress() || !paths.length) throw error;
+            advance('conflict');
             record(mission, 'Runtime', 'Target integration needs conflict resolution', { target: targetTip, paths });
             return paths;
           }
         }
         if (targetTip !== currentBase()) {
+          const head = await git(engineering, 'rev-parse', 'HEAD');
           mission.integratedBase = targetTip;
-          record(mission, 'Runtime', 'Integrated current target branch', {
-            base, target: targetTip, head: await git(engineering, 'rev-parse', 'HEAD')
-          });
+          advance('integrated');
+          record(mission, 'Runtime', 'Integrated current target branch', { base, target: targetTip, head });
         }
         return [];
       }
@@ -397,7 +406,7 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
           throw new Error('Target branch history changed non-fast-forward. Human investigation is required.');
         }
         const beforeReconcile = await currentCandidate();
-        const conflicts = await integrateTarget();
+        const conflicts = await integrateTarget({ markAdvance: true });
         if (conflicts.length) {
           mission.targetAdvance = { revision: targetTip, detectedAt: new Date().toISOString(), state: 'conflict' };
           recovery = { candidate: await currentCandidate(), target: targetTip, conflicts, unfinished: true };
@@ -507,10 +516,8 @@ For an engineering or assurance action, you may optionally include {model, model
           }
         }
         const baseBeforeIntegration = currentBase();
-        const conflicts = targetTip && !deferTargetReconciliation ? await integrateTarget() : [];
-        if (targetTip && (conflicts.length || currentBase() !== baseBeforeIntegration) && (autonomousRecovery || parkedReview)) {
-          mission.targetAdvance = { revision: targetTip, state: conflicts.length ? 'conflict' : 'integrated' };
-        }
+        const conflicts = targetTip && !deferTargetReconciliation
+          ? await integrateTarget({ markAdvance: autonomousRecovery || Boolean(parkedReview) }) : [];
         const candidate = await git(engineering, 'rev-parse', 'HEAD');
         const unfinished = hadPendingWork || mergeInProgress();
         if (!deferTargetReconciliation) recovery = undefined;
