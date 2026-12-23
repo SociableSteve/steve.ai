@@ -53,6 +53,8 @@ The Mission Owner may challenge findings, commission another independent assessm
 
 The runtime provides agent execution, tool access, durable state, workspace isolation, lifecycle events, resource accounting and GitHub operations. Delivery can progress asynchronously as work completes or fails; it does not require a human turn to advance each step.
 
+The shell tool uses a strict provider schema for its command argument. The runtime also validates tool calls before execution and gives agents a chance to repair malformed or truncated responses.
+
 The PO and Mission Owner make contextual decisions. Deterministic software enforces operational invariants:
 
 - Configured repository, credential and tool permissions; isolated mission work and independent QA access to the candidate being assessed.
