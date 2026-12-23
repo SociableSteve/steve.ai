@@ -152,9 +152,10 @@
       renderedCount++;
     }
     for (const mission of thread?.missions ?? []) {
+      const label = mission.status === 'awaiting-review' ? 'Awaiting review' : mission.status;
       for (const { link, badge } of missionRefs.get(mission.id) ?? []) {
         if (mission.objective && mission.objective !== link.textContent) link.textContent = mission.objective;
-        if (mission.status !== badge.textContent) badge.textContent = mission.status;
+        if (label !== badge.textContent) badge.textContent = label;
         badge.dataset.status = mission.status;
       }
     }

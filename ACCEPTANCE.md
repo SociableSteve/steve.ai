@@ -26,6 +26,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Engineering or runtime interruption | Useful work, mission identity and history survive; responsible agents investigate and resume or explain why recovery cannot continue. |
 | Resume from the Product Owner | The operator can ask the PO to continue a recoverable linked mission. The original mission, checkout and brief are preserved, the direction is recorded, and a provider rejection requiring review remains blocked. |
 | PR, review or CI failure | The factory evaluates feedback, remediates where needed, re-verifies and resumes delivery without the human advancing the workflow. |
+| Required GitHub review | The mission displays an awaiting-review state after CI passes. The factory observes review completion across a restart and continues delivery on an unchanged verified candidate. The operator can cancel during the wait. |
 | Mission revised or candidate changed | Prior evidence remains historical; the final decision relates to the actual revised brief and candidate. |
 | Parallel missions | Independent pods can progress concurrently; overlapping changes are detected or reconciled without lost work or unsafe publication. |
 | Configured concurrency limit | Additional missions wait in order without consuming run time or model calls. Accepted work survives a restart, and a queued mission can be cancelled before implementation. |
