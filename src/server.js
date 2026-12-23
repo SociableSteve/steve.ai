@@ -141,6 +141,7 @@ export function web(factory) {
         blocker: mission.blocker, currentActivity: mission.currentActivity, progress: mission.progress,
         resumeCount: mission.resumeCount, target: mission.target,
         requestPreview: mission.requestPreview, eventCount: mission.eventCount, conversationId: mission.conversationId,
+        activeAgent: mission.activeAgent,
         pr: mission.pr && { number: mission.pr.number, url: mission.pr.url },
         verification: mission.verification && {
           passed: mission.verification.passed, findings: mission.verification.findings, gaps: mission.verification.gaps

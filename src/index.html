@@ -76,6 +76,13 @@
   .mission-summary { margin: .55rem 0 .75rem; color: var(--muted); font-size: .86rem; }
   .mission-summary p + p { margin-top: .25rem; }
   .mission-summary .issue { color: var(--warning); }
+  .mission-pod { margin: .8rem 0; }
+  .mission-pod h4 { font-size: .82rem; margin-bottom: .35rem; }
+  .pod-roles { display: flex; flex-wrap: wrap; gap: .4rem; list-style: none; margin: 0; padding: 0; }
+  .pod-roles li { display: flex; align-items: center; gap: .45rem; padding: .27rem .55rem; background: var(--canvas); color: var(--muted); border-radius: 7px; font-size: .78rem; }
+  .pod-roles li[data-working="true"] { background: var(--accent-soft); color: var(--accent); }
+  .pod-roles small { font-size: .74rem; }
+  .pod-roles li[data-working="true"] small { font-weight: 750; }
   .mission-actions, .mission-replies { display: flex; gap: .55rem; align-items: center; flex-wrap: wrap; font-size: .84rem; }
   .mission-replies:not(:empty), .mission-actions:not(:empty) { margin-top: .75rem; }
   .mission-replies form { width: 100%; }
@@ -434,6 +441,16 @@
       const summary = add(article, 'section');
       summary.className = 'mission-summary';
       const provider = add(article, 'section');
+      const pod = add(article, 'section');
+      pod.className = 'mission-pod';
+      add(pod, 'h4', 'Delivery pod');
+      const roles = add(pod, 'ul');
+      roles.className = 'pod-roles';
+      const podRoles = ['Product Owner', 'Mission Owner', 'Engineering', 'QA'].map(role => {
+        const item = add(roles, 'li');
+        add(item, 'span', role);
+        return { role, item, status: add(item, 'small') };
+      });
       const replies = add(article, 'div');
       replies.className = 'mission-replies';
       const details = add(article, 'details');
@@ -448,7 +465,7 @@
         article, archived: mission.archived === true, actions, mission,
         title: add(header, 'h3'), status: add(header, 'p'), outcome: add(header, 'p'),
         activity: add(summary, 'p'), progress: add(summary, 'p'), issues: add(summary, 'p'),
-        details, originalRequest, missionBrief, provider, link: add(actions, 'a'), conversation: add(actions, 'a', 'Product Owner conversation'),
+        details, originalRequest, missionBrief, provider, pod, podRoles, link: add(actions, 'a'), conversation: add(actions, 'a', 'Product Owner conversation'),
         resources: add(details, 'section'), replies,
         eventsShown: 0, detailPromise: null, detailError: null, detailLoaded: false
       };
@@ -511,6 +528,13 @@
       ['failed', 'unconfirmed'].includes(deploymentState);
     view.article.dataset.tone = attention ? 'attention' : activeStatuses.has(mission.status) ? 'active' :
       mission.status === 'cancelled' ? 'neutral' : 'complete';
+    view.pod.hidden = !mission.brief;
+    const activeAgent = activeStatuses.has(mission.status) ? mission.activeAgent : undefined;
+    for (const { role, item, status } of view.podRoles) {
+      const working = activeAgent === role;
+      item.dataset.working = String(working);
+      status.textContent = working ? 'Working' : 'Idle';
+    }
     view.status.dataset.status = mission.status;
     view.status.textContent = [mission.status, deploymentState && deploymentState !== 'not-configured'
       ? 'Deployment ' + deploymentState : ''].filter(Boolean).join(' · ');

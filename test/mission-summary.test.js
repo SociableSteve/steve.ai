@@ -268,3 +268,17 @@ test('details load errors are surfaced and can be retried by reopening the panel
   runLog.listeners.toggle();
   assert.match(treeText(details), /retry proof/);
 });
+
+
+test('a mission card shows its pod and only marks the executing agent as working', () => {
+  const { root, render } = setup();
+  const brief = { objective: 'Ship a verified change' };
+  render(base('assurance', { brief, activeAgent: 'QA' }));
+  const pod = root.children[0].children.find(child => child.className === 'mission-pod');
+  assert.equal(pod.hidden, false);
+  assert.deepEqual(pod.children[1].children.map(item => [
+    item.children[0].textContent, item.children[1].textContent
+  ]), [['Product Owner', 'Idle'], ['Mission Owner', 'Idle'], ['Engineering', 'Idle'], ['QA', 'Working']]);
+  render(base('ci', { brief }));
+  assert.ok(pod.children[1].children.every(item => item.children[1].textContent === 'Idle'));
+});

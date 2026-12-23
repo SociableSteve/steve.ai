@@ -782,10 +782,13 @@ test('an external cancellation aborts active model work and is exposed over HTTP
   const { factory, url } = await fixture(t, { slowBriefing: true });
   const id = await submit(url);
   await waitFor(factory, id, ['briefing']);
+  const running = (await (await fetch(`${url}/api/missions`)).json()).find(item => item.id === id);
+  assert.equal(running.activeAgent, 'Product Owner');
   const response = await fetch(`${url}/api/missions/${id}/cancel`, { method: 'POST' });
   assert.equal(response.status, 202);
   const mission = await waitFor(factory, id, ['cancelled']);
   assert.match(mission.blocker.reason, /cancelled by request/);
+  assert.equal(factory.listSummaries().find(item => item.id === id).activeAgent, undefined);
 });
 
 test('the run deadline cancels agent work and records a resource blocker', async (t) => {

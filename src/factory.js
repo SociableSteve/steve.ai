@@ -73,7 +73,7 @@ An API policy or unclassified rejection always requires review and is never a re
   // Explicit projection keeps future mission fields from accidentally exposing execution payloads.
   const summaryFields = [
     'id', 'createdAt', 'updatedAt', 'status', 'archived', 'brief', 'answer', 'outcome',
-    'blocker', 'currentActivity', 'progress', 'resumeCount', 'target', 'conversationId'
+    'blocker', 'currentActivity', 'progress', 'resumeCount', 'target', 'conversationId', 'activeAgent'
   ];
   const summary = mission => {
     const projected = {};
@@ -108,6 +108,7 @@ An API policy or unclassified rejection always requires review and is never a re
   }
 
   for (const mission of store.active(idleStatuses)) {
+    delete mission.activeAgent;
     // A crash can occur after recording the provider rejection but before
     // updating the mission phase. Keep the rejection and block the replay.
     const rejection = mission.events.findLast(event =>
@@ -166,6 +167,8 @@ An API policy or unclassified rejection always requires review and is never a re
           ? 'Engineering retains authority to edit tracked files within the brief. QA-only restrictions and statements in prior reports do not change Engineering authority.'
           : '';
       const executionId = randomUUID();
+      mission.activeAgent = role;
+      save(mission);
       try {
         const result = await agent(role, `${authority}\n${instructions}`, input, {
           directory, readOnly, beforeModel, signal, validate, modelOverride,
@@ -178,6 +181,9 @@ An API policy or unclassified rejection always requires review and is never a re
       } catch (error) {
         error.failure = { kind: role === 'QA' ? 'qa-execution' : 'agent-execution', ...error.failure, role, executionId };
         throw error;
+      } finally {
+        delete mission.activeAgent;
+        if (!closing) save(mission);
       }
     }
     const directory = join(data, mission.id);
