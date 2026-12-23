@@ -83,6 +83,8 @@ When an operator configures a concurrency limit, work beyond the available deliv
 
 The PO owns the final delivery decision, with the runtime carrying out authorised GitHub and existing deployment operations. Review findings must be evaluated against mission intent and evidence rather than followed blindly.
 
+Once required checks pass, a mission waiting on GitHub review releases its active run and keeps the published candidate and approval evidence. The runtime polls the PR after a restart and resumes GitHub verification when the review state changes or CI fails. Changed candidates or bases still require fresh verification.
+
 ## Repository guidance
 
 The runtime reads the committed root `AGENTS.md` from the mission's current base revision and supplies it to delivery agents. Tool-enabled agents consult regular, committed guidance in relevant subdirectories at that revision. Candidate changes cannot change the guidance applied to their own assessment. Repo conventions apply within the mission brief and role permissions.
