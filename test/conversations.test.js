@@ -223,13 +223,35 @@ test('independent PO conversations retain context, and only an explicit commissi
   assert.equal(reopened.list().length, 1);
 });
 
+test('renaming a conversation survives a concurrent Product Owner reply and a restart', async t => {
+  let finishReply;
+  const replyGate = new Promise(resolve => { finishReply = resolve; });
+  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel }) => {
+    beforeModel();
+    await replyGate;
+    return { action: 'reply', text: 'Here are the current requirements.' };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'Tell me about the product');
+  assert.equal((await f.detail(thread.id)).status, 'working');
+  const renamed = await f.post(`/api/conversations/${thread.id}/title`, { title: '  Release planning  ' });
+  assert.equal(renamed.title, 'Release planning');
+  finishReply();
+  const complete = await until(() => f.detail(thread.id), item => item.status === 'ready');
+  assert.equal(complete.title, 'Release planning');
+  assert.equal(complete.messages.length, 2);
+  const restarted = await f.restart();
+  assert.equal(restarted.conversation.get(thread.id).title, 'Release planning');
+});
+
 test('a PO policy rejection preserves diagnostics, blocks replay, and leaves another conversation available', async t => {
   let calls = 0;
   const f = await fixture(t, async (_role, _instructions, input, { beforeModel, record }) => {
     beforeModel();
     calls++;
     if (input.messages.at(-1).text === 'Continue this conversation') {
-      const failure = { kind: 'provider-policy', code: 'invalid_prompt', requestId: 'req_conv_test', httpStatus: 400 };
+      const failure = { kind: 'provider-policy', code: 'invalid_prompt', requestId: 'req_conv_test', httpStatus: 400,
+        parameter: 'messages', policySignal: 'error-code' };
       record('Model request rejected', { ...failure, request: { turn: 1, bodyBytes: 800 } });
       throw Object.assign(new Error('Provider rejected the request'), { failure: { ...failure, turn: 1, bodyBytes: 800 } });
     }
@@ -241,6 +263,9 @@ test('a PO policy rejection preserves diagnostics, blocks replay, and leaves ano
   assert.equal(failed.error.failure.requestId, 'req_conv_test');
   assert.equal(failed.error.failure.turn, 1);
   assert.equal(failed.error.failure.bodyBytes, 800);
+  assert.equal(failed.error.failure.parameter, 'messages');
+  assert.equal(failed.error.failure.policySignal, 'error-code');
+  assert.ok(Number.isFinite(Date.parse(failed.error.failure.receivedAt)));
   assert.throws(() => f.factory.conversation.submit(thread.id, 'Try again'), /requires review/);
   assert.equal(calls, 1);
   const independent = await f.create();

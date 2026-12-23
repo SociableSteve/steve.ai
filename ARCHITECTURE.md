@@ -79,6 +79,8 @@ The runtime keeps conversations, mission state, and sequenced mission events in 
 
 The PO may commission several pods without waiting for existing missions to finish. Pods may operate across subsystem boundaries. The PO considers expected overlap and dependencies, while the runtime provides isolated work and conflict-safe publication. The Mission Owner discovers and communicates changes in scope or dependencies during delivery.
 
+When an operator configures a concurrency limit, work beyond the available delivery slots is stored as queued and admitted in order as slots free up. Waiting work does not consume an active run budget, persists across restarts, and can be cancelled before it starts.
+
 The PO owns the final delivery decision, with the runtime carrying out authorised GitHub and existing deployment operations. Review findings must be evaluated against mission intent and evidence rather than followed blindly.
 
 ## Repository guidance

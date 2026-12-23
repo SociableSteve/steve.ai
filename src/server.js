@@ -73,14 +73,15 @@ export function web(factory) {
         return json(201, factory.conversation.create());
       } catch (error) { return json(error.status ?? 400, { error: error.message }); }
     }
-    const conversationMatch = /^\/api\/conversations\/([^/]+)(?:\/(messages|retry))?$/.exec(url.pathname);
+    const conversationMatch = /^\/api\/conversations\/([^/]+)(?:\/(messages|retry|title))?$/.exec(url.pathname);
     if (conversationMatch) {
       const posting = Boolean(conversationMatch[2]);
       if (request.method !== (posting ? 'POST' : 'GET')) return json(405, { error: 'Method not allowed' });
       try {
         const id = decodeURIComponent(conversationMatch[1]);
         if (posting) {
-          const { text } = await readJson(request);
+          const { text, title } = await readJson(request);
+          if (conversationMatch[2] === 'title') return json(200, factory.conversation.rename(id, title));
           const idResult = conversationMatch[2] === 'retry' ? factory.conversation.retry(id) : factory.conversation.submit(id, text);
           return json(202, { id: idResult });
         }
@@ -185,13 +186,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     throw new Error('FACTORY_ASSURANCE_WORKFLOW needs a workflow filename and factory/independent-assurance in FACTORY_CHECKS');
   }
   const maxModelCalls = env.FACTORY_MISSION_MODEL_CALLS === undefined ? undefined : Number(env.FACTORY_MISSION_MODEL_CALLS);
+  const maxConcurrentMissions = env.FACTORY_CONCURRENT_MISSIONS === undefined ? undefined : Number(env.FACTORY_CONCURRENT_MISSIONS);
   const maxRunMs = Number(env.FACTORY_MISSION_RUN_SECONDS ?? 1800) * 1000;
   const maxTurns = env.FACTORY_AGENT_TURNS === undefined ? undefined : Number(env.FACTORY_AGENT_TURNS);
   const maxCompletionTokens = Number(env.FACTORY_COMPLETION_TOKENS ?? 4000);
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository ?? '') || repository.split('/').some(part =>
     ['.', '..'].includes(part)) || !/^[\w][\w./-]*$/.test(base) || !checks.length ||
     !env.OPENAI_API_KEY ||
-    ![maxTurns ?? 1, maxCompletionTokens].every(value => Number.isSafeInteger(value) && value > 0) ||
+    ![maxTurns ?? 1, maxCompletionTokens, maxConcurrentMissions ?? 1].every(value => Number.isSafeInteger(value) && value > 0) ||
     (maxModelCalls !== undefined && (!Number.isSafeInteger(maxModelCalls) || maxModelCalls < 1))) {
     throw new Error('Set FACTORY_REPOSITORY (owner/repo), FACTORY_CHECKS (comma-separated names) and OPENAI_API_KEY. Configured resource limits must be positive integers.');
   }
@@ -210,7 +212,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const remote = github({ repository, base, checks, assuranceWorkflow, deploymentEnvironment: env.FACTORY_DEPLOYMENT_ENVIRONMENT });
   const factory = createFactory({
     data: resolve(env.FACTORY_DATA || '.factory-v2'), repository, base, agent, remote, maxModelCalls, maxRunMs,
-    model, models, escalationModels, prices,
+    model, models, escalationModels, prices, maxConcurrentMissions,
     recoverOnStartup: env.FACTORY_RECOVER_ON_STARTUP !== 'false'
   });
   const port = Number(env.PORT || 3000);
