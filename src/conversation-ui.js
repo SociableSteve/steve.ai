@@ -24,7 +24,7 @@
   const input = byId('conversation-input');
   const sendButton = byId('conversation-send');
   const drafts = new Map();
-  let selectedId = null;
+  let selectedId;
   let selected = null;
   let renderedId;
   let renderedCount = 0;
@@ -34,6 +34,21 @@
   let busy = false;
 
   const conversationHash = id => `#conversation/${encodeURIComponent(id)}`;
+  const draftKey = id => `steve.conversation.draft/${encodeURIComponent(id ?? '')}`;
+  function draft(id) {
+    if (drafts.has(id)) return drafts.get(id);
+    try { return sessionStorage.getItem(draftKey(id)) ?? ''; }
+    catch { return ''; }
+  }
+  function saveDraft(id, value) {
+    try {
+      if (value) sessionStorage.setItem(draftKey(id), value);
+      else sessionStorage.removeItem(draftKey(id));
+      drafts.delete(id);
+    } catch {
+      drafts.set(id, value);
+    }
+  }
   async function api(url, payload) {
     const options = { signal: requestSignal() };
     if (payload !== undefined) Object.assign(options, {
@@ -202,10 +217,8 @@
 
   function select(id) {
     if (selectedId === id) return;
-    if (input.value) drafts.set(selectedId, input.value);
-    else drafts.delete(selectedId);
     selectedId = id;
-    input.value = drafts.get(id) ?? '';
+    input.value = draft(id);
     renameForm.hidden = true;
     renameError.textContent = '';
     renderConversation(null);
@@ -298,11 +311,14 @@
     try {
       const id = originId ?? (await api('/api/conversations', {})).id;
       await api(`/api/conversations/${encodeURIComponent(id)}/messages`, { text: value });
-      if (drafts.get(originId) === value) drafts.delete(originId);
+      if (draft(originId) === value) saveDraft(originId, '');
       if (selectedId === originId) {
         if (input.value === value) input.value = '';
         if (!originId) {
-          if (input.value) drafts.set(id, input.value);
+          if (input.value) {
+            saveDraft(id, input.value);
+            saveDraft(originId, '');
+          }
           input.value = '';
           location.hash = conversationHash(id);
         } else await load();
@@ -315,6 +331,7 @@
     }
   });
 
+  input.addEventListener('input', () => saveDraft(selectedId, input.value));
   input.addEventListener('keydown', event => {
     if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
       event.preventDefault();
