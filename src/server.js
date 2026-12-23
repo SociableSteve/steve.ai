@@ -146,6 +146,8 @@ export function web(factory) {
           requests: mission.modelTotals.requests, input: mission.modelTotals.input, cached: mission.modelTotals.cached,
           output: mission.modelTotals.output, tokens: mission.modelTotals.tokens, usd: mission.modelTotals.usd
         },
+        agentTotals: mission.agentTotals && Object.fromEntries(Object.entries(mission.agentTotals).map(([role, item]) =>
+          [role, { requests: item.requests, tokens: item.tokens }])),
         pr: mission.pr && { number: mission.pr.number, url: mission.pr.url },
         verification: mission.verification && {
           passed: mission.verification.passed, findings: mission.verification.findings, gaps: mission.verification.gaps

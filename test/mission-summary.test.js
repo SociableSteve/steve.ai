@@ -273,7 +273,11 @@ test('details load errors are surfaced and can be retried by reopening the panel
 test('a mission card shows its pod and only marks the executing agent as working', () => {
   const { root, render } = setup();
   const brief = { objective: 'Ship a verified change' };
-  render(base('assurance', { brief, activeAgent: 'QA' }));
+  const agentTotals = {
+    Engineering: { requests: 1, tokens: { count: 1, amount: 120 } },
+    QA: { requests: 2, tokens: { count: 1, amount: 52 } }
+  };
+  render(base('assurance', { brief, activeAgent: 'QA', agentTotals }));
   const pod = root.children[0].children.find(child => child.className === 'mission-pod');
   assert.equal(pod.hidden, false);
   assert.deepEqual(pod.children[1].children.map(item => [
@@ -282,6 +286,7 @@ test('a mission card shows its pod and only marks the executing agent as working
   assert.ok(pod.children[1].children.every(item => item.children[1].className === 'visually-hidden'));
   assert.deepEqual(pod.children[1].children.filter(item => item.dataset.working === 'true')
     .map(item => item.children[0].textContent), ['QA']);
-  render(base('ci', { brief }));
+  assert.deepEqual(pod.children[1].children.map(item => item.children[2].textContent), ['0', '0', '120', '52+']);
+  render(base('ci', { brief, agentTotals }));
   assert.ok(pod.children[1].children.every(item => item.children[1].textContent === 'Idle'));
 });

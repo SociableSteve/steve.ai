@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
-import { accumulateModelTotals, estimateModelCost, modelPrices } from './models.js';
+import { accumulateAgentTotals, accumulateModelTotals, estimateModelCost, modelPrices } from './models.js';
 
 const quietEvents = new Set(['Model response', 'Reported delivery outcome', 'Recorded product guidance']);
 
@@ -71,7 +71,9 @@ export function missionStore(data, prices = modelPrices()) {
       const mission = parse(get.get(row.id));
       mission.createdAt ??= mission.events[0]?.at;
       mission.updatedAt ??= mission.events.at(-1)?.at;
-      mission.modelTotals = accumulateModelTotals(undefined, mission.events.map(priced));
+      const pricedEvents = mission.events.map(priced);
+      mission.modelTotals = accumulateModelTotals(undefined, pricedEvents);
+      mission.agentTotals = accumulateAgentTotals(undefined, pricedEvents);
       mission.currentActivity = mission.events.findLast(event => event.message && isActivity(event.message))?.message ??
         mission.currentActivity;
       transaction(() => {
@@ -81,10 +83,12 @@ export function missionStore(data, prices = modelPrices()) {
         save(mission);
       });
     }
-    const missingTotals = db.prepare("SELECT id FROM mission WHERE json_type(body, '$.modelTotals') IS NULL");
+    const missingTotals = db.prepare("SELECT id FROM mission WHERE json_type(body, '$.agentTotals') IS NULL");
     for (const row of missingTotals.all()) {
       const mission = parse(get.get(row.id));
-      mission.modelTotals = accumulateModelTotals(undefined, events(mission.id));
+      const pricedEvents = events(mission.id);
+      mission.modelTotals ??= accumulateModelTotals(undefined, pricedEvents);
+      mission.agentTotals = accumulateAgentTotals(undefined, pricedEvents);
       save(mission);
     }
   } catch (error) {
@@ -119,6 +123,7 @@ export function missionStore(data, prices = modelPrices()) {
     save,
     append(mission, events, conversation) {
       mission.modelTotals = accumulateModelTotals(mission.modelTotals, events);
+      mission.agentTotals = accumulateAgentTotals(mission.agentTotals, events);
       transaction(() => {
         if (conversation) saveConversation(conversation);
         save(mission);

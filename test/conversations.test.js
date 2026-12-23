@@ -171,7 +171,8 @@ test('older mission records migrate with all evidence and serve incremental hist
   const f = await fixture(t, async () => assert.fail('No model call expected'));
   await f.restart();
   const events = [
-    { at: '2026-01-01T00:00:00Z', role: 'QA', message: 'Independent assessment recorded', evidence: { passed: true } },
+    { at: '2026-01-01T00:00:00Z', role: 'QA', message: 'Model response', evidence: { usage: { prompt_tokens: 12, completion_tokens: 3 } } },
+    { at: '2026-01-01T00:00:01Z', role: 'QA', message: 'Independent assessment recorded', evidence: { passed: true } },
     { at: '2026-01-01T00:01:00Z', role: 'Runtime', message: 'GitHub confirmed merge', evidence: { commit: 'fixture' } }
   ];
   const row = { id: 'older', status: 'delivered', messages: [{ role: 'Human', text: 'Previous request' }], events };
@@ -181,7 +182,8 @@ test('older mission records migrate with all evidence and serve incremental hist
   const reopened = await f.restart();
   assert.deepEqual(reopened.detail(row.id).events, events);
   assert.deepEqual(reopened.history(row.id, 1).events, events.slice(1));
-  assert.equal(reopened.listSummaries()[0].eventCount, 2);
+  assert.equal(reopened.listSummaries()[0].eventCount, 3);
+  assert.deepEqual(reopened.listSummaries()[0].agentTotals.QA.tokens, { count: 1, amount: 15 });
   assert.equal(reopened.listSummaries()[0].requestPreview, 'Previous request');
   assert.equal(reopened.listSummaries()[0].currentActivity, 'GitHub confirmed merge');
 });

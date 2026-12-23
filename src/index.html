@@ -84,7 +84,9 @@
   .pod-roles li, .usage-totals div { padding: .6rem .72rem; background: var(--canvas); border-radius: 8px; }
   .pod-roles li { color: var(--muted); border: 2px solid transparent; font-size: .82rem; font-weight: 600; }
   .pod-roles li[data-working="true"] { background: var(--success-soft); border-color: #2d936e; color: var(--success); }
-  .pod-roles li[data-working="true"]::after { content: ''; display: inline-block; width: .44rem; height: .44rem; margin-left: .42rem; border-radius: 50%; background: currentColor; vertical-align: .08rem; }
+  .pod-token-count { display: block; margin-top: .12rem; font-size: 1.08rem; font-weight: 750; font-variant-numeric: tabular-nums; }
+  .pod-roles li { position: relative; }
+  .pod-roles li[data-working="true"]::after { content: ''; display: inline-block; width: .44rem; height: .44rem; margin-left: .42rem; border-radius: 50%; background: currentColor; position: absolute; right: .4rem; top: .4rem; }
   .mission-actions, .mission-replies { display: flex; gap: .55rem; align-items: center; flex-wrap: wrap; font-size: .84rem; }
   .mission-replies:not(:empty), .mission-actions:not(:empty) { margin-top: .75rem; }
   .mission-replies form { width: 100%; }
@@ -455,7 +457,9 @@
         add(item, 'span', role);
         const status = add(item, 'span');
         status.className = 'visually-hidden';
-        return { role, item, status };
+        const tokens = add(item, 'span', '0');
+        tokens.className = 'pod-token-count';
+        return { role, item, status, tokens };
       });
       const usage = add(article, 'section');
       usage.className = 'mission-usage';
@@ -538,10 +542,15 @@
       mission.status === 'cancelled' ? 'neutral' : 'complete';
     view.pod.hidden = !mission.brief;
     const activeAgent = activeStatuses.has(mission.status) ? mission.activeAgent : undefined;
-    for (const { role, item, status } of view.podRoles) {
+    for (const { role, item, status, tokens } of view.podRoles) {
       const working = activeAgent === role;
       item.dataset.working = String(working);
       status.textContent = working ? 'Working' : 'Idle';
+      const usage = mission.agentTotals?.[role];
+      const total = usage?.tokens;
+      tokens.textContent = total ? total.amount.toLocaleString() + (total.count < usage.requests ? '+' : '') :
+        usage?.requests ? '—' : '0';
+      tokens.setAttribute('aria-label', tokens.textContent === '—' ? 'Token usage unavailable' : `${tokens.textContent} tokens`);
     }
     renderUsageOverview(view.usage, mission.modelTotals);
     view.status.dataset.status = mission.status;

@@ -73,7 +73,7 @@ An API policy or unclassified rejection always requires review and is never a re
   // Explicit projection keeps future mission fields from accidentally exposing execution payloads.
   const summaryFields = [
     'id', 'createdAt', 'updatedAt', 'status', 'archived', 'brief', 'answer', 'outcome',
-    'blocker', 'currentActivity', 'progress', 'resumeCount', 'target', 'conversationId', 'activeAgent', 'modelTotals'
+    'blocker', 'currentActivity', 'progress', 'resumeCount', 'target', 'conversationId', 'activeAgent', 'modelTotals', 'agentTotals'
   ];
   const summary = mission => {
     const projected = {};

@@ -69,3 +69,14 @@ export function accumulateModelTotals(totals, events) {
   }
   return result;
 }
+
+
+export function accumulateAgentTotals(totals, events) {
+  const result = totals ?? {};
+  for (const event of events) {
+    if (!requestEvents.has(event.message) || !event.evidence ||
+        !['Product Owner', 'Mission Owner', 'Engineering', 'QA'].includes(event.role)) continue;
+    result[event.role] = accumulateModelTotals(result[event.role], [event]);
+  }
+  return result;
+}
