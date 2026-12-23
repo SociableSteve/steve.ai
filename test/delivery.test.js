@@ -25,7 +25,7 @@ async function fixture(t, {
   recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [],
   qaFollowUpModel, maxModelCalls, maxRunMs, maxConcurrentMissions, slowBriefing = false, lostMergeResponse = false,
   loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
-  repositoryGuidance
+  repositoryGuidance, throttledBriefings = 0, cooldownMs = 2000
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
@@ -47,6 +47,7 @@ async function fixture(t, {
   const repository = 'owner/test';
   let mergedCandidate;
   let publishedCandidate;
+  let cooldownAttempts = 0;
   let reviewDecision = requiredReview ? 'REVIEW_REQUIRED' : undefined;
   let failingReviewChecks = false;
   let lostLookup = false;
@@ -79,6 +80,13 @@ async function fixture(t, {
       }
       if (role === 'Product Owner' && input.messages?.[0].text === 'What does this repo do?') {
         return { inspect: true };
+      }
+      if (role === 'Product Owner' && input.messages?.[0].text === 'Please verify the answer after throttling.' &&
+          cooldownAttempts++ < throttledBriefings) {
+        throw Object.assign(new Error('Model API returned HTTP 429'), { failure: {
+          kind: 'transient', code: 'rate_limit_exceeded', httpStatus: 429, retryDeferred: true,
+          rateLimitRetryAt: new Date(Date.now() + cooldownMs).toISOString()
+        } });
       }
       if (role === 'Product Owner' && input.messages) return {
         objective: 'Set the answer', requirements: ['Set the requested answer'],
@@ -1035,6 +1043,41 @@ test('a transient provider failure is passed to the Mission Owner and recovery k
   assert.equal(event.evidence.failure.kind, 'transient');
   assert.equal(event.evidence.failure.httpStatus, 503);
   assert.equal(await git(remote, 'show', 'main:preserved.txt'), 'Work before interruption');
+});
+
+test('a rate-limited mission releases its slot and resumes after a restart', async t => {
+  const { factory, url, calls, restartAfterShutdown } = await fixture(t, {
+    throttledBriefings: 1, maxConcurrentMissions: 1, maxModelCalls: 10
+  });
+  const id = await submit(url, 'Please verify the answer after throttling.');
+  const waiting = await waitFor(factory, id, ['queued']);
+  assert.ok(Date.parse(waiting.providerRetryAt) > Date.now());
+  const restart = await restartAfterShutdown();
+  assert.equal(restart.detail(id).providerRetryAt, waiting.providerRetryAt);
+  const other = await submit(url, 'What does this repo do?');
+  await waitFor(restart, other, ['answered']);
+  assert.equal(restart.detail(id).status, 'queued');
+  const delivered = await waitFor(restart, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(delivered.providerRetryAt, undefined);
+  assert.ok(Date.parse(delivered.events.find(event =>
+    event.message === 'Resuming after the provider rate limit reset').at) >= Date.parse(waiting.providerRetryAt));
+  assert.equal(calls.filter(role => role === 'Engineering').length, 1);
+});
+
+test('cooldown recovery preserves model-call limits and does not retry endlessly', async t => {
+  const budgeted = await fixture(t, { throttledBriefings: 1, cooldownMs: 50, maxModelCalls: 2 });
+  const first = await submit(budgeted.url, 'Please verify the answer after throttling.');
+  const exhausted = await waitFor(budgeted.factory, first, ['blocked']);
+  assert.equal(exhausted.blocker.reason, 'Mission model call limit reached');
+  assert.deepEqual(budgeted.calls, ['Product Owner', 'Product Owner']);
+  const limited = await fixture(t, { throttledBriefings: 4, cooldownMs: 50 });
+  const second = await submit(limited.url, 'Please verify the answer after throttling.');
+  const blocked = await waitFor(limited.factory, second, ['blocked']);
+  assert.equal(blocked.blocker.failure.httpStatus, 429);
+  assert.equal(blocked.providerCooldowns, 2);
+  assert.equal(blocked.providerRetryAt, undefined);
+  assert.deepEqual(limited.calls, ['Product Owner', 'Product Owner', 'Product Owner']);
 });
 
 test('active target reconciliation integrates the newest tip and obtains fresh QA', async t => {
