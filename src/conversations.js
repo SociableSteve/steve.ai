@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { marked } from 'marked';
 import { repositoryGuidanceInstructions } from './repository-guidance.js';
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
@@ -48,22 +49,30 @@ function diagnostics(failure = {}) {
 
 function issueNumbers(message, repository) {
   const numbers = new Set();
-  const reference = /\[[^\]\n]*\]\([ \t]*(?:<([^>\n]+)>|([^\s)]+))(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?[ \t]*\)|https?:\/\/[^\s<>"\x60]+|([\w.-]+\/[\w.-]+)#(\d+)\b|(?<![\w/#])#(\d+)\b/gi;
   const issuePath = /^\/([\w.-]+\/[\w.-]+)\/issues\/(\d+)\/?$/i;
-  for (const [raw, bracketed, destination, qualifiedRepo, qualifiedNumber, shortNumber] of message.matchAll(reference)) {
-    let repo = qualifiedRepo;
-    let linkedNumber = qualifiedNumber;
-    if (bracketed || destination || /^https?:\/\//i.test(raw)) {
-      const url = URL.parse((bracketed ?? destination ?? raw).replace(/[.,;)\]]+$/, ''));
-      const path = url?.origin === 'https://github.com' && issuePath.exec(url.pathname);
-      if (!path) continue;
-      [, repo, linkedNumber] = path;
-    }
-    if (repo && repo.toLowerCase() !== repository.toLowerCase()) continue;
-    const number = Number(linkedNumber ?? shortNumber);
+  const shortReference = /([\w.-]+\/[\w.-]+)#(\d+)\b|(?<![\w/#])#(\d+)\b/gi;
+  const linkedLabels = new WeakSet();
+  function add(rawNumber, repo) {
+    if (repo && repo.toLowerCase() !== repository.toLowerCase()) return;
+    const number = Number(rawNumber);
     if (Number.isSafeInteger(number) && number > 0) numbers.add(number);
-    if (numbers.size === 3) break;
   }
+  marked.walkTokens(marked.lexer(message), token => {
+    if (numbers.size >= 3 || linkedLabels.has(token)) return;
+    if (token.type === 'link' || token.type === 'image') {
+      // A link's destination decides its scope, regardless of how its label is formatted.
+      marked.walkTokens(token.tokens ?? [], child => linkedLabels.add(child));
+      if (token.type !== 'link') return;
+      const url = URL.parse(token.href.replace(/[.,;:!?)\]]+$/, ''));
+      const path = url?.origin === 'https://github.com' && issuePath.exec(url.pathname);
+      if (path) add(path[2], path[1]);
+    } else if ((token.type === 'text' || token.type === 'codespan') && !token.tokens) {
+      for (const [, repo, qualified, shorthand] of token.text.matchAll(shortReference)) {
+        add(qualified ?? shorthand, repo);
+        if (numbers.size >= 3) break;
+      }
+    }
+  });
   return [...numbers];
 }
 

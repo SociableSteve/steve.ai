@@ -142,8 +142,10 @@ test('the Product Owner reads configured-repo issue references as conversation e
   });
   const thread = await f.create();
   await f.send(thread.id, `What are [#14](https://github.com/other/repo/issues/14),
-[#15](https://github.com/other/repo/issues/15 "Details"), [#16](<https://github.com/other/repo/issues/16>) and other/repo#23 about?
-https://example.com/docs#33 and ${issue.url}? Compare #34,#51 and [\`#72\`].`);
+[#15](https://github.com/other/repo/issues/15 "Details"), [#16](<https://github.com/other/repo/issues/16>),
+[Issue [#17]](https://github.com/other/repo/issues/17), [Issue
+#18](https://github.com/other/repo/issues/18), other/repo#23, and https://example.com/docs#33 about?
+Please explain ${issue.url}! Then #51 and [\`#72\`].`);
   const reply = await until(() => f.detail(thread.id), item => item.status !== 'working');
   assert.equal(reply.status, 'ready', reply.error?.message);
   assert.match(reply.messages.at(-1).text, /Update filters/);
