@@ -233,6 +233,62 @@ test('a conversation can be renamed and retains its transcript', async t => {
   assert.equal(await page.getByText('Keep this conversation', { exact: true }).count(), 1);
 });
 
+test('each conversation retains its draft across reloads and clears it only after a successful send', async t => {
+  const threads = ['Operations', 'Release'].map(title => ({
+    id: title.toLowerCase(), title, status: 'ready', messages: []
+  }));
+  let reject = true;
+  const server = web({
+    conversation: {
+      list: () => threads,
+      get(id, after) {
+        const thread = threads.find(item => item.id === id);
+        return { ...thread, messages: thread.messages.slice(after) };
+      },
+      submit(id, text) {
+        if (reject) throw new Error('Temporary send failure');
+        const thread = threads.find(item => item.id === id);
+        thread.messages.push({ role: 'Human', text });
+        return id;
+      }
+    }
+  }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}/#conversation/operations`);
+  const input = page.getByRole('textbox', { name: 'Message the Product Owner' });
+  const select = name => page.getByRole('link', { name, exact: true }).click();
+  const heading = name => page.getByRole('heading', { name, exact: true }).waitFor();
+  await heading('Operations');
+  await input.fill('Ask about pending checks');
+  await select('Release');
+  await heading('Release');
+  await input.fill('Review the release checklist');
+  await page.reload();
+  await heading('Release');
+  assert.equal(await input.inputValue(), 'Review the release checklist');
+  await select('Operations');
+  await heading('Operations');
+  assert.equal(await input.inputValue(), 'Ask about pending checks');
+  await input.press('Control+Enter');
+  await page.getByText('Temporary send failure', { exact: true }).waitFor();
+  await page.reload();
+  await heading('Operations');
+  assert.equal(await input.inputValue(), 'Ask about pending checks');
+  reject = false;
+  await input.press('Control+Enter');
+  await page.getByText('Ask about pending checks', { exact: true }).waitFor();
+  await page.reload();
+  await heading('Operations');
+  assert.equal(await input.inputValue(), '');
+  await select('Release');
+  await heading('Release');
+  assert.equal(await input.inputValue(), 'Review the release checklist');
+});
+
 test('Product Owner rejection details are copyable without replaying the prompt', async t => {
   const thread = {
     id: 'rejected', status: 'blocked', title: 'Provider rejection',
