@@ -325,22 +325,22 @@
       add(card, 'h3', mission.brief?.objective ?? 'Delivery pod');
       add(card, 'p', 'Status: ' + mission.status);
       const events = mission.events ?? [];
-      const latestEvent = events.findLast(event => event.executionId && activityMessages.has(event.message)) ??
-        events.findLast(event => event.executionId &&
+      const participantExecutionEvents = events.filter(event => event.executionId &&
+        ['Mission Owner', 'Product Owner', 'Engineering', 'QA'].includes(event.role) &&
+        !['Model response', 'Reported delivery outcome', 'Recorded product guidance'].includes(event.message));
+      const currentExecutionId = participantExecutionEvents.findLast(() => true)?.executionId;
+      const executionEvents = events.filter(event => currentExecutionId && event.executionId === currentExecutionId);
+      const latestEvent = executionEvents.findLast(event => activityMessages.has(event.message)) ??
+        executionEvents.findLast(event =>
           !['Model response', 'Reported delivery outcome', 'Recorded product guidance'].includes(event.message));
       add(card, 'p', 'Current activity: ' + (latestEvent?.message ?? 'Unavailable'));
       const members = add(card, 'p');
       members.className = 'pod-members';
-      // Lifecycle phase events describe the current stage; execution events are historical and
-      // cannot establish who is currently participating. The plan commissions the delivery roles.
-      const participants = new Set();
-      if (mission.status === 'clarification' || mission.plan) participants.add('Mission Owner');
-      if (mission.plan && !['clarification', 'queued', 'briefing', 'inspection', 'planning'].includes(mission.status)) {
-        participants.add('Engineering');
-        if (['assurance', 'evaluation', 'publication', 'ci', 'merge', 'deployment', 'recovering', 'blocked', 'interrupted'].includes(mission.status)) participants.add('QA');
-      }
-      const names = [...participants];
-      members.textContent = 'Agents and roles: ' + (names.length ? names.join(', ') : 'Unavailable');
+      // Only execution records from the currently active execution can confirm participation.
+      // A mission phase or commissioned plan alone does not prove an agent is participating.
+      const participants = new Set(participantExecutionEvents.filter(event => event.executionId === currentExecutionId)
+        .map(event => event.role));
+      members.textContent = 'Agents and roles: ' + (participants.size ? [...participants].join(', ') : 'Unavailable');
       const issues = [];
       if (['blocked', 'interrupted'].includes(mission.status)) {
         const reason = mission.blocker?.reason ?? mission.blocker?.failure?.message;
@@ -355,7 +355,7 @@
         issues.push(question?.message ?? question?.text ?? 'Awaiting clarification');
       }
       if (mission.targetCheckBlocked) {
-        const targetCheck = events.findLast(event => event.message === 'Target branch check is blocked');
+        const targetCheck = events.findLast(event => event.message === 'Target advance check failed');
         const reason = mission.targetCheckBlocker?.reason ?? mission.targetCheckFailure?.reason ??
           targetCheck?.evidence?.reason ?? targetCheck?.evidence?.message;
         issues.push(reason ? `Target branch check is blocked: ${reason}` : 'Target branch check is blocked');
