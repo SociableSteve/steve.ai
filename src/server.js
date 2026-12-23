@@ -185,13 +185,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     throw new Error('FACTORY_ASSURANCE_WORKFLOW needs a workflow filename and factory/independent-assurance in FACTORY_CHECKS');
   }
   const maxModelCalls = env.FACTORY_MISSION_MODEL_CALLS === undefined ? undefined : Number(env.FACTORY_MISSION_MODEL_CALLS);
+  const maxConcurrentMissions = env.FACTORY_CONCURRENT_MISSIONS === undefined ? undefined : Number(env.FACTORY_CONCURRENT_MISSIONS);
   const maxRunMs = Number(env.FACTORY_MISSION_RUN_SECONDS ?? 1800) * 1000;
   const maxTurns = env.FACTORY_AGENT_TURNS === undefined ? undefined : Number(env.FACTORY_AGENT_TURNS);
   const maxCompletionTokens = Number(env.FACTORY_COMPLETION_TOKENS ?? 4000);
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository ?? '') || repository.split('/').some(part =>
     ['.', '..'].includes(part)) || !/^[\w][\w./-]*$/.test(base) || !checks.length ||
     !env.OPENAI_API_KEY ||
-    ![maxTurns ?? 1, maxCompletionTokens].every(value => Number.isSafeInteger(value) && value > 0) ||
+    ![maxTurns ?? 1, maxCompletionTokens, maxConcurrentMissions ?? 1].every(value => Number.isSafeInteger(value) && value > 0) ||
     (maxModelCalls !== undefined && (!Number.isSafeInteger(maxModelCalls) || maxModelCalls < 1))) {
     throw new Error('Set FACTORY_REPOSITORY (owner/repo), FACTORY_CHECKS (comma-separated names) and OPENAI_API_KEY. Configured resource limits must be positive integers.');
   }
@@ -210,7 +211,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const remote = github({ repository, base, checks, assuranceWorkflow, deploymentEnvironment: env.FACTORY_DEPLOYMENT_ENVIRONMENT });
   const factory = createFactory({
     data: resolve(env.FACTORY_DATA || '.factory-v2'), repository, base, agent, remote, maxModelCalls, maxRunMs,
-    model, models, escalationModels, prices,
+    model, models, escalationModels, prices, maxConcurrentMissions,
     recoverOnStartup: env.FACTORY_RECOVER_ON_STARTUP !== 'false'
   });
   const port = Number(env.PORT || 3000);
