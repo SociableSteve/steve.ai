@@ -305,7 +305,9 @@ async function fixture(t, {
   };
   let factory = createFactory(options);
   const server = web({
-    list: () => factory.list(), listVisible: archived => factory.listVisible(archived), archive: id => factory.archive(id), submit: (...args) => factory.submit(...args), resume: id => factory.resume(id), cancel: id => factory.cancel(id)
+    list: () => factory.list(), listSummaries: archived => factory.listSummaries(archived),
+    archive: id => factory.archive(id), submit: (...args) => factory.submit(...args),
+    resume: id => factory.resume(id), cancel: id => factory.cancel(id)
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   const url = `http://127.0.0.1:${server.address().port}`;
@@ -1058,6 +1060,8 @@ test('a rate-limited mission releases its slot and resumes after a restart', asy
   const id = await submit(url, 'Please verify the answer after throttling.');
   const waiting = await waitFor(factory, id, ['queued']);
   assert.ok(Date.parse(waiting.providerRetryAt) > Date.now());
+  const summaries = await (await fetch(`${url}/api/missions`)).json();
+  assert.equal(summaries.find(item => item.id === id).providerRetryAt, waiting.providerRetryAt);
   const restart = await restartAfterShutdown();
   assert.equal(restart.detail(id).providerRetryAt, waiting.providerRetryAt);
   const other = await submit(url, 'What does this repo do?');
