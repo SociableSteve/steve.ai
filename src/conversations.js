@@ -118,6 +118,20 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     return { ...conversation, target: conversation.target ?? target, messages: conversation.messages.slice(after), missions };
   }
 
+  function rename(id, title) {
+    if (closed) throw new Error('The factory is stopping');
+    const conversation = pending.get(id)?.conversation ?? store.readConversation(id);
+    if (!conversation) throw new Error('Conversation not found');
+    if (!matchesTarget(conversation)) throw new Error('This conversation belongs to a different repository or base branch');
+    const name = typeof title === 'string' ? title.trim().replace(/\s+/g, ' ').toWellFormed() : '';
+    if (!name || name.length > 64) throw new Error('Enter a conversation name of up to 64 characters');
+    conversation.title = name;
+    conversation.customTitle = true;
+    conversation.updatedAt = new Date().toISOString();
+    store.saveConversation(conversation);
+    return { id, title: name };
+  }
+
   async function respond(conversation, controller) {
     const timer = setTimeout(() => controller.abort(new Error('The Product Owner response reached the time limit.')), maxRunMs);
     timer.unref();
@@ -214,7 +228,7 @@ Inspect relevant files before you respond, and cite their paths and relevant che
     if (pending.has(id)) throw new Error('The Product Owner is still replying in this conversation');
     if (conversation.status === 'blocked') throw new Error('The provider rejection in this conversation requires review');
     const content = request.trim();
-    if (!conversation.messages.length) {
+    if (!conversation.messages.length && !conversation.customTitle) {
       const title = content.split(/[\r\n]/, 1)[0];
       conversation.title = title.length > 64 ? title.slice(0, 63).toWellFormed().trimEnd() + '…' : title;
     }
@@ -232,7 +246,7 @@ Inspect relevant files before you respond, and cite their paths and relevant che
     store.saveConversation(conversation);
     const controller = new AbortController();
     const task = Promise.resolve().then(() => respond(conversation, controller));
-    pending.set(conversation.id, { controller, task });
+    pending.set(conversation.id, { controller, task, conversation });
     return conversation.id;
   }
 
@@ -259,7 +273,7 @@ Inspect relevant files before you respond, and cite their paths and relevant che
   });
 
   return {
-    create, get, list, submit, retry,
+    create, get, list, rename, submit, retry,
     async close() {
       closed = true;
       const running = [...pending.values()];

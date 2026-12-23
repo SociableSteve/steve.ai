@@ -72,3 +72,5 @@ Run `npm test`. The integration tests exercise the local HTTP entry point, real 
 `GET /api/conversations` lists saved Product Owner conversations. `POST /api/conversations` with a JSON object creates a conversation. `GET /api/conversations/{id}` returns its messages, linked mission statuses and current reply state. Use `?after=N` to fetch messages appended after the first N messages.
 
 `POST /api/conversations/{id}/messages` accepts a JSON object with a `text` string and queues a Product Owner reply. `POST /api/conversations/{id}/retry` with a JSON object restarts a recoverable reply without duplicating the user's message. Product Owner conversations and missions use the same loopback-only operator API.
+
+`POST /api/conversations/{id}/title` accepts a `title` up to 64 characters and updates the saved conversation name.
