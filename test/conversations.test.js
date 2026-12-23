@@ -124,6 +124,40 @@ test('a Product Owner inspects a linked pull request with a deleted head branch 
   assert.equal(reply.messages.at(-1).text, 'The workflow differs on the mission branch.');
 });
 
+test('the Product Owner reads configured-repo issue references as conversation evidence', async t => {
+  const lookups = [];
+  const issue = { number: 34, title: 'Update filters', url: 'https://github.com/example/workspace/issues/34' };
+  const f = await fixture(t, async (_role, _instructions, input, { beforeModel }) => {
+    beforeModel();
+    const expected = input.messages.length === 1 ? [issue, { number: 51, unavailable: true }, { number: 72 }] :
+      [{ number: 75, unavailable: true }, issue, { number: 51, unavailable: true }];
+    assert.deepEqual(input.issues, expected);
+    return { action: 'reply', text: `Issue #34 is titled "${input.issues.find(item => item.number === 34).title}".` };
+  }, async remote => {
+    remote.issue = async (number, { signal }) => {
+      signal.throwIfAborted();
+      lookups.push(number);
+      if (number === 34) return issue;
+      if (number === 72) return { number };
+      throw new Error('Issue unavailable');
+    };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, `What are [#14](https://github.com/other/repo/issues/14),
+[#15](https://github.com/other/repo/issues/15 "Details"), [#16](<https://github.com/other/repo/issues/16>),
+[Issue [#17]](https://github.com/other/repo/issues/17), [Issue
+#18](https://github.com/other/repo/issues/18), other/repo#23, and https://example.com/docs#33 about?
+Please explain ${issue.url}! Then #51 and [\`#72\`].`);
+  const reply = await until(() => f.detail(thread.id), item => item.status !== 'working');
+  assert.equal(reply.status, 'ready', reply.error?.message);
+  assert.match(reply.messages.at(-1).text, /Update filters/);
+  assert.deepEqual(lookups, [34, 51, 72]);
+  await f.send(thread.id, 'And how does it relate to `https://github.com/example/workspace/issues/75`?');
+  await until(() => f.detail(thread.id), item => item.status === 'ready' && item.messages.length === 4);
+  assert.deepEqual(lookups, [34, 51, 72, 75, 34, 51]);
+  assert.deepEqual(f.factory.list(), []);
+});
+
 test('independent PO conversations retain context, and only an explicit commission starts delivery', async t => {
   let releaseFirst;
   const firstReply = new Promise(resolve => { releaseFirst = resolve; });
