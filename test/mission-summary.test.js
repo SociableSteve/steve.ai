@@ -102,7 +102,7 @@ test('active pod overview presents activity, assigned roles, issues, and exclude
   };
   let missions = [
     base('engineering', { id: 'active', brief: { objective: 'Ship widgets' }, plan: {},
-      events: [{ role: 'Engineering', message: 'Implementing widget support' }] }),
+      events: [{ role: 'Engineering', executionId: 'eng-current', message: 'Implementing widget support' }, { role: 'Product Owner', message: 'Commissioned historically' }] }),
     base('delivered', { id: 'done', brief: { objective: 'Old work' }, events: [] }),
     base('answered', { id: 'answer', events: [] })
   ];
@@ -114,11 +114,28 @@ test('active pod overview presents activity, assigned roles, issues, and exclude
   const text = treeText(overview.children[0]);
   assert.match(text, /Ship widgets/);
   assert.match(text, /Current activity: Implementing widget support/);
-  assert.match(text, /Mission Owner \(active\), Engineering \(active\), QA \(assigned\)/);
+  assert.match(text, /Agents and roles: Engineering/);
+  assert.doesNotMatch(text, /Mission Owner.*Engineering.*QA/);
+  assert.match(treeText(overview.children[0]), /Agents and roles: Engineering/);
   assert.match(text, /Outstanding issues: None reported/);
   assert.doesNotMatch(text, /Old work/);
   missions = [{ ...missions.find(mission => mission.id === 'active'), status: 'blocked',
     blocker: { reason: 'Waiting on credentials' } }, ...missions.filter(mission => mission.id !== 'active')];
   await vm.runInContext('refresh()', context);
   assert.match(treeText(overview.children[0]), /Outstanding issues: Waiting on credentials/);
+  missions = [base('engineering', { id: 'unknown', brief: { objective: 'Unknown activity' }, events: [
+    { role: 'QA', message: 'Old QA note' }, { role: 'Engineering', executionId: 'current', message: 'Model response' }
+  ] })];
+  await vm.runInContext('refresh()', context);
+  const unknown = treeText(overview.children[0]);
+  assert.match(unknown, /Current activity: Unavailable/);
+  assert.match(unknown, /Agents and roles: Engineering/);
+  assert.doesNotMatch(unknown, /Old QA note|Agents and roles:.*QA/);
+  missions = [base('clarification', { id: 'question', brief: { objective: 'Resolve question' },
+    events: [{ role: 'Product Owner', message: 'Which deployment region?' }] })];
+  await vm.runInContext('refresh()', context);
+  assert.match(treeText(overview.children[0]), /Outstanding issues: Which deployment region\?/);
+  missions = [];
+  await vm.runInContext('refresh()', context);
+  assert.equal(treeText(overview), 'No active delivery pods.');
 });
