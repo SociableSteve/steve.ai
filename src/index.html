@@ -22,6 +22,12 @@
   .answer { white-space: pre-wrap; overflow-wrap: anywhere; }
   summary { cursor: pointer; }
   .mission-summary { margin: .6rem 0; }
+  .pod-overview { margin: 1rem 0 1.5rem; }
+  .pod-overview h2 { margin-bottom: .35rem; }
+  .pod-card { padding: 1rem; border: 1px solid GrayText; border-radius: .6rem; margin: .75rem 0; }
+  .pod-card h3 { margin: 0 0 .5rem; }
+  .pod-card p { margin: .35rem 0; }
+  .pod-members { margin: .35rem 0; }
   .mission-summary p { margin: .25rem 0; }
   .resources { margin: 1rem 0; }
   .resources table { border-collapse: collapse; width: 100%; }
@@ -39,11 +45,16 @@
     <button>Send to Product Owner</button>
   </form>
   <p id="error" role="status"></p>
+  <section class="pod-overview" aria-labelledby="active-pods-heading">
+    <h2 id="active-pods-heading">Active delivery pods</h2>
+    <div id="active-pods"><p>No active delivery pods.</p></div>
+  </section>
   <h2>Missions</h2>
   <div id="missions"></div>
 </main>
 <script>
   const missions = document.querySelector('#missions');
+  const activePods = document.querySelector('#active-pods');
   const error = document.querySelector('#error');
   const request = document.querySelector('#request');
   const outcome = document.querySelector('#outcome');
@@ -298,10 +309,47 @@
     }
     add(section, 'p', 'Usage is reported in model tokens. Missing or partial metrics are shown as unavailable.');
   }
+  const podRoles = ['Mission Owner', 'Engineering', 'QA'];
+  function renderActivePods(state) {
+    const pods = state.filter(mission => mission.brief &&
+      (['queued', 'briefing', 'inspection', 'planning', 'engineering', 'implementation', 'evaluation', 'assurance',
+        'publication', 'ci', 'merge', 'deployment', 'recovering'].includes(mission.status) ||
+       ['blocked', 'interrupted'].includes(mission.status) && !mission.mergeCommit));
+    activePods.replaceChildren();
+    if (!pods.length) {
+      add(activePods, 'p', 'No active delivery pods.');
+      return;
+    }
+    for (const mission of pods) {
+      const card = add(activePods, 'article');
+      card.className = 'pod-card';
+      add(card, 'h3', mission.brief?.objective ?? 'Delivery pod');
+      add(card, 'p', 'Status: ' + mission.status);
+      const events = mission.events ?? [];
+      const latestEvent = events.findLast(event => activityMessages.has(event.message)) ?? events.findLast(event =>
+        !['Model response', 'Reported delivery outcome', 'Recorded product guidance'].includes(event.message));
+      add(card, 'p', 'Current activity: ' + (latestEvent?.message ?? mission.status ?? 'Unavailable'));
+      const members = add(card, 'p');
+      members.className = 'pod-members';
+      // Pod membership is defined by the delivery workflow; execution events indicate which roles have acted.
+      members.textContent = 'Agents and roles: ' + podRoles.map(role => {
+        const present = events.some(event => event.role === role) ||
+          (role === 'Mission Owner' && Boolean(mission.plan)) || (role === 'Engineering' && Boolean(mission.candidate));
+        return role + (present ? ' (active)' : ' (assigned)');
+      }).join(', ');
+      const blocker = ['blocked', 'interrupted'].includes(mission.status)
+        ? mission.blocker?.reason ?? mission.blocker?.failure?.message : null;
+      const issue = blocker ?? (mission.targetCheckBlocked ? 'Target branch check is blocked' :
+        mission.deployment?.state === 'failed' ? 'Deployment failed' :
+        mission.deployment?.state === 'unconfirmed' ? 'Deployment outcome unconfirmed' : 'None reported');
+      add(card, 'p', 'Outstanding issues: ' + issue);
+    }
+  }
   async function refresh() {
     const response = await fetch('/api/missions');
     if (!response.ok) throw new Error('Could not load missions');
     const state = await response.json();
+    renderActivePods(state);
     state.reverse().forEach(render);
   }
   async function poll() {

@@ -91,3 +91,34 @@ test('execution evidence explicitly shows unavailable or empty resource data', (
     assert.match(detailText, /No model usage data is available/);
   }
 });
+
+test('active pod overview presents activity, assigned roles, issues, and excludes inactive missions', async () => {
+  const root = new Element('div');
+  const overview = new Element('div');
+  const document = {
+    createElement: tag => new Element(tag),
+    createTextNode: text => new TextNode(text),
+    querySelector: selector => selector === '#missions' ? root : selector === '#active-pods' ? overview : new Element(selector)
+  };
+  let missions = [
+    base('engineering', { id: 'active', brief: { objective: 'Ship widgets' }, plan: {},
+      events: [{ role: 'Engineering', message: 'Implementing widget support' }] }),
+    base('delivered', { id: 'done', brief: { objective: 'Old work' }, events: [] }),
+    base('answered', { id: 'answer', events: [] })
+  ];
+  const context = { document, fetch: async () => ({ ok: true, json: async () => missions }), setTimeout() {}, console, Date, Set, Map };
+  vm.createContext(context);
+  vm.runInContext(script.replace(/\n  poll\(\);\n/, '\n'), context);
+  await vm.runInContext('refresh()', context);
+  assert.equal(overview.children.length, 1);
+  const text = treeText(overview.children[0]);
+  assert.match(text, /Ship widgets/);
+  assert.match(text, /Current activity: Implementing widget support/);
+  assert.match(text, /Mission Owner \(active\), Engineering \(active\), QA \(assigned\)/);
+  assert.match(text, /Outstanding issues: None reported/);
+  assert.doesNotMatch(text, /Old work/);
+  missions = [{ ...missions.find(mission => mission.id === 'active'), status: 'blocked',
+    blocker: { reason: 'Waiting on credentials' } }, ...missions.filter(mission => mission.id !== 'active')];
+  await vm.runInContext('refresh()', context);
+  assert.match(treeText(overview.children[0]), /Outstanding issues: Waiting on credentials/);
+});
