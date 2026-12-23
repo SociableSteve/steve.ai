@@ -114,22 +114,31 @@ test('active pod overview presents activity, assigned roles, issues, and exclude
   const text = treeText(overview.children[0]);
   assert.match(text, /Ship widgets/);
   assert.match(text, /Current activity: Implementing widget support/);
-  assert.match(text, /Agents and roles: Engineering/);
-  assert.doesNotMatch(text, /Mission Owner.*Engineering.*QA/);
-  assert.match(treeText(overview.children[0]), /Agents and roles: Engineering/);
+  assert.match(text, /Agents and roles: Mission Owner, Engineering/);
+  assert.doesNotMatch(text, /Agents and roles:.*QA/);
+  assert.match(treeText(overview.children[0]), /Agents and roles: Mission Owner, Engineering/);
   assert.match(text, /Outstanding issues: None reported/);
   assert.doesNotMatch(text, /Old work/);
   missions = [{ ...missions.find(mission => mission.id === 'active'), status: 'blocked',
     blocker: { reason: 'Waiting on credentials' } }, ...missions.filter(mission => mission.id !== 'active')];
   await vm.runInContext('refresh()', context);
   assert.match(treeText(overview.children[0]), /Outstanding issues: Waiting on credentials/);
+  missions = [base('blocked', { id: 'ci-blocked', brief: { objective: 'Verify candidate' }, candidate: 'abc',
+    blocker: { during: 'ci', reason: 'CI did not complete' }, assurance: { passed: false } })];
+  await vm.runInContext('refresh()', context);
+  assert.match(treeText(overview.children[0]), /Outstanding issues: CI did not complete; Candidate verification is unconfirmed/);
+  missions = [base('engineering', { id: 'target-blocked', brief: { objective: 'Target checks' },
+    targetCheckBlocked: true, events: [{ message: 'Target branch check is blocked', evidence: { reason: 'remote unavailable' } }] })];
+  await vm.runInContext('refresh()', context);
+  assert.match(treeText(overview.children[0]), /Target branch check is blocked: remote unavailable/);
   missions = [base('engineering', { id: 'unknown', brief: { objective: 'Unknown activity' }, events: [
     { role: 'QA', message: 'Old QA note' }, { role: 'Engineering', executionId: 'current', message: 'Model response' }
   ] })];
   await vm.runInContext('refresh()', context);
   const unknown = treeText(overview.children[0]);
   assert.match(unknown, /Current activity: Unavailable/);
-  assert.match(unknown, /Agents and roles: Engineering/);
+  assert.match(unknown, /Agents and roles: Unavailable/);
+  assert.doesNotMatch(unknown, /Agents and roles:.*QA/);
   assert.doesNotMatch(unknown, /Old QA note|Agents and roles:.*QA/);
   missions = [base('clarification', { id: 'question', brief: { objective: 'Resolve question' },
     events: [{ role: 'Product Owner', message: 'Which deployment region?' }] })];

@@ -331,23 +331,35 @@
       add(card, 'p', 'Current activity: ' + (latestEvent?.message ?? 'Unavailable'));
       const members = add(card, 'p');
       members.className = 'pod-members';
-      // Current participation comes only from this mission's live participants, never old role events.
-      const participants = new Set(events.filter(event => event.executionId).map(event => event.role).filter(Boolean));
+      // Lifecycle phase events describe the current stage; execution events are historical and
+      // cannot establish who is currently participating. The plan commissions the delivery roles.
+      const participants = new Set();
       if (mission.status === 'clarification' || mission.plan) participants.add('Mission Owner');
-      if (mission.plan) { participants.add('Engineering'); participants.add('QA'); }
+      if (mission.plan && !['clarification', 'queued', 'briefing', 'inspection', 'planning'].includes(mission.status)) {
+        participants.add('Engineering');
+        if (['assurance', 'evaluation', 'publication', 'ci', 'merge', 'deployment', 'recovering', 'blocked', 'interrupted'].includes(mission.status)) participants.add('QA');
+      }
       const names = [...participants];
       members.textContent = 'Agents and roles: ' + (names.length ? names.join(', ') : 'Unavailable');
       const issues = [];
       if (['blocked', 'interrupted'].includes(mission.status)) {
         const reason = mission.blocker?.reason ?? mission.blocker?.failure?.message;
         issues.push(reason || (mission.status === 'interrupted' ? 'Execution interrupted' : 'Blocked'));
+        if (mission.blocker?.during === 'ci' && mission.candidate && !mission.assurance?.passed) {
+          issues.push('Candidate verification is unconfirmed');
+        }
       }
       if (mission.status === 'clarification') {
         const question = mission.events.findLast(event => event.role === 'Product Owner' && event.message) ??
           mission.messages?.findLast(message => message.role === 'Product Owner' && message.text);
         issues.push(question?.message ?? question?.text ?? 'Awaiting clarification');
       }
-      if (mission.targetCheckBlocked) issues.push('Target branch check is blocked');
+      if (mission.targetCheckBlocked) {
+        const targetCheck = events.findLast(event => event.message === 'Target branch check is blocked');
+        const reason = mission.targetCheckBlocker?.reason ?? mission.targetCheckFailure?.reason ??
+          targetCheck?.evidence?.reason ?? targetCheck?.evidence?.message;
+        issues.push(reason ? `Target branch check is blocked: ${reason}` : 'Target branch check is blocked');
+      }
       if (mission.deployment?.state === 'failed') issues.push('Deployment failed');
       if (mission.deployment?.state === 'unconfirmed') issues.push('Deployment outcome unconfirmed');
       add(card, 'p', 'Outstanding issues: ' + (issues.length ? [...new Set(issues)].join('; ') : 'None reported'));
