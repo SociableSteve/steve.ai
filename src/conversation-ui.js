@@ -75,6 +75,22 @@
     }
   }
 
+  function renderReply(parent, text) {
+    const inline = /\x60([^\x60\n]+)\x60|\[([^\[\]\n]+)\]\(([^\s)]+)\)/g;
+    let offset = 0;
+    for (const match of text.matchAll(inline)) {
+      parent.append(text.slice(offset, match.index));
+      if (match[1]) add(parent, 'code', match[1]);
+      else {
+        const url = externalUrl(match[3]);
+        if (url) externalLink(parent, match[2], url);
+        else parent.append(match[0]);
+      }
+      offset = match.index + match[0].length;
+    }
+    parent.append(text.slice(offset));
+  }
+
   function renderConversation(thread) {
     selected = thread;
     title.textContent = thread?.title ?? (selectedId ? 'Loading conversation…' : 'Product Owner');
@@ -104,7 +120,8 @@
       const body = add(item, 'div');
       body.className = 'message-body';
       add(body, 'h3', message.role === 'Human' ? 'You' : 'Product Owner');
-      add(body, 'p', message.text);
+      if (message.role === 'Human') add(body, 'p', message.text);
+      else renderReply(add(body, 'p'), message.text);
       if (message.missionId) {
         const reference = add(body, 'div');
         reference.className = 'mission-reference';

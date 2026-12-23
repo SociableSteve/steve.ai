@@ -75,6 +75,11 @@
   .mission-summary { margin: .55rem 0 .75rem; color: var(--muted); font-size: .86rem; }
   .mission-summary p + p { margin-top: .25rem; }
   .mission-summary .issue { color: var(--warning); }
+  .failed-checks { display: grid; gap: .45rem; padding: 0; margin: .45rem 0 0; list-style: none; }
+  .failed-checks:empty { display: none; }
+  .failed-checks li { padding: .5rem .65rem; background: var(--warning-soft); border-radius: 8px; }
+  .failed-checks a { font-weight: 650; }
+  .failed-checks p { overflow-wrap: anywhere; }
   .mission-pod { margin: .8rem 0; }
   .mission-pod h4 { font-size: .82rem; margin-bottom: .35rem; }
   .pod-roles, .usage-totals { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(7rem, 100%), 1fr)); gap: .55rem; }
@@ -142,6 +147,8 @@
   .message-body { width: fit-content; max-width: min(100% - 3rem, 45rem); padding: .75rem .9rem; border: 1px solid var(--line); border-radius: 12px; background: #fafbfe; }
   .message-body h3 { margin-bottom: .25rem; font-size: .81rem; }
   .message-body p { white-space: pre-wrap; }
+  .message-body { overflow-wrap: anywhere; }
+  .message-body code { background: var(--canvas); border-radius: 4px; padding: .06em .24em; }
   .mission-reference { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .65rem; margin-top: .75rem; padding: .55rem .65rem; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font-size: .84rem; }
   .mission-reference a { font-weight: 650; }
   .mission-reference .badge { margin-left: auto; }
@@ -263,6 +270,33 @@
     if (text !== undefined) node.textContent = text;
     parent.append(node);
     return node;
+  }
+  function externalUrl(value) {
+    if (typeof value !== 'string' || !URL.canParse(value)) return;
+    const url = new URL(value);
+    if (['https:', 'http:'].includes(url.protocol) && !url.username && !url.password) return url;
+  }
+  function externalLink(parent, text, url) {
+    const link = add(parent, 'a', text);
+    link.href = url.href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+  }
+  function renderFailedChecks(parent, checks) {
+    const key = JSON.stringify(checks ?? []);
+    if (parent.dataset.checks === key) return;
+    parent.dataset.checks = key;
+    parent.replaceChildren();
+    for (const check of checks ?? []) {
+      const item = add(parent, 'li');
+      const url = externalUrl(check.url);
+      if (url?.origin === 'https://github.com') externalLink(item, check.name, url);
+      else add(item, 'strong', check.name);
+      for (const annotation of check.annotations ?? []) {
+        const location = annotation.path && [annotation.path, annotation.line].filter(Boolean).join(':');
+        add(item, 'p', location ? `${location} · ${annotation.message}` : annotation.message);
+      }
+    }
   }
   const requestSignal = () => globalThis.AbortSignal?.timeout(10_000);
   async function send(text, id, resume) {
@@ -451,7 +485,7 @@
       view = {
         article, archived: mission.archived === true, actions, mission,
         title: add(header, 'h3'), status: add(header, 'p'), outcome: add(header, 'p'),
-        progress: add(summary, 'p'), issues: add(summary, 'p'),
+        progress: add(summary, 'p'), issues: add(summary, 'p'), failedChecks: add(summary, 'ul'),
         details, originalRequest, missionBrief, provider, pod, podRoles, usage, link: add(actions, 'a'), conversation: add(actions, 'a', 'Product Owner conversation'),
         resources: add(details, 'section'), replies,
         eventsShown: 0, detailPromise: null, detailError: null, detailLoaded: false
@@ -475,6 +509,8 @@
       view.outcome.setAttribute('aria-live', 'polite');
       view.status.className = 'badge';
       view.issues.className = 'issue';
+      view.failedChecks.className = 'failed-checks';
+      view.failedChecks.setAttribute('aria-label', 'Failed GitHub checks');
       view.events.className = 'execution-history';
       articles.set(mission.id, view);
       details.addEventListener('toggle', () => { if (details.open) loadDetails(mission.id, view); });
@@ -557,6 +593,9 @@
       mission.targetCheckBlocked ? 'Target branch check is blocked' : 'Details unavailable');
     view.issues.textContent = 'Outstanding issues: ' + (openIssue ? issue : 'None reported');
     view.issues.hidden = !openIssue || mission.status === 'clarification';
+    const ciFailure = mission.blocker?.failure;
+    renderFailedChecks(view.failedChecks, mission.status === 'blocked' && ciFailure?.kind === 'github-ci-failed'
+      ? ciFailure.checks : undefined);
     const outcomeEvent = events.findLast(event => event.message === 'Reported delivery outcome');
     const deliveryEvent = events.findLast(event => event.message === 'Delivery merged. Deployment outcome recorded separately.');
     const recordedResult = outcomeEvent?.evidence?.summary ?? outcomeEvent?.evidence?.outcome?.summary ??

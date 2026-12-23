@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { chromium } from 'playwright-core';
 import { createAgents } from '../src/agents.js';
+import { web } from '../src/server.js';
 
 const command = `node <<'NODE'
 const assert = require('node:assert/strict');
@@ -73,4 +76,50 @@ test('Engineering and QA independently exercise a browser on isolated loopback',
     const result = await agent(role, 'Check the interaction.', {}, { directory, record() {} });
     assert.equal(result.output, role + ' verified');
   }));
+});
+
+test('conversation citations and failed checks render as safe, usable links', async t => {
+  const github = 'https://github.com/example/repo/actions/runs/123/job/456';
+  const thread = {
+    id: 'thread', status: 'ready', title: 'CI investigation', messages: [
+      { role: 'Human', text: '[A human message](https://example.com)' },
+      { role: 'Product Owner', text: `See [failed check](${github}) and \`report-ci\`. [Unsafe](javascript:alert) <img src=x>` }
+    ]
+  };
+  const mission = {
+    id: 'blocked-mission', status: 'blocked', brief: { objective: 'Verify workflow' },
+    blocker: {
+      reason: 'CI failed', during: 'ci',
+      failure: {
+        kind: 'github-ci-failed', checks: [
+          { name: 'report-ci', url: github, annotations: [{ path: '.github', line: 31, message: 'Unable to resolve action' }] },
+          { name: 'Untrusted URL', url: 'javascript:alert' }
+        ]
+      }
+    }
+  };
+  const server = web({
+    conversation: { list: () => [thread], get: () => thread },
+    listSummaries: () => [mission]
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await page.goto(`http://127.0.0.1:${server.address().port}/#conversation/thread`);
+  const citation = page.getByRole('link', { name: 'failed check' });
+  await citation.waitFor();
+  assert.equal(await citation.getAttribute('href'), github);
+  assert.equal(await citation.getAttribute('rel'), 'noopener noreferrer');
+  assert.equal(await page.locator('#transcript code').innerText(), 'report-ci');
+  assert.equal(await page.locator('#transcript a').count(), 1);
+  assert.equal(await page.locator('#transcript img').count(), 0);
+  await page.getByRole('link', { name: 'Missions', exact: true }).click();
+  const checks = page.getByRole('list', { name: 'Failed GitHub checks' });
+  await checks.waitFor();
+  assert.equal(await checks.getByRole('link', { name: 'report-ci' }).getAttribute('href'), github);
+  assert.match(await checks.innerText(), /\.github:31 · Unable to resolve action/);
+  assert.equal(await checks.getByRole('link').count(), 1);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
 });

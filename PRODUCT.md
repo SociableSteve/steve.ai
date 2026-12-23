@@ -16,6 +16,8 @@ The human is a requestor and source of product direction, not a delivery coordin
 - Accept, merge and deliver verified changes autonomously within configured repository permissions and delivery policies. Use existing CI/CD rather than build a separate deployment platform; distinguish a merged change from a confirmed deployment.
 - Communicate meaningful progress, outcomes, evidence, trade-offs and genuinely unresolved blockers. Preserve the ability for the human to intervene.
 
+Product Owner replies link to cited sources. A blocked mission surfaces the failed GitHub check and any concise annotations alongside its blocker, with the full evidence available in its run log.
+
 ## Product and mission scope
 
 A Product Owner represents one product, which may span multiple repositories. The initial implementation can demonstrate the model with one product and one configured GitHub repository.
