@@ -122,11 +122,12 @@ async function fixture(t, agent, setupRemote) {
   };
 }
 
-test('a Product Owner inspects a linked pull request with a deleted head branch and its failed checks', async t => {
+test('a Product Owner inspects a linked pull request with a deleted branch, failed checks and reviews', async t => {
   const id = 'linked-mission';
   const branch = 'factory/linked-mission';
   const url = 'https://github.com/example/workspace/pull/9';
   const failedChecks = [{ name: 'report-ci', annotations: [{ message: 'Unable to resolve action' }] }];
+  const reviews = { decision: null, current: [], earlier: [{ state: 'CHANGES_REQUESTED', summary: 'Cover the empty state' }] };
   let pull;
   const f = await fixture(t, async (_role, _instructions, input, { directory, readOnly }) => {
     assert.deepEqual(input.missions[0].pr, { number: 9, url });
@@ -135,6 +136,7 @@ test('a Product Owner inspects a linked pull request with a deleted head branch 
     assert.equal(input.inspection.branch, branch);
     assert.equal(input.inspection.commit, pull.headRefOid);
     assert.deepEqual(input.inspection.failedChecks, failedChecks);
+    assert.deepEqual(input.inspection.reviews, reviews);
     const evidence = await readFile(join(directory, 'README.md'), 'utf8');
     return { action: 'reply', text: evidence.trim() };
   }, async (remote, seed, git) => {
@@ -155,6 +157,11 @@ test('a Product Owner inspects a linked pull request with a deleted head branch 
     remote.failedCheckDetails = async rollup => {
       assert.deepEqual(rollup, ['rollup']);
       return failedChecks;
+    };
+    remote.reviewDetails = async (inspected, { signal }) => {
+      signal.throwIfAborted();
+      assert.equal(inspected, pull);
+      return reviews;
     };
   });
   const thread = await f.create();
