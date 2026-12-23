@@ -80,6 +80,11 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     return { ...conversation, target: conversation.target ?? target, messages: conversation.messages.slice(after), missions };
   }
 
+  function log(id) {
+    const thread = get(id);
+    if (thread) return { ...thread, events: store.conversationEvents(id) };
+  }
+
   async function respond(conversation, controller) {
     const timer = setTimeout(() => controller.abort(new Error('The Product Owner response reached the time limit.')), maxRunMs);
     timer.unref();
@@ -106,11 +111,13 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
           calls++;
         },
         record(message, evidence) {
-          turnEvents.push({ at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId });
-          if (reviewRequired(evidence)) {
+          const event = { at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId };
+          turnEvents.push(event);
+          const blocked = reviewRequired(evidence);
+          if (blocked) {
             conversation.error = { message: 'The provider rejected this Product Owner request.', failure: diagnostics(evidence) };
-            store.saveConversation(conversation);
           }
+          store.appendConversationEvent(conversation.id, event, blocked ? conversation : undefined);
         }
       });
     }
@@ -210,7 +217,7 @@ Inspect relevant files before you respond, and cite their paths and relevant che
   });
 
   return {
-    create, get, list, submit, retry,
+    create, get, list, log, submit, retry,
     async close() {
       closed = true;
       const running = [...pending.values()];

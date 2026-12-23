@@ -189,6 +189,38 @@ test('independent PO conversations retain context, and only an explicit commissi
   assert.equal(reopened.list().length, 1);
 });
 
+test('exploratory conversation events are downloadable before and after the reply completes', async t => {
+  let finishReply;
+  const release = new Promise(resolve => { finishReply = resolve; });
+  t.after(() => finishReply());
+  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel, record, signal }) => {
+    beforeModel();
+    record('Model response', { usage: { total_tokens: 7 } });
+    await Promise.race([release, delay(4500, undefined, { signal, ref: false })]);
+    return { action: 'reply', text: 'The report is available.' };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'What report is available?');
+  const url = `${f.origin}/api/conversations/${thread.id}/log`;
+  const getLog = async () => {
+    const response = await fetch(url);
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-disposition'), /attachment/);
+    return response.json();
+  };
+  const inProgress = await until(getLog, item => item.events.length > 0);
+  assert.equal(inProgress.status, 'working');
+  assert.equal(inProgress.events[0].evidence.usage.total_tokens, 7);
+  assert.equal((await f.detail(thread.id)).events, undefined);
+  assert.deepEqual(f.factory.list(), []);
+  finishReply();
+  const complete = await until(getLog, item => item.status === 'ready');
+  assert.equal(complete.messages.length, 2);
+  assert.equal(complete.events.length, 1);
+  const restarted = await f.restart();
+  assert.deepEqual(restarted.conversation.log(thread.id).events, complete.events);
+});
+
 test('a PO policy rejection preserves diagnostics, blocks replay, and leaves another conversation available', async t => {
   let calls = 0;
   const f = await fixture(t, async (_role, _instructions, input, { beforeModel, record }) => {

@@ -144,6 +144,7 @@
   .thread-header { border-bottom: 1px solid var(--line); padding: .95rem 1.2rem; display: grid; gap: .1rem; }
   .thread-header h2 { overflow-wrap: anywhere; }
   .thread-header p { color: var(--muted); font-size: .84rem; }
+  .thread-header a { width: fit-content; font-size: .82rem; }
   .thread-content { min-width: 0; max-height: max(28rem, calc(100dvh - 24rem)); overflow-y: auto; padding: 1.2rem; }
   .thread-empty { min-height: 14rem; display: grid; place-content: center; text-align: center; color: var(--muted); }
   .thread-empty h3 { color: var(--ink); margin-bottom: .35rem; }
@@ -205,6 +206,7 @@
       <header class="thread-header">
         <h2 id="thread-title">Product Owner</h2>
         <p id="thread-target" hidden></p>
+        <a id="conversation-log" hidden>Download conversation log</a>
       </header>
       <div id="thread-content" class="thread-content">
         <div id="thread-empty" class="thread-empty">

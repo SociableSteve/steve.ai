@@ -73,15 +73,23 @@ export function web(factory) {
         return json(201, factory.conversation.create());
       } catch (error) { return json(error.status ?? 400, { error: error.message }); }
     }
-    const conversationMatch = /^\/api\/conversations\/([^/]+)(?:\/(messages|retry))?$/.exec(url.pathname);
+    const conversationMatch = /^\/api\/conversations\/([^/]+)(?:\/(messages|retry|log))?$/.exec(url.pathname);
     if (conversationMatch) {
-      const posting = Boolean(conversationMatch[2]);
+      const action = conversationMatch[2];
+      const posting = action && action !== 'log';
       if (request.method !== (posting ? 'POST' : 'GET')) return json(405, { error: 'Method not allowed' });
       try {
         const id = decodeURIComponent(conversationMatch[1]);
+        if (action === 'log') {
+          const log = factory.conversation?.log(id);
+          if (!log) return json(404, { error: 'Conversation not found' });
+          const name = id.replace(/[^a-z0-9-]/gi, '_').slice(0, 100);
+          response.setHeader('Content-Disposition', `attachment; filename="steve-conversation-${name}.json"`);
+          return json(200, log);
+        }
         if (posting) {
           const { text } = await readJson(request);
-          const idResult = conversationMatch[2] === 'retry' ? factory.conversation.retry(id) : factory.conversation.submit(id, text);
+          const idResult = action === 'retry' ? factory.conversation.retry(id) : factory.conversation.submit(id, text);
           return json(202, { id: idResult });
         }
         const offset = historyOffset(url);

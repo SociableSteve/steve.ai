@@ -9,6 +9,7 @@
   const createButton = byId('new-conversation');
   const title = byId('thread-title');
   const target = byId('thread-target');
+  const log = byId('conversation-log');
   const content = byId('thread-content');
   const empty = byId('thread-empty');
   const transcript = byId('transcript');
@@ -111,6 +112,9 @@
     title.textContent = thread?.title ?? (selectedId ? 'Loading conversation…' : 'Product Owner');
     target.hidden = !thread?.target?.repository;
     target.textContent = thread?.target ? `${thread.target.repository} · ${thread.target.base}` : '';
+    log.hidden = !thread;
+    if (thread) log.href = `/api/conversations/${encodeURIComponent(thread.id)}/log`;
+    else log.removeAttribute('href');
     status.textContent = thread?.status === 'working' ? 'Product Owner is working…' : '';
     empty.hidden = Boolean(thread?.messages.length);
     renderError(thread?.error?.message, thread?.error?.failure,

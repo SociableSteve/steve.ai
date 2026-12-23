@@ -16,6 +16,12 @@ export function missionStore(data, prices = modelPrices()) {
     PRAGMA foreign_keys = ON;
     CREATE TABLE IF NOT EXISTS mission (id TEXT PRIMARY KEY, body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS conversation (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS conversation_event (
+      conversation_id TEXT NOT NULL REFERENCES conversation(id),
+      sequence INTEGER NOT NULL,
+      body TEXT NOT NULL,
+      PRIMARY KEY (conversation_id, sequence)
+    ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS mission_event (
       mission_id TEXT NOT NULL REFERENCES mission(id),
       sequence INTEGER NOT NULL,
@@ -25,6 +31,11 @@ export function missionStore(data, prices = modelPrices()) {
   `);
   const saveConversationRow = db.prepare('INSERT INTO conversation VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET body = excluded.body');
   const getConversation = db.prepare('SELECT body FROM conversation WHERE id = ?');
+  const appendConversationEvent = db.prepare(`
+    INSERT INTO conversation_event
+    SELECT ?, coalesce(max(sequence), 0) + 1, ? FROM conversation_event WHERE conversation_id = ?
+  `);
+  const conversationEvents = db.prepare('SELECT body FROM conversation_event WHERE conversation_id = ? ORDER BY sequence');
   const allConversations = db.prepare("SELECT body FROM conversation WHERE json_extract(body, '$.status') = 'working'");
   const conversationSummaries = db.prepare(`
     SELECT json_remove(body, '$.messages', '$.error') AS body
@@ -113,6 +124,13 @@ export function missionStore(data, prices = modelPrices()) {
 
   return {
     saveConversation,
+    appendConversationEvent(id, event, updatedConversation) {
+      transaction(() => {
+        appendConversationEvent.run(id, JSON.stringify(event), id);
+        if (updatedConversation) saveConversation(updatedConversation);
+      });
+    },
+    conversationEvents: id => conversationEvents.all(id).map(row => priced(parse(row))),
     readConversation: id => {
       const row = getConversation.get(id);
       return row && parse(row);

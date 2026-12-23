@@ -71,6 +71,8 @@ The Product Owner inspects a configured base or a linked pull request in a read-
 
 The runtime keeps conversations, mission state, and sequenced mission events in SQLite. Mission Control reads summaries and requests details on demand. Run logs preserve individual model and shell events. Estimated usage is aggregated by run and agent role when token counts and model rates are available.
 
+Product Owner execution events are persisted against their conversation as they occur. The conversation export includes those events whether a reply informs discussion, fails during execution, or commissions work.
+
 ## Delivery coordination
 
 The PO may commission several pods without waiting for existing missions to finish. Pods may operate across subsystem boundaries. The PO considers expected overlap and dependencies, while the runtime provides isolated work and conflict-safe publication. The Mission Owner discovers and communicates changes in scope or dependencies during delivery.
