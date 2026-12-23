@@ -96,13 +96,14 @@ test('conversation citations and failed checks render as safe, usable links', as
       failure: {
         kind: 'github-ci-failed', checks: [
           { name: 'report-ci', url: github, annotations: [{ path: '.github', line: 31, message: 'Unable to resolve action' }] },
+          { name: 'External build', url: 'https://ci.example.com/job/42' },
           { name: 'Untrusted URL', url: 'javascript:alert' }
         ]
       }
     }
   };
   const server = web({
-    conversation: { list: () => [thread], get: () => thread },
+    conversation: { list: () => [thread], get: (_id, after) => ({ ...thread, messages: thread.messages.slice(after) }) },
     listSummaries: () => [mission]
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -124,6 +125,7 @@ test('conversation citations and failed checks render as safe, usable links', as
   await checks.waitFor();
   assert.equal(await checks.getByRole('link', { name: 'report-ci' }).getAttribute('href'), github);
   assert.match(await checks.innerText(), /\.github:31 · Unable to resolve action/);
-  assert.equal(await checks.getByRole('link').count(), 1);
+  assert.equal(await checks.getByRole('link', { name: 'External build' }).getAttribute('href'), 'https://ci.example.com/job/42');
+  assert.equal(await checks.getByRole('link').count(), 2);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
 });

@@ -290,7 +290,7 @@
     for (const check of checks ?? []) {
       const item = add(parent, 'li');
       const url = externalUrl(check.url);
-      if (url?.origin === 'https://github.com') externalLink(item, check.name, url);
+      if (url) externalLink(item, check.name, url);
       else add(item, 'strong', check.name);
       for (const annotation of check.annotations ?? []) {
         const location = annotation.path && [annotation.path, annotation.line].filter(Boolean).join(':');
