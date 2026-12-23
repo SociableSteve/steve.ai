@@ -206,7 +206,9 @@
           <h3>Start with a question or an idea</h3>
           <p>Requests ready for delivery will appear as linked missions.</p>
         </div>
-        <ol id="transcript" class="transcript" aria-label="Conversation messages"></ol>
+        <div role="log" aria-label="Conversation messages" aria-live="polite" aria-relevant="additions">
+          <ol id="transcript" class="transcript"></ol>
+        </div>
         <p id="thread-state" class="thread-state" role="status"></p>
         <div id="conversation-error" class="provider-note" role="status"></div>
       </div>

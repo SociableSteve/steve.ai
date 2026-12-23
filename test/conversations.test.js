@@ -7,6 +7,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createFactory } from '../src/factory.js';
+import { missionStore } from '../src/mission-store.js';
+import { modelPrices } from '../src/models.js';
 import { run } from '../src/process.js';
 import { web } from '../src/server.js';
 
@@ -186,6 +188,34 @@ test('older mission records migrate with all evidence and serve incremental hist
   assert.deepEqual(reopened.listSummaries()[0].agentTotals.QA.tokens, { count: 1, amount: 15 });
   assert.equal(reopened.listSummaries()[0].requestPreview, 'Previous request');
   assert.equal(reopened.listSummaries()[0].currentActivity, 'GitHub confirmed merge');
+});
+
+test('new model rates reconcile historical details, mission totals, and agent totals', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-pricing-'));
+  t.after(() => rm(data, { recursive: true, force: true }));
+  const usage = { prompt_tokens: 1_000_000, completion_tokens: 1_000_000 };
+  const mission = { id: 'pricing', status: 'delivered', events: [] };
+  const request = evidence => ({ role: 'QA', message: 'Model response', evidence });
+  const initial = missionStore(data);
+  try {
+    initial.append(mission, [
+      request({ model: 'unchanged', usage, cost: { amountUsd: 1 } }),
+      request({ model: 'newly-priced', usage })
+    ]);
+    assert.deepEqual(initial.listSummaries(false)[0].modelTotals.usd, { count: 1, amount: 1 });
+    assert.equal(initial.history(mission.id, 0).events[1].evidence.cost, undefined);
+  } finally { initial.close(); }
+
+  const priced = missionStore(data, modelPrices('{"newly-priced":{"input":2,"output":4}}'));
+  try {
+    const summary = priced.listSummaries(false)[0];
+    const [first, second] = priced.history(mission.id, 0).events;
+    assert.equal(first.evidence.cost.amountUsd, 1);
+    assert.equal(second.evidence.cost.amountUsd, 6);
+    assert.equal(second.evidence.cost.reconstructed, true);
+    assert.deepEqual(summary.modelTotals.usd, { count: 2, amount: 7 });
+    assert.deepEqual(summary.agentTotals.QA.usd, summary.modelTotals.usd);
+  } finally { priced.close(); }
 });
 
 test('factory startup resumes a recoverable mission and keeps a recorded policy rejection blocked', async t => {

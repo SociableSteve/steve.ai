@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { accumulateAgentTotals, accumulateModelTotals, estimateModelCost, modelPrices } from './models.js';
@@ -7,6 +8,9 @@ const quietEvents = new Set(['Model response', 'Reported delivery outcome', 'Rec
 export function isActivity(message) { return !quietEvents.has(message); }
 
 export function missionStore(data, prices = modelPrices()) {
+  const pricingSignature = createHash('sha256')
+    .update(JSON.stringify([...prices].sort(([a], [b]) => a.localeCompare(b))))
+    .digest('hex');
   const db = new DatabaseSync(join(data, 'missions.sqlite'));
   db.exec(`
     PRAGMA foreign_keys = ON;
@@ -60,7 +64,7 @@ export function missionStore(data, prices = modelPrices()) {
   }
   function save(mission) {
     const { events, ...metadata } = mission;
-    upsert.run(mission.id, JSON.stringify(metadata));
+    upsert.run(mission.id, JSON.stringify({ ...metadata, pricingSignature }));
   }
 
   // Older releases stored every event in the mission JSON. Move the complete
@@ -83,11 +87,18 @@ export function missionStore(data, prices = modelPrices()) {
         save(mission);
       });
     }
-    const missingTotals = db.prepare("SELECT id FROM mission WHERE json_type(body, '$.agentTotals') IS NULL");
-    for (const row of missingTotals.all()) {
+    // Reprice historical events without rewriting their evidence. A price-card
+    // change must be reflected in both the detailed history and the summaries.
+    const staleTotals = db.prepare(`
+      SELECT id FROM mission
+      WHERE json_extract(body, '$.pricingSignature') IS NOT ?
+         OR json_type(body, '$.modelTotals') IS NULL
+         OR json_type(body, '$.agentTotals') IS NULL
+    `);
+    for (const row of staleTotals.all(pricingSignature)) {
       const mission = parse(get.get(row.id));
       const pricedEvents = events(mission.id);
-      mission.modelTotals ??= accumulateModelTotals(undefined, pricedEvents);
+      mission.modelTotals = accumulateModelTotals(undefined, pricedEvents);
       mission.agentTotals = accumulateAgentTotals(undefined, pricedEvents);
       save(mission);
     }
@@ -122,8 +133,9 @@ export function missionStore(data, prices = modelPrices()) {
     },
     save,
     append(mission, events, conversation) {
-      mission.modelTotals = accumulateModelTotals(mission.modelTotals, events);
-      mission.agentTotals = accumulateAgentTotals(mission.agentTotals, events);
+      const pricedEvents = events.map(priced);
+      mission.modelTotals = accumulateModelTotals(mission.modelTotals, pricedEvents);
+      mission.agentTotals = accumulateAgentTotals(mission.agentTotals, pricedEvents);
       transaction(() => {
         if (conversation) saveConversation(conversation);
         save(mission);

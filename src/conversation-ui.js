@@ -221,7 +221,7 @@
     try {
       const id = originId ?? (await api('/api/conversations', {})).id;
       await api(`/api/conversations/${encodeURIComponent(id)}/messages`, { text: value });
-      drafts.delete(originId);
+      if (drafts.get(originId) === value) drafts.delete(originId);
       if (selectedId === originId) {
         if (input.value === value) input.value = '';
         if (!originId) {
