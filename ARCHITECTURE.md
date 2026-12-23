@@ -89,6 +89,8 @@ The PO owns the final delivery decision, with the runtime carrying out authorise
 
 Once required checks pass, a mission waiting on GitHub review releases its active run and keeps the published candidate and approval evidence. The runtime polls the PR after a restart and resumes GitHub verification when the review state changes or CI fails. Changed candidates or bases still require fresh verification.
 
+When a confirmed OpenAI rate limit supplies a retry time beyond the inline retry window, a delivery mission can wait in the durable queue without holding a delivery slot. The runtime resumes from preserved work at or after that time and carries forward the remaining run budget. Each mission allows at most two of these waits. Policy and unclassified rejections still require review.
+
 ## Repository guidance
 
 The runtime reads the committed root `AGENTS.md` from the mission's current base revision and supplies it to delivery agents. Tool-enabled agents consult regular, committed guidance in relevant subdirectories at that revision. Candidate changes cannot change the guidance applied to their own assessment. Repo conventions apply within the mission brief and role permissions.
