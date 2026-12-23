@@ -101,14 +101,24 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
 
   for (const conversation of store.pendingConversations()) {
     const blocked = reviewRequired(conversation.error?.failure);
-    if (!blocked && matchesTarget(conversation) && recoverOnStartup && !conversation.recoveredOnStartup &&
-        conversation.messages.at(-1)?.role === 'Human') {
+    const source = conversation.messages.at(-1);
+    const shouldRecover = !blocked && matchesTarget(conversation) && recoverOnStartup && !conversation.recoveredOnStartup &&
+      source?.role === 'Human';
+    if (shouldRecover) {
       interrupted.push(conversation);
     } else {
       conversation.status = blocked ? 'blocked' : 'interrupted';
       conversation.error ??= { message: 'The factory restarted before the Product Owner replied.' };
-      store.saveConversation(conversation);
     }
+    const replyAttemptId = conversation.activeReplyAttemptId;
+    delete conversation.activeReplyAttemptId;
+    if (replyAttemptId) {
+      store.appendConversationEvent(conversation.id, {
+        at: new Date().toISOString(), role: 'Runtime', message: 'Product Owner reply interrupted',
+        evidence: { message: 'The factory restarted before this reply attempt completed.' },
+        replyAttemptId, sourceMessageId: source?.id
+      }, conversation);
+    } else if (!shouldRecover) store.saveConversation(conversation);
   }
 
   function create() {
@@ -151,7 +161,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const timer = setTimeout(() => controller.abort(new Error('The Product Owner response reached the time limit.')), maxRunMs);
     timer.unref();
     const signal = controller.signal;
-    const replyAttemptId = randomUUID();
+    const replyAttemptId = conversation.activeReplyAttemptId;
     const sourceMessageId = conversation.messages.at(-1)?.id;
     let calls = 0;
     const messages = conversation.messages.slice(-24).map(({ role, text, missionId }) => ({ role, text, missionId }));
@@ -236,6 +246,7 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       reply = { id: randomUUID(), role: 'Product Owner', text: decision.text.trim(), at };
       const complete = { ...conversation, status: 'ready', updatedAt: at, messages: [...conversation.messages, reply] };
       delete complete.error;
+      delete complete.activeReplyAttemptId;
       if (decision.action === 'commission') commission(complete, reply, decision.brief, turnEvents);
       else if (decision.action === 'resume') resumeMission(complete, reply, decision.missionId, turnEvents);
       else store.saveConversation(complete);
@@ -249,12 +260,13 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       // A failure starting a commissioned mission can occur after the reply and
       // queued mission committed together. Leave that pair for runtime recovery.
       if (reply && store.readConversation(conversation.id)?.messages.at(-1)?.id === reply.id) return;
+      delete conversation.activeReplyAttemptId;
       if (closed && !requiresReview) {
         store.appendConversationEvent(conversation.id, {
           at: new Date().toISOString(), role: 'Runtime', message: 'Product Owner reply interrupted',
           evidence: { message: error.name === 'AbortError' && signal.aborted ? signal.reason.message : error.message, failure },
           replyAttemptId, sourceMessageId
-        });
+        }, conversation);
         return;
       }
       conversation.status = requiresReview ? 'blocked' : 'failed';
@@ -293,6 +305,7 @@ Inspect relevant files before you respond, and cite their paths and relevant che
     if (closed) throw new Error('The factory is stopping');
     conversation.status = 'working';
     conversation.updatedAt = new Date().toISOString();
+    conversation.activeReplyAttemptId = randomUUID();
     delete conversation.error;
     store.saveConversation(conversation);
     const controller = new AbortController();

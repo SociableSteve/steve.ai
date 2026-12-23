@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { accumulateAgentTotals, accumulateModelTotals, estimateModelCost, modelPrices } from './models.js';
@@ -8,6 +9,11 @@ const quietEvents = new Set(['Model response', 'Reported delivery outcome', 'Rec
 export function isActivity(message) { return !quietEvents.has(message); }
 
 export function missionStore(data, prices = modelPrices()) {
+  const directory = lstatSync(data);
+  const owner = process.getuid?.();
+  if (!directory.isDirectory() || (owner !== undefined && ((directory.mode & 0o777) !== 0o700 || directory.uid !== owner))) {
+    throw new Error('FACTORY_DATA must be a directory owned by the factory user with permissions 0700');
+  }
   const pricingSignature = createHash('sha256')
     .update(JSON.stringify([...prices].sort(([a], [b]) => a.localeCompare(b))))
     .digest('hex');
@@ -42,7 +48,7 @@ export function missionStore(data, prices = modelPrices()) {
   `);
   const allConversations = db.prepare("SELECT body FROM conversation WHERE json_extract(body, '$.status') = 'working'");
   const conversationSummaries = db.prepare(`
-    SELECT json_remove(body, '$.messages', '$.error') AS body
+    SELECT json_remove(body, '$.messages', '$.error', '$.activeReplyAttemptId') AS body
     FROM conversation ORDER BY json_extract(body, '$.updatedAt') DESC, rowid DESC
   `);
   const conversationMissions = db.prepare(`

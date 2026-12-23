@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, mkdir, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, mkdir, writeFile } from 'node:fs/promises';
 import { get } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -107,6 +107,16 @@ test('a conversation event snapshot crosses batch boundaries without including l
   } finally { store.close(); }
 });
 
+test('a factory data directory readable by other local users is rejected before SQLite opens', {
+  skip: process.getuid === undefined
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'steve-conversation-private-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  await chmod(root, 0o755);
+  assert.throws(() => missionStore(root), /FACTORY_DATA.*0700/);
+  await assert.rejects(readFile(join(root, 'missions.sqlite')), { code: 'ENOENT' });
+});
+
 async function fixture(t, agent, setupRemote) {
   const root = await mkdtemp(join(tmpdir(), 'steve-conversation-'));
   const seed = join(root, 'seed');
@@ -117,7 +127,7 @@ async function fixture(t, agent, setupRemote) {
   await writeFile(join(seed, 'README.md'), 'Filters are preserved on reopen.\n');
   await git(seed, 'add', 'README.md');
   await git(seed, 'commit', '-m', 'Baseline');
-  await mkdir(data);
+  await mkdir(data, { mode: 0o700 });
   const remote = { remote: seed, async publish() { assert.fail('The verified unchanged candidate must not be published'); } };
   await setupRemote?.(remote, seed, git);
   const options = {
@@ -607,6 +617,30 @@ test('a safely interrupted PO reply resumes once without duplicating the user me
   assert.equal(interrupted.evidence.message, 'The factory stopped.');
   assert.notEqual(retry.replyAttemptId, first.replyAttemptId);
   assert.deepEqual(factory.list(), []);
+});
+
+test('startup closes an abruptly interrupted reply attempt before starting a new one', async t => {
+  const f = await fixture(t, async (_role, _instructions, _input, { requestStarted }) => {
+    requestStarted({ model: 'fixture', turn: 1 });
+    return { action: 'reply', text: 'Recovered after interruption.' };
+  });
+  const thread = await f.create();
+  const source = { id: 'source', role: 'Human', text: 'What should the team do next?' };
+  const replyAttemptId = 'previous-attempt';
+  const store = missionStore(f.data);
+  store.appendConversationEvent(thread.id, {
+    role: 'Product Owner', message: 'Model request started', evidence: { model: 'fixture', turn: 1 },
+    replyAttemptId, sourceMessageId: source.id
+  }, { ...thread, status: 'working', activeReplyAttemptId: replyAttemptId, messages: [source] });
+  store.close();
+  const reopened = await f.restart();
+  await until(() => reopened.conversation.get(thread.id), item => item.status === 'ready');
+  const [beforeExit, interruption, resumed] = [...reopened.conversation.log(thread.id).events];
+  assert.equal(beforeExit.replyAttemptId, replyAttemptId);
+  assert.equal(interruption.replyAttemptId, replyAttemptId);
+  assert.equal(interruption.message, 'Product Owner reply interrupted');
+  assert.notEqual(resumed.replyAttemptId, replyAttemptId);
+  assert.equal(resumed.sourceMessageId, source.id);
 });
 
 test('retrying a recoverable reply keeps a single copy of the user message', async t => {
