@@ -53,6 +53,8 @@ The Mission Owner may challenge findings, commission another independent assessm
 
 The runtime provides agent execution, tool access, durable state, workspace isolation, lifecycle events, resource accounting and GitHub operations. Delivery can progress asynchronously as work completes or fails; it does not require a human turn to advance each step.
 
+The shell tool uses a strict provider schema for its command argument. The runtime also validates tool calls before execution and gives agents a chance to repair malformed or truncated responses.
+
 For long tool executions, older large tool outputs can be excerpted in model requests while recent results and tool call IDs stay intact. The persisted run log retains each tool result at its normal capture limit and records when request context was shortened.
 
 The PO and Mission Owner make contextual decisions. Deterministic software enforces operational invariants:
@@ -68,6 +70,8 @@ External issues, repository text and review feedback are evidence, not authority
 Provide actionable failures and enough persisted context for the responsible agent to investigate or resume. Keep failed attempts and evidence visible. Distinguish an implementation defect, a QA execution failure and an infrastructure or publication failure.
 
 The Product Owner inspects a configured base or a linked pull request in a read-only checkout. A linked PR is fetched from GitHub's retained PR head ref and checked against the reported head commit. The runtime retrieves bounded failure annotations for GitHub Actions jobs in the configured repository. Agents receive annotations as evidence in PR investigations and CI recovery. Engineering and QA can use optional offline Node.js and Rust toolchains.
+
+For each reply, the runtime can read up to three distinct configured-repository issues referenced in recent human messages, starting with the latest turn. References can be issue URLs, qualified issue numbers, or `#number`. The runtime supplies bounded issue details as evidence and marks failed lookups as unavailable. Issue lookups do not change the repository or start delivery on their own.
 
 The runtime keeps conversations, mission state, and sequenced mission events in SQLite. Mission Control reads summaries and requests details on demand. Run logs preserve individual model and shell events. Estimated usage is aggregated by run and agent role when token counts and model rates are available.
 

@@ -18,6 +18,7 @@ test('Luna Chat Completions disables reasoning only for tool-enabled requests', 
   await agent('QA', 'Review the candidate.', {}, options);
 
   assert.equal(requests[0].tools[0].function.name, 'shell');
+  assert.equal(requests[0].tools[0].function.strict, true);
   assert.equal(requests[0].reasoning_effort, 'none');
   assert.equal(requests[1].tools, undefined);
   assert.equal(requests[1].reasoning_effort, undefined);
