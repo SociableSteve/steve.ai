@@ -28,6 +28,8 @@ export function createFactory({ data, repository, base, agent, remote,
   const get = db.prepare('SELECT body FROM mission WHERE id = ?');
   const upsert = db.prepare('INSERT INTO mission VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET body = excluded.body');
   const list = () => all.all().map(row => JSON.parse(row.body));
+  const terminalStatuses = new Set(['blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled']);
+  const listVisible = (archived = false) => list().filter(mission => archived ? mission.archived === true : mission.archived !== true);
   const read = (id) => JSON.parse(get.get(id)?.body ?? 'null');
   const save = (mission) => upsert.run(mission.id, JSON.stringify(mission));
 
@@ -763,6 +765,17 @@ Return {action, summary}.`, {
     enqueue(mission);
     return mission.id;
   }
+  function archive(id) {
+    const mission = read(id);
+    if (!mission || !terminalStatuses.has(mission.status)) {
+      throw new Error('Only terminal missions can be archived');
+    }
+    if (mission.archived !== true) {
+      mission.archived = true;
+      save(mission);
+    }
+    return id;
+  }
   function cancel(id) {
     const mission = read(id);
     if (!mission || !['queued', 'briefing', 'inspection', 'planning', 'engineering', 'assurance', 'publication', 'ci', 'merge', 'deployment'].includes(mission.status)) {
@@ -794,5 +807,5 @@ Return {action, summary}.`, {
     enqueue(mission);
     return mission.id;
   }
-  return { list, submit, resume, cancel, close: () => { if (targetPoll) clearInterval(targetPoll); db.close(); } };
+  return { list, listVisible, archive, submit, resume, cancel, close: () => { if (targetPoll) clearInterval(targetPoll); db.close(); } };
 }

@@ -215,7 +215,7 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
   };
   let factory = createFactory(options);
   const server = web({
-    list: () => factory.list(), submit: (...args) => factory.submit(...args), resume: id => factory.resume(id), cancel: id => factory.cancel(id)
+    list: () => factory.list(), listVisible: archived => factory.listVisible(archived), archive: id => factory.archive(id), submit: (...args) => factory.submit(...args), resume: id => factory.resume(id), cancel: id => factory.cancel(id)
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   const url = `http://127.0.0.1:${server.address().port}`;
@@ -756,4 +756,23 @@ test('active target reconciliation integrates the newest tip and obtains fresh Q
   assert.equal(calls.filter(role => role === 'Engineering').length, 1);
   assert.equal(calls.filter(role => role === 'QA').length, 2);
   assert.equal(mission.assurance.candidate, mission.candidate);
+});
+
+test('archive is limited to terminal missions and preserves the complete mission record', async (t) => {
+  const f = await fixture(t);
+  const id = f.factory.submit('What does this repo do?');
+  const archiveResponse = await fetch(`${f.url}/api/missions/${encodeURIComponent(id)}/archive`, { method: 'POST' });
+  assert.equal(archiveResponse.status, 400);
+  assert.match((await archiveResponse.json()).error, /Only terminal missions/);
+  const completed = await waitFor(f.factory, id, ['answered']);
+  const before = structuredClone(completed);
+  assert.throws(() => f.factory.archive('missing'), /Only terminal missions/);
+  assert.equal(f.factory.listVisible().some(mission => mission.id === id), true);
+  f.factory.archive(id);
+  const archived = f.factory.list().find(mission => mission.id === id);
+  assert.deepEqual(Object.fromEntries(Object.entries(archived).filter(([key]) => key !== 'archived')), before);
+  assert.equal(f.factory.listVisible().some(mission => mission.id === id), false);
+  assert.equal(f.factory.listVisible(true).some(mission => mission.id === id), true);
+  const restarted = f.restart();
+  assert.deepEqual(restarted.listVisible(true).find(mission => mission.id === id), archived);
 });
