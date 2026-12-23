@@ -33,6 +33,10 @@ Engineering and QA can each test local web flows with Playwright and headless Ch
 
 The factory runs one pod at a time. The Mission Owner can commission further Engineering, request fresh independent QA on the same candidate, or seek product guidance when evidence or work is outstanding. The runtime records each decision and assessment. The Mission Owner can continue within the configured resource limits. Use **Resume mission** on a blocked or interrupted mission to continue with its preserved checkout, brief, and execution history. Resume fetches the latest target branch and preserves existing work when integrating it. Engineering reviews unfinished work and resolves any integration conflicts before QA. A resumed mission gets fresh independent QA before publication. The runtime reconciles a confirmed merge if a previous run was interrupted while reporting delivery. On restart, in-flight missions are marked interrupted. Issue intake, independent conversations and concurrent pods are subsequent increments.
 
+## Provider rejections
+
+For a rejected model call, the **Model request rejected** event records the provider request ID and code, model settings, turn number, request size, message sizes by role, and the latest tool result size. The diagnostic records byte counts without storing request text or headers. The previous successful prompt's token count is shown when available. It is distinct from the rejected request's size. Use the request ID for provider follow-up. A policy rejection remains blocked and is not replayed.
+
 ## Verify
 
 Run `npm test`. The integration tests exercise the local HTTP entry point, real Git checkouts and refs, independent QA decisions, and the publish/CI/merge interface. They include a QA rejection, a SHA-conditional merge rejection and an independently verified no-change outcome. Run `npm run test:browser` after browser installation to exercise a real browser in the Engineering and QA sandboxes.
