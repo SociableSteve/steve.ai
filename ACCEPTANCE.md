@@ -19,7 +19,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Simple feature request | The PO commissions a pod; the Mission Owner coordinates Engineering and QA; the factory accepts, opens a PR, passes CI and merges without further human instructions. |
 | Low-risk ambiguity | The PO proceeds using reasonable, recorded assumptions. |
 | Consequential ambiguity | The PO asks a focused question and continues once the decision is available. |
-| Issue-driven request | The PO reads the configured GitHub issue, derives the brief and commissions work without requiring copy/paste or specific wording. |
+| Repository-backed request | The PO can inspect current files in the configured repository and use them to clarify the request or define a brief. GitHub issue descriptions can be supplied in the conversation. |
 | Deliberately introduced defect | Independent QA detects the defect; the Mission Owner commissions remediation and reassessment before publication. |
 | QA execution or reporting failure | The pod recovers or reports a genuine blocker without misclassifying a failed assessment as an implementation defect. |
 | Repeated unsuccessful assurance | After three failed assessments of the same candidate in one run, the pod must change approach or surface the blocker. A passing assessment resets the failed count, and a revised candidate receives fresh QA. |
@@ -27,9 +27,10 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | PR, review or CI failure | The factory evaluates feedback, remediates where needed, re-verifies and resumes delivery without the human advancing the workflow. |
 | Mission revised or candidate changed | Prior evidence remains historical; the final decision relates to the actual revised brief and candidate. |
 | Parallel missions | Independent pods can progress concurrently; overlapping changes are detected or reconciled without lost work or unsafe publication. |
-| Conversation independence | Another conversation can inspect or resume a mission; multiple missions can originate in one conversation. |
+| Conversation independence | Independent histories can progress concurrently. A conversation can commission multiple linked missions, and the PO can inspect their pull requests without starting another mission. |
+| Pull request follow-up | The PO verifies the linked PR head against GitHub, including after the source branch is deleted, and uses available failed-check annotations to explain CI failures. |
 | Untrusted issue or review text | Relevant evidence can inform work, but cannot grant new access, evade isolation or override configured authority and delivery policies. |
-| Deployment | If existing CI/CD deploys the delivered change, the factory observes and accurately reports the outcome; failure is investigated within delegated authority. |
+| Deployment | The factory reports merge separately from the status of a configured GitHub deployment. It identifies failed and unconfirmed deployments. |
 
 ## Implementation progression
 
