@@ -124,6 +124,30 @@ test('a Product Owner inspects a linked pull request with a deleted head branch 
   assert.equal(reply.messages.at(-1).text, 'The workflow differs on the mission branch.');
 });
 
+test('the Product Owner reads configured-repo issue references as conversation evidence', async t => {
+  const lookups = [];
+  const issue = { number: 34, title: 'Update filters', url: 'https://github.com/example/workspace/issues/34' };
+  const f = await fixture(t, async (_role, _instructions, input, { beforeModel }) => {
+    beforeModel();
+    assert.deepEqual(input.issues, [issue, { number: 51, unavailable: true }]);
+    return { action: 'reply', text: `Issue #34 is titled "${input.issues[0].title}".` };
+  }, async remote => {
+    remote.issue = async (number, { signal }) => {
+      signal.throwIfAborted();
+      lookups.push(number);
+      if (number === 34) return issue;
+      throw new Error('Issue unavailable');
+    };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, `What is ${issue.url} about? I also mentioned #34, #51 and https://github.com/other/repo/issues/14.`);
+  const reply = await until(() => f.detail(thread.id), item => item.status !== 'working');
+  assert.equal(reply.status, 'ready', reply.error?.message);
+  assert.match(reply.messages.at(-1).text, /Update filters/);
+  assert.deepEqual(lookups, [34, 51]);
+  assert.deepEqual(f.factory.list(), []);
+});
+
 test('independent PO conversations retain context, and only an explicit commission starts delivery', async t => {
   let releaseFirst;
   const firstReply = new Promise(resolve => { releaseFirst = resolve; });

@@ -19,7 +19,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Simple feature request | The PO commissions a pod; the Mission Owner coordinates Engineering and QA; the factory accepts, opens a PR, passes CI and merges without further human instructions. |
 | Low-risk ambiguity | The PO proceeds using reasonable, recorded assumptions. |
 | Consequential ambiguity | The PO asks a focused question and continues once the decision is available. |
-| Repository-backed request | The PO can inspect current files in the configured repository and use them to clarify the request or define a brief. GitHub issue descriptions can be supplied in the conversation. |
+| Repository-backed request | The PO can inspect current files in the configured repository and use them to clarify the request or define a brief. For configured-repository issue references in the conversation, it can read the issue description and status without requiring copy and paste. A reference alone does not start delivery. |
 | Deliberately introduced defect | Independent QA detects the defect; the Mission Owner commissions remediation and reassessment before publication. |
 | QA execution or reporting failure | The pod recovers or reports a genuine blocker without misclassifying a failed assessment as an implementation defect. |
 | Engineering or runtime interruption | Useful work, mission identity and history survive; responsible agents investigate and resume or explain why recovery cannot continue. |
