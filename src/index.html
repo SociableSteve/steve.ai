@@ -157,7 +157,8 @@
           }
         });
       }
-    } else if (mission.status !== 'clarification') {
+    } else if (mission.status !== 'clarification' &&
+        !['queued', 'briefing', 'inspection', 'planning', 'engineering', 'assurance', 'publication', 'ci', 'merge', 'deployment'].includes(mission.status)) {
       view.replies.replaceChildren();
     }
     for (const event of mission.events.slice(view.eventsShown)) {
