@@ -7,6 +7,10 @@ const unsuccessful = new Set(['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACT
 const failure = (kind, message, evidence = {}) => Object.assign(new Error(message), { failure: { kind, ...evidence } });
 const transientRead = error => /HTTP 50[0234]\b|connection reset|TLS handshake timeout|i\/o timeout|temporary failure/i
   .test(error.message);
+const describeChecks = rollup => (rollup ?? []).map(check => ({
+  name: check.name ?? check.context, state: check.conclusion || check.state || check.status,
+  url: check.detailsUrl ?? check.targetUrl
+}));
 
 export function github({ repository, base, checks, deploymentEnvironment, assuranceWorkflow,
   pollMs = 10_000, waitMs = 20 * 60_000, execute = run }) {
@@ -26,6 +30,30 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
   const view = (number, { signal } = {}) => read(() => pr('view', [
     String(number), '--json', 'number,url,headRefOid,headRefName,baseRefName,state,isCrossRepository,mergeCommit,reviewDecision,statusCheckRollup'
   ], signal), signal);
+  async function addAnnotations(check, signal) {
+    const url = URL.canParse(check.url) && new URL(check.url);
+    const parts = url?.pathname?.split('/');
+    if (url?.origin !== 'https://github.com' ||
+        parts?.slice(1, 3).join('/').toLowerCase() !== repository.toLowerCase() ||
+        parts.slice(3, 5).join('/') !== 'actions/runs' ||
+        parts.length !== 8 || parts[6] !== 'job' || !/^\d+$/.test(parts[7])) return check;
+    try {
+      const response = await api(`check-runs/${parts[7]}/annotations?per_page=10`, signal);
+      const annotations = JSON.parse(response).filter(item => item.annotation_level === 'failure' &&
+        typeof item.message === 'string').slice(0, 3).map(item => ({
+        path: typeof item.path === 'string' ? item.path.slice(0, 200) : undefined,
+        line: item.start_line,
+        message: item.message.slice(0, 500)
+      }));
+      return annotations.length ? { ...check, annotations } : check;
+    } catch {
+      signal?.throwIfAborted();
+      return check;
+    }
+  }
+  const failedCheckDetails = (rollup, { signal } = {}) => Promise.all(
+    describeChecks(rollup).filter(check => unsuccessful.has(check.state)).slice(0, 4).map(check => addAnnotations(check, signal))
+  );
 
   async function assuranceRun(candidate, key, signal) {
     const query = new URLSearchParams({ check_name: assuranceCheck, filter: 'all', per_page: '100' });
@@ -50,6 +78,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     remote: `https://github.com/${repository}.git`,
     ...(assuranceWorkflow && { publishAssurance }),
     lookup: view,
+    failedCheckDetails,
     async publish({ branch, candidate, brief, id }, { signal } = {}) {
       const existing = await read(() => pr('list', [
         '--head', branch, '--base', base, '--state', 'all', '--json', 'number'
@@ -79,10 +108,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           throw failure('github-review-changes', 'PR review requests changes', { url: current.url });
         }
         reviewRequired = current.reviewDecision === 'REVIEW_REQUIRED';
-        rollup = (current.statusCheckRollup ?? []).map(check => ({
-          name: check.name ?? check.context, state: check.conclusion || check.state || check.status,
-          url: check.detailsUrl ?? check.targetUrl
-        }));
+        rollup = describeChecks(current.statusCheckRollup);
         // The rollup has no external_id. Read the actual check run before
         // accepting the assurance status for this particular approval.
         if (assuranceKey) {
@@ -92,7 +118,8 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         }
         const failed = rollup.filter(check => unsuccessful.has(check.state));
         if (failed.length) {
-          throw failure('github-ci-failed', `CI failed: ${failed.map(check => check.name).join(', ')}`, { checks: failed });
+          const checks = await Promise.all(failed.slice(0, 4).map(check => addAnnotations(check, signal)));
+          throw failure('github-ci-failed', `CI failed: ${failed.map(check => check.name).join(', ')}`, { checks });
         }
         missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
         if (!missing.length && rollup.every(check => successful.has(check.state))) {

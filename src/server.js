@@ -199,8 +199,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   if (rustToolchain && !['cargo', 'rustc'].every(tool => existsSync(resolve(rustToolchain, 'bin', tool)))) {
     throw new Error('FACTORY_RUST_TOOLCHAIN must point to an installed toolchain with Cargo and rustc');
   }
+  const nodeToolchain = env.FACTORY_NODE_TOOLCHAIN ? resolve(env.FACTORY_NODE_TOOLCHAIN) : undefined;
+  if (nodeToolchain && !['node', 'npm'].every(tool => existsSync(resolve(nodeToolchain, 'bin', tool)))) {
+    throw new Error('FACTORY_NODE_TOOLCHAIN must point to an installed Node.js distribution with Node and npm');
+  }
   const agent = createAgents({
-    apiKey: env.OPENAI_API_KEY, model, models, escalationModels, prices, maxTurns, maxCompletionTokens, rustToolchain, retryTransient: true
+    apiKey: env.OPENAI_API_KEY, model, models, escalationModels, prices, maxTurns, maxCompletionTokens,
+    rustToolchain, nodeToolchain, retryTransient: true
   });
   const remote = github({ repository, base, checks, assuranceWorkflow, deploymentEnvironment: env.FACTORY_DEPLOYMENT_ENVIRONMENT });
   const factory = createFactory({

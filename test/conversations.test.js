@@ -28,7 +28,7 @@ const brief = {
   constraints: [], assumptions: []
 };
 
-async function fixture(t, agent) {
+async function fixture(t, agent, setupRemote) {
   const root = await mkdtemp(join(tmpdir(), 'steve-conversation-'));
   const seed = join(root, 'seed');
   const data = join(root, 'factory');
@@ -39,9 +39,11 @@ async function fixture(t, agent) {
   await git(seed, 'add', 'README.md');
   await git(seed, 'commit', '-m', 'Baseline');
   await mkdir(data);
+  const remote = { remote: seed, async publish() { assert.fail('The verified unchanged candidate must not be published'); } };
+  await setupRemote?.(remote, seed, git);
   const options = {
     data, repository: 'example/workspace', base: 'main', maxRunMs: 5000, agent,
-    remote: { remote: seed, async publish() { assert.fail('The verified unchanged candidate must not be published'); } }
+    remote
   };
   let factory = createFactory(options);
   const server = web(factory).listen(0, '127.0.0.1');
@@ -74,6 +76,53 @@ async function fixture(t, agent) {
     }
   };
 }
+
+test('a Product Owner inspects a linked pull request with a deleted head branch and its failed checks', async t => {
+  const id = 'linked-mission';
+  const branch = 'factory/linked-mission';
+  const url = 'https://github.com/example/workspace/pull/9';
+  const failedChecks = [{ name: 'report-ci', annotations: [{ message: 'Unable to resolve action' }] }];
+  let pull;
+  const f = await fixture(t, async (_role, _instructions, input, { directory, readOnly }) => {
+    assert.deepEqual(input.missions[0].pr, { number: 9, url });
+    if (!directory) return { action: 'inspect', missionId: id };
+    assert.equal(readOnly, true);
+    assert.equal(input.inspection.branch, branch);
+    assert.equal(input.inspection.commit, pull.headRefOid);
+    assert.deepEqual(input.inspection.failedChecks, failedChecks);
+    const evidence = await readFile(join(directory, 'README.md'), 'utf8');
+    return { action: 'reply', text: evidence.trim() };
+  }, async (remote, seed, git) => {
+    await git(seed, 'switch', '-c', branch);
+    await writeFile(join(seed, 'README.md'), 'The workflow differs on the mission branch.\n');
+    await git(seed, 'commit', '-am', 'Change README on mission branch');
+    pull = {
+      number: 9, url, headRefName: branch, baseRefName: 'main', state: 'CLOSED', isCrossRepository: false,
+      headRefOid: await git(seed, 'rev-parse', 'HEAD'), statusCheckRollup: ['rollup']
+    };
+    await git(seed, 'update-ref', 'refs/pull/9/head', pull.headRefOid);
+    await git(seed, 'switch', 'main');
+    await git(seed, 'branch', '-D', branch);
+    remote.lookup = async number => {
+      assert.equal(number, 9);
+      return pull;
+    };
+    remote.failedCheckDetails = async rollup => {
+      assert.deepEqual(rollup, ['rollup']);
+      return failedChecks;
+    };
+  });
+  const thread = await f.create();
+  const store = missionStore(f.data);
+  store.save({
+    id, conversationId: thread.id, branch, target: thread.target, brief, status: 'blocked', pr: { number: 9, url }
+  });
+  store.close();
+  await f.send(thread.id, 'Why did CI fail on the pull request?');
+  const reply = await until(() => f.detail(thread.id), item => item.status !== 'working');
+  assert.equal(reply.status, 'ready', reply.error?.message);
+  assert.equal(reply.messages.at(-1).text, 'The workflow differs on the mission branch.');
+});
 
 test('independent PO conversations retain context, and only an explicit commission starts delivery', async t => {
   let releaseFirst;

@@ -42,6 +42,13 @@ export function createFactory({ data, repository, base, agent, remote,
   }
   mkdirSync(data, { recursive: true, mode: 0o700 });
   const store = missionStore(data, prices);
+  async function lookupMissionPull(mission, signal) {
+    const pull = await remote.lookup(mission.pr.number, { signal });
+    if (pull.headRefName !== mission.branch || pull.baseRefName !== base || pull.isCrossRepository) {
+      throw new Error('Pull request branches do not match the linked mission');
+    }
+    return pull;
+  }
   const roleModel = role => models[role] || model;
   const alternatives = new Set(escalationModels);
   const modelPolicy = { defaults: { Engineering: roleModel('Engineering'), QA: roleModel('QA') }, alternatives: [...alternatives] };
@@ -415,6 +422,7 @@ Choose "ready" only when the brief is satisfied and the current candidate has a 
 independent assessment. Choose "blocked" when no useful action remains within delegated authority.
 On resume, use the preserved work and blocker to choose the next useful action. An unfinished checkout or
 target integration conflict must be reviewed by Engineering before it can become a candidate.
+If current CI evidence identifies a defect in the candidate, commission Engineering to address it.
 Return {action, summary} with the reason and concrete guidance for any follow-up.
 ${modelGuidance}
 For an engineering or assurance action, you may optionally include {model, modelReason}.`, {
@@ -488,6 +496,22 @@ For an engineering or assurance action, you may optionally include {model, model
         }
         if (!deferTargetReconciliation) {
           recovery = { previousBlocker, candidate, unfinished, target: targetTip, conflicts };
+          if (!autonomousRecovery && !mission.recoveredOnStartup && !unfinished && mission.pr?.number &&
+              remote.failedCheckDetails) {
+            try {
+              const pull = await lookupMissionPull(mission, signal);
+              if (pull.headRefOid === candidate) {
+                const checks = await remote.failedCheckDetails(pull.statusCheckRollup, { signal });
+                if (checks.length) {
+                  recovery.failedChecks = checks;
+                  record(mission, 'Runtime', 'Collected failed GitHub check evidence for the preserved candidate', { checks });
+                }
+              }
+            } catch {
+              signal.throwIfAborted();
+              record(mission, 'Runtime', 'Could not refresh GitHub check evidence for the preserved candidate');
+            }
+          }
           reusePublishedCandidate = mission.recoveredOnStartup === true && !autonomousRecovery &&
             previousBlocker?.during === 'ci' && Boolean(mission.pr?.number) && !unfinished &&
             baseBeforeIntegration === currentBase() && targetTip === currentBase() && evidenceApplies();
@@ -834,6 +858,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             const investigation = await ask('Mission Owner', `Decide whether and how to recover from this structured failure.
 Use prior findings and completed work. Choose "retry" if repeating the failed operation is justified,
 "engineering" to continue implementation, "assurance" for independent assessment, or "blocked" if no viable path remains.
+Use GitHub check annotations as evidence. A CI failure caused by a committed workflow or code defect needs Engineering.
 Provider policy rejections must be surfaced for review, never retried or routed around.
 Return {action, summary}.
 ${modelGuidance}
@@ -1053,13 +1078,30 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
   const conversation = conversations({
     store, agent, repository, base, maxModelCalls, maxRunMs, recoverOnStartup,
     listMissions: store.conversationMissions,
-    async inspect(signal, callback) {
+    async inspect(signal, mission, callback) {
       const directory = await mkdtemp(join(data, 'conversation-inspection-'));
       const workspace = join(directory, 'repository');
       try {
+        const pull = mission && await lookupMissionPull(mission, signal);
+        const branch = pull?.headRefName ?? base;
         await cloneBranch(signal, directory, workspace, remote.remote, base);
+        if (pull) {
+          const number = mission.pr.number;
+          if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid linked pull request number');
+          await runGit(signal, workspace, 'fetch', '--no-tags', '--', remote.remote, `refs/pull/${number}/head`);
+          await runGit(signal, workspace, 'checkout', '--detach', 'FETCH_HEAD');
+        }
         await runGit(signal, workspace, 'remote', 'remove', 'origin');
-        return await callback(workspace);
+        const commit = await runGit(signal, workspace, 'rev-parse', 'HEAD');
+        if (pull && pull.headRefOid !== commit) {
+          throw new Error('The pull request changed during inspection. Retry to inspect its current revision.');
+        }
+        const inspection = { branch, commit };
+        if (pull) {
+          inspection.pr = { number: pull.number, url: pull.url, state: pull.state };
+          inspection.failedChecks = await remote.failedCheckDetails?.(pull.statusCheckRollup, { signal });
+        }
+        return await callback(workspace, inspection);
       } finally { await rm(directory, { force: true, recursive: true }); }
     },
     commission(thread, reply, brief, turnEvents) {

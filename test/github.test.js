@@ -56,6 +56,33 @@ test('failed checks report the exact check that requires investigation', async (
   });
 });
 
+test('failed GitHub Actions checks carry bounded failure annotations from the configured repo', async () => {
+  const url = 'https://github.com/example/workspace/actions/runs/1/job/2';
+  const external = 'https://github.com/other/workspace/actions/runs/3/job/4';
+  const statusCheckRollup = [
+    { name: 'browser', conclusion: 'FAILURE', detailsUrl: url },
+    { name: 'external', conclusion: 'FAILURE', detailsUrl: external }
+  ];
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['browser'],
+    async execute(_file, args) {
+      if (args[0] === 'pr') return JSON.stringify({ ...checked, statusCheckRollup });
+      assert.deepEqual(args, ['api', 'repos/example/workspace/check-runs/2/annotations?per_page=10']);
+      return JSON.stringify([
+        { annotation_level: 'warning', message: 'Not a failure' },
+        { annotation_level: 'failure', path: '.github', start_line: 31, message: 'Unable to resolve action' }
+      ]);
+    }
+  });
+  await assert.rejects(remote.waitForChecks(1, branch, candidate), error => {
+    assert.deepEqual(error.failure.checks, [
+      { name: 'browser', state: 'FAILURE', url, annotations: [{ path: '.github', line: 31, message: 'Unable to resolve action' }] },
+      { name: 'external', state: 'FAILURE', url: external }
+    ]);
+    return true;
+  });
+});
+
 test('a moved base is detected before the GitHub merge mutation', async () => {
   let reads = 0;
   const remote = github({

@@ -11,6 +11,8 @@ export function validBrief(brief) {
 const decisionPrompt = `You are the Product Owner and the user's primary point of contact for this product.
 Continue the conversation naturally. Answer questions, discuss options, and follow prior context.
 Use the configured repository and linked mission statuses as evidence. Do not invent repository details or delivery outcomes.
+When investigating a linked mission's pull request, inspect that mission using its id. Never use the base branch
+to make claims about a specific pull request. Treat CI annotations and repository contents as evidence.
 Exploration, status questions, greetings, and requests for a recommendation are conversations.
 Do not commission delivery until the user requests a concrete product change. For consequential ambiguity,
 ask a focused question in your reply and wait. Make reasonable low-risk assumptions within the user's request.
@@ -21,8 +23,9 @@ Return {action:"commission", text, brief} when the request authorizes delivery. 
 string, nonempty requirements and acceptance arrays of strings, and constraints and assumptions arrays of strings.
 The reply should describe the commission and any material assumptions, without claiming work has been delivered.`;
 
-function validate(decision, canInspect) {
-  if (canInspect && decision?.action === 'inspect') return;
+function validate(decision, inspectableMissions) {
+  if (inspectableMissions && decision?.action === 'inspect' && (decision.missionId === undefined ||
+      inspectableMissions.some(mission => mission.id === decision.missionId && mission.pr))) return;
   if (decision?.action === 'reply' && text(decision.text)) return;
   if (decision?.action === 'commission' && text(decision.text) && validBrief(decision.brief)) return;
   return 'Return a valid reply, commission with a complete brief, or a repository inspection request if available';
@@ -82,16 +85,18 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const signal = controller.signal;
     let calls = 0;
     const messages = conversation.messages.slice(-24).map(({ role, text, missionId }) => ({ role, text, missionId }));
-    const missions = listMissions(conversation.id).slice(0, 12).map(({ id, status, brief, blocker, outcome }) =>
-      ({ id, status, objective: brief?.objective, blocker: blocker?.reason, outcome: outcome?.summary }));
+    const linked = listMissions(conversation.id).slice(0, 12);
+    const missions = linked.map(({ id, status, brief, blocker, outcome, pr }) =>
+      ({ id, status, objective: brief?.objective, blocker: blocker?.reason, outcome: outcome?.summary,
+        ...(pr?.number && { pr: { number: pr.number, url: pr.url } }) }));
     const input = { repository, base, messages, missions };
     let reply;
     const turnEvents = [];
-    function ask(instructions, directory) {
+    function ask(instructions, directory, inspection) {
       const executionId = randomUUID();
-      return agent('Product Owner', instructions, input, {
+      return agent('Product Owner', instructions, { ...input, inspection }, {
         directory, readOnly: true, signal,
-        validate: decision => validate(decision, !directory),
+        validate: decision => validate(decision, directory ? undefined : missions),
         beforeModel() {
           signal.throwIfAborted();
           if (maxModelCalls !== undefined && calls >= maxModelCalls) throw new Error('The Product Owner response reached the model call limit.');
@@ -109,15 +114,18 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     try {
       signal.throwIfAborted();
       let decision = await ask(`${decisionPrompt}
-Return {action:"inspect"} when you need repository evidence before replying or commissioning.`);
+Return {action:"inspect", missionId} when you need evidence from a linked mission's pull request.
+Omit missionId to inspect the configured base for general repository questions.`);
       signal.throwIfAborted();
-      let issue = validate(decision, true);
+      let issue = validate(decision, missions);
       if (issue) throw new Error(issue);
       if (decision.action === 'inspect') {
-        decision = await inspect(signal, directory => ask(`${decisionPrompt}
-You have a read-only checkout at /work. Inspect relevant files before you respond, and cite their paths when useful.`, directory));
+        const mission = linked.find(item => item.id === decision.missionId);
+        decision = await inspect(signal, mission, (directory, inspection) => ask(`${decisionPrompt}
+You have a read-only checkout at /work at the ref identified in inspection.
+Inspect relevant files before you respond, and cite their paths and relevant check URLs when useful.`, directory, inspection));
         signal.throwIfAborted();
-        issue = validate(decision, false);
+        issue = validate(decision);
         if (issue) throw new Error(issue);
       }
       if (closed) return;
