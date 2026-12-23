@@ -858,11 +858,14 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
       if (mission.reviewRemediation && !reusePublishedCandidate) {
         const { originalCandidate, feedback } = mission.reviewRemediation;
         if (mission.candidate === originalCandidate || !mission.assurance.reviewAddressed) {
+          if (mission.candidate === originalCandidate && !await refreshReview(originalCandidate, feedback)) {
+            return await recheckReview(originalCandidate);
+          }
           throw Object.assign(new Error('The verified candidate does not address the outstanding GitHub review'), {
             failure: { kind: 'github-review-remediation-no-progress', url: mission.pr?.url, ...feedback }
           });
         }
-        if (feedback.metadataIncomplete || !feedback.revisions?.length) {
+        if (feedback.metadataIncomplete || feedback.feedbackTruncated || !feedback.revisions?.length) {
           throw Object.assign(new Error('Could not verify the complete set of blocking GitHub review notes'), {
             failure: { kind: 'github-review-feedback-unavailable', url: mission.pr?.url, ...feedback }
           });
@@ -1152,9 +1155,15 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         mission = waitingMission(snapshot);
         if (!mission) continue;
         const known = mission.addressedReview?.revisions ?? [];
-        if (feedback.feedbackUnavailable || (feedback.metadataIncomplete &&
-            !feedback.revisions?.some(revision => !known.includes(revision)))) {
+        if (feedback.feedbackUnavailable) {
           flagReviewLookup(snapshot, 'Review details could not be read');
+          continue;
+        }
+        if (feedback.metadataIncomplete && !feedback.revisions?.some(revision => !known.includes(revision))) {
+          delete mission.reviewWait;
+          const reason = 'The complete GitHub review could not be verified within the scan limit.';
+          mission.blocker = { during: 'ci', reason, failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url } };
+          phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
           continue;
         }
         stillWaiting = matchesReviewRevisions(known, feedback);

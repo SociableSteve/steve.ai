@@ -217,10 +217,17 @@ test('the final review read drops resolved threads and tracks comment revisions 
     id: 't' + index, path: 'source.js', line: index + 1,
     comments: { nodes: [{ id: 'c' + index, lastEditedAt: '2026-12-23T12:00:00Z', author: { login: 'reviewer' } }] }
   }));
+  threads[8].comments.pageInfo = { hasNextPage: true, endCursor: 'thread-page' };
   let bodyReads = 0;
+  let editPrior = false;
   const remote = github({
     repository: 'example/workspace', base: 'main', checks: ['test'], waitMs: 500,
     async execute(_file, args) {
+      if (args.includes('id=t8')) return JSON.stringify({ data: { node: {
+        comments: { pageInfo: { hasNextPage: false }, nodes: [{
+          id: 'next-page', lastEditedAt: '2026-12-23T12:00:00Z', author: { login: 'reviewer' }
+        }] }
+      } } });
       const ids = args.filter(arg => arg.startsWith('ids[]=')).map(arg => arg.slice(6));
       if (!ids.length) return JSON.stringify({ data: { repository: { pullRequest: {
         ...pullRequest, reviewThreads: { nodes: threads, pageInfo: { hasNextPage: false } }
@@ -229,7 +236,12 @@ test('the final review read drops resolved threads and tracks comment revisions 
       return JSON.stringify({ data: {
         repository: { pullRequest },
         nodes: ids.map(id => id.startsWith('t') ? { id, isResolved: id === 't0' && bodyReads > 1 } :
-          { id, body: 'a'.repeat(1500), ...(id.startsWith('c') && { lastEditedAt: '2026-12-23T12:00:00Z' }) })
+          { id, body: 'a'.repeat(1500), ...(id.startsWith('c') && { lastEditedAt: '2026-12-23T12:00:00Z' }) }),
+        verified: args.filter(arg => arg.startsWith('verify[]=')).map(arg => arg.slice(9)).map(id => ({
+          id, ...(id.startsWith('c') && {
+            lastEditedAt: editPrior && id === 'c1' ? '2026-12-23T12:02:00Z' : '2026-12-23T12:00:00Z'
+          })
+        }))
       } });
     }
   });
@@ -239,11 +251,14 @@ test('the final review read drops resolved threads and tracks comment revisions 
   assert.equal(feedback.feedbackTruncated, true);
   assert.equal(feedback.metadataIncomplete, false);
   assert.ok(feedback.revisions.includes('c8:2026-12-23T12:00:00Z'));
+  assert.ok(feedback.revisions.includes('next-page:2026-12-23T12:00:00Z'));
   assert.equal(matchesReviewRevisions(feedback.revisions, feedback), true);
   assert.equal(matchesReviewRevisions(feedback.revisions, { ...feedback, revisions: [
     ...feedback.revisions, 'c8:2026-12-23T12:05:00Z'
   ] }), false);
   assert.equal(matchesReviewRevisions(feedback.revisions, { ...feedback, metadataIncomplete: true }), false);
+  editPrior = true;
+  assert.deepEqual(await remote.refreshReviewFeedback(1, branch, candidate), { changed: true });
 });
 
 test('addressed review cannot bypass CI and a CI failure carries current review evidence', async () => {
