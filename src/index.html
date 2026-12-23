@@ -136,6 +136,27 @@
     const maxLength = 88;
     return concise.length > maxLength ? concise.slice(0, maxLength - 1).trimEnd() + '…' : concise;
   }
+  async function loadDetails(id, view) {
+    if (view.detailPromise || view.detailLoaded) return;
+    view.detailError = null;
+    view.detailPromise = (async () => {
+      try {
+        const response = await fetch(`/api/missions/${encodeURIComponent(id)}/details`);
+        const value = await response.json();
+        if (!response.ok) throw new Error(value.error ?? 'Could not load mission details');
+        if (value.id !== id || !Array.isArray(value.events)) throw new Error('Invalid mission details response');
+        view.detail = value;
+        view.detailLoaded = true;
+        view.events.replaceChildren();
+        view.eventsShown = 0;
+        if (articles.get(id) === view) render(view.mission);
+      } catch (failure) {
+        view.detailError = failure.message;
+        if (view.details.open) add(view.resources, 'p', 'Could not load mission history: ' + failure.message);
+      } finally { view.detailPromise = null; }
+    })();
+    return view.detailPromise;
+  }
   function render(mission) {
     const existing = articles.get(mission.id);
     if (existing && existing.archived !== (mission.archived === true)) {
@@ -156,11 +177,11 @@
       missionBrief.className = 'mission-brief';
       const actions = add(article, 'div');
       view = {
-        article, archived: mission.archived === true, actions,
+        article, archived: mission.archived === true, actions, mission,
         title: add(header, 'h3'), status: add(header, 'p'), outcome: add(header, 'p'),
         activity: add(summary, 'p'), progress: add(summary, 'p'), issues: add(summary, 'p'),
         details, originalRequest, missionBrief, answer: add(details, 'p'), link: add(details, 'a'), resources: add(details, 'section'), replies: add(details, 'div'),
-        events: add(details, 'ol'), eventsShown: 0
+        events: add(details, 'ol'), eventsShown: 0, loadedDetailId: null, detailPromise: null, detailError: null, detailLoaded: false
       };
       article.id = `mission-${mission.id}`;
       missions.prepend(article);
@@ -168,7 +189,9 @@
       view.answer.className = 'answer';
       view.answer.setAttribute('aria-live', 'polite');
       articles.set(mission.id, view);
+      details.addEventListener('toggle', () => { if (details.open) loadDetails(mission.id, view); });
     }
+    view.mission = mission;
     view.actions.replaceChildren();
     if (showingArchived) {
       add(view.actions, 'p', 'Archived mission');
@@ -195,10 +218,10 @@
     }
     view.status.textContent = [mission.status,
       mission.deployment ? 'Deployment ' + mission.deployment.state : ''].filter(Boolean).join(' · ');
-    const events = mission.events ?? [];
+    const events = view.detail?.events ?? [];
     const latestEvent = events.findLast(event => activityMessages.has(event.message)) ?? events.findLast(event =>
       !['Model response', 'Reported delivery outcome', 'Recorded product guidance'].includes(event.message));
-    view.activity.textContent = 'Current activity: ' + (latestEvent?.message ?? mission.status ?? 'Unavailable');
+    view.activity.textContent = 'Current activity: ' + (mission.currentActivity ?? latestEvent?.message ?? mission.status ?? 'Unavailable');
     const progressByStatus = {
       queued: 'Queued', briefing: 'Briefing', inspection: 'Inspecting repository', planning: 'Planning',
       engineering: 'Implementation in progress', implementation: 'Implementation in progress',
@@ -244,7 +267,12 @@
       view.details.open = !terminalStatuses.has(mission.status);
       view.details.dataset.initialized = 'true';
     }
-    renderResources(view.resources, events);
+    if (!view.detailLoaded) {
+      view.resources.replaceChildren();
+      view.events.replaceChildren();
+      if (view.detailError) add(view.resources, 'p', 'Could not load mission history: ' + view.detailError);
+      else if (view.details.open && !view.detailPromise && !view.detailRequested) { view.detailRequested = true; loadDetails(mission.id, view); }
+    } else renderResources(view.resources, events);
     if (view.answer.textContent !== (mission.answer ?? '')) view.answer.textContent = mission.answer ?? '';
     view.answer.hidden = !mission.answer;
     if (mission.pr?.url?.startsWith('https://github.com/')) {
@@ -415,12 +443,9 @@
         card.className = 'pod-card';
         add(card, 'h4', mission.brief.objective);
         add(card, 'p', 'Status: ' + mission.status);
-        const events = mission.events ?? [];
-        const latestActivity = events.findLast(event => activityMessages.has(event.message)) ??
-          events.findLast(event => event.role === 'Runtime' && event.message) ??
-          events.findLast(event => event.executionId && event.message && event.message !== 'Model response');
-        add(card, 'p', 'Current activity: ' + (latestActivity?.message ?? 'Unavailable'));
-        const unresolved = unresolvedFindings(events, mission.assurance);
+        const latestActivity = mission.currentActivity;
+        add(card, 'p', 'Current activity: ' + (latestActivity ?? mission.status ?? 'Unavailable'));
+        const unresolved = normalizedFindings(mission.assurance?.findings);
         add(card, 'p', 'Unresolved QA findings: ' + (unresolved.length ? unresolved.join('; ') :
           mission.assurance?.passed === false ? 'Unreported' : 'None reported'));
         const issues = [];
@@ -430,8 +455,7 @@
         }
         if (mission.status === 'clarification') issues.push('Awaiting clarification');
         if (mission.targetCheckBlocked) {
-          const check = events.findLast(event => event.message === 'Target advance check failed');
-          const reason = mission.targetCheckBlocker?.reason ?? mission.targetCheckFailure?.reason ?? check?.evidence?.reason;
+          const reason = mission.targetCheckBlocker?.reason ?? mission.targetCheckFailure?.reason;
           issues.push(reason ? `Target branch check is blocked: ${reason}` : 'Target branch check is blocked');
         }
         if (mission.deployment?.state === 'failed') issues.push('Deployment failed');

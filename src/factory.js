@@ -32,8 +32,9 @@ export function createFactory({ data, repository, base, agent, remote,
   const terminalStatuses = new Set(['blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled']);
   const listVisible = (archived = false) => list().filter(mission => archived ? mission.archived === true : mission.archived !== true);
   const summary = mission => {
-    const { events, ...fields } = mission;
-    return fields;
+    const { events, implementation, executionHistory, resourceUsage, modelUsage, ...fields } = mission;
+    const activity = events?.findLast(event => event.message && !['Model response', 'Reported delivery outcome', 'Recorded product guidance'].includes(event.message));
+    return { ...fields, ...(activity && { currentActivity: activity.message }) };
   };
   const listSummaries = (archived = false) => listVisible(archived).map(summary);
   const detail = id => read(id);
@@ -41,6 +42,7 @@ export function createFactory({ data, repository, base, agent, remote,
   const save = (mission) => upsert.run(mission.id, JSON.stringify(mission));
 
   function record(mission, role, message, evidence, executionId) {
+    mission.currentActivity = message;
     mission.events.push({ at: new Date().toISOString(), role, message, evidence, ...(executionId && { executionId }) });
     save(mission);
   }

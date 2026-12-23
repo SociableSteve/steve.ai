@@ -841,6 +841,8 @@ test('mission listing exposes compact summaries and scoped detail API retains ev
   const summaries = await summaryResponse.json();
   assert.ok(summaries.some(item => item.id === id && item.status));
   assert.equal(summaries.some(item => Object.hasOwn(item, 'events')), false);
+  assert.equal(summaries.some(item => Object.hasOwn(item, 'resourceUsage') || Object.hasOwn(item, 'modelUsage')), false);
+  assert.ok(summaries.find(item => item.id === id).currentActivity);
   const detailResponse = await fetch(`${url}/api/missions/${encodeURIComponent(id)}/details`);
   assert.equal(detailResponse.status, 200);
   const detail = await detailResponse.json();
@@ -848,4 +850,8 @@ test('mission listing exposes compact summaries and scoped detail API retains ev
   assert.ok(Array.isArray(detail.events));
   assert.ok(detail.events.some(event => event.evidence));
   assert.equal((await fetch(`${url}/api/missions/missing/details`)).status, 404);
+  const archived = await fetch(`${url}/api/missions?archived=true`);
+  assert.equal(archived.status, 200);
+  assert.equal((await archived.json()).some(item => item.id === id), false);
+  assert.equal((await fetch(`${url}/api/missions/${encodeURIComponent(id)}/details`, { method: 'POST' })).status, 405);
 });

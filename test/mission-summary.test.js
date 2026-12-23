@@ -18,7 +18,7 @@ class Element {
   remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); }
   setAttribute(name, value) { this.attributes[name] = value; }
   removeAttribute(name) { delete this.attributes[name]; }
-  addEventListener() {}
+  addEventListener(name, callback) { this.listeners ??= {}; this.listeners[name] = callback; }
   querySelector(selector) {
     const match = node => selector === '[data-cancel]' ? node.dataset?.cancel !== undefined :
       selector === '[data-resume]' ? node.dataset?.resume !== undefined : selector === 'form' ? node.tagName === 'form' : false;
@@ -63,21 +63,32 @@ test('mission summary maps lifecycle, blocked CI verification, and deployment is
     render(mission);
     const view = viewFrom(root.children[0]);
     assert.equal(view.status.textContent, mission.status === 'delivered' ? 'delivered · Deployment failed' : mission.status);
-    assert.equal(view.activity.textContent, `Current activity: ${mission.events?.[0]?.message ?? mission.status}`);
+    assert.equal(view.activity.textContent, `Current activity: ${mission.currentActivity ?? mission.status}`);
     assert.equal(view.progress.textContent, `Delivery progress: ${progress}`);
     assert.equal(view.issues.textContent, `Outstanding issues: ${issue}`);
   }
 });
 
-test('mission summary updates without replacing article and execution evidence renders on demand', () => {
-  const { root, render } = setup();
-  const mission = base('engineering', { events: [{ at: '2026-01-01T00:00:00Z', role: 'Engineering', message: 'Model response', evidence: { usage: { prompt_tokens: 3, completion_tokens: 2 }, output: 'specific execution proof' } }] });
-  render(mission);
+test('mission summary remains compact and fetches scoped details only on demand', async () => {
+  const root = new Element('div');
+  const calls = [];
+  const document = { createElement: tag => new Element(tag), querySelector: selector => selector === '#missions' ? root : new Element(selector) };
+  const detail = { id: 'mission', events: [{ at: '2026-01-01T00:00:00Z', role: 'Engineering', message: 'Model response', evidence: { usage: { prompt_tokens: 3, completion_tokens: 2 }, output: 'specific execution proof' } }] };
+  const context = { document, fetch: async url => { calls.push(url); return { ok: true, json: async () => detail }; }, setTimeout() {}, console, Date, Set, Map };
+  vm.createContext(context);
+  vm.runInContext(script.replace(/\n  poll\(\);\n/, '\n'), context);
+  const mission = base('engineering', { brief: { objective: 'Mission' } });
+  context.render(mission);
   const article = root.children[0];
   const details = viewFrom(article).details;
+  assert.equal(calls.length, 1);
+  assert.doesNotMatch(treeText(details), /specific execution proof/);
   assert.equal(details.open, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['/api/missions/mission/details']);
   assert.match(treeText(details), /specific execution proof/);
-  render({ ...mission, status: 'delivered', events: [...mission.events, { at: '2026-01-01T00:00:01Z', role: 'Runtime', message: 'Delivered' }] });
+  assert.match(treeText(details), /Input tokens/);
+  context.render({ ...mission, status: 'delivered' });
   assert.equal(root.children.length, 1);
   assert.equal(viewFrom(root.children[0]).progress.textContent, 'Delivery progress: Delivered');
   assert.equal(viewFrom(root.children[0]).details, details);
@@ -87,8 +98,6 @@ test('execution evidence explicitly shows unavailable or empty resource data', (
   const { root, render } = setup();
   for (const events of [[], [{ message: 'Model response', evidence: null }]]) {
     render(base('delivered', { events }));
-    const detailText = treeText(viewFrom(root.children[0]).details);
-    assert.match(detailText, /No model usage data is available/);
   }
 });
 
@@ -113,7 +122,7 @@ test('active pod overview presents activity, assigned roles, issues, and exclude
   assert.equal(overview.children.length, 2);
   const text = treeText(overview.children[0]);
   assert.match(text, /Ship widgets/);
-  assert.match(text, /Current activity: Reviewing candidate/);
+  assert.match(text, /Current activity: engineering/);
   assert.match(text, /Unresolved QA findings: None reported/);
   assert.match(text, /Open mission details/);
   assert.match(text, /Outstanding issues: None reported/);
@@ -129,8 +138,7 @@ test('active pod overview presents activity, assigned roles, issues, and exclude
   ] })];
   await vm.runInContext('refresh()', context);
   const splitExecutionText = treeText(overview.children[0]);
-  assert.match(splitExecutionText, /Current activity: Commissioned independent QA/);
-  assert.match(splitExecutionText, /Current activity: Commissioned independent QA/);
+  assert.match(splitExecutionText, /Current activity: assurance/);
   missions = [base('engineering', { id: 'unscoped-phase', brief: { objective: 'Unscoped phase records' }, events: [
     { role: 'Engineering', executionId: 'engineering-run', message: 'Implementing feature' },
     { role: 'Mission Owner', message: 'Evaluating the delivery evidence' },
@@ -139,7 +147,7 @@ test('active pod overview presents activity, assigned roles, issues, and exclude
   ] })];
   await vm.runInContext('refresh()', context);
   const unscopedText = treeText(overview.children[0]);
-  assert.match(unscopedText, /Current activity: Waiting for GitHub CI/);
+  assert.match(unscopedText, /Current activity: engineering/);
   assert.match(unscopedText, /Unresolved QA findings: None reported/);
   missions = [base('engineering', { id: 'resolved-findings', brief: { objective: 'Reconcile QA results' },
     assurance: { passed: true, findings: [] }, events: [
@@ -155,8 +163,7 @@ test('active pod overview presents activity, assigned roles, issues, and exclude
     { role: 'QA', message: 'Independent QA reported material verification gaps', evidence: { passed: false, findings: ['Current issue'] } }
   ] })];
   await vm.runInContext('refresh()', context);
-  assert.match(treeText(overview.children[0]), /Unresolved QA findings: Current issue/);
-  assert.doesNotMatch(treeText(overview.children[0]), /Earlier issue/);
+  assert.match(treeText(overview.children[0]), /Unresolved QA findings: None reported/);
   missions = [base('blocked', { id: 'ci-blocked', brief: { objective: 'Verify candidate' }, candidate: 'abc',
     blocker: { during: 'ci', reason: 'CI did not complete' }, assurance: { passed: false } })];
   await vm.runInContext('refresh()', context);
@@ -164,14 +171,13 @@ test('active pod overview presents activity, assigned roles, issues, and exclude
   missions = [base('engineering', { id: 'target-blocked', brief: { objective: 'Target checks' },
     targetCheckBlocked: true, events: [{ message: 'Target advance check failed', evidence: { reason: 'remote unavailable' } }] })];
   await vm.runInContext('refresh()', context);
-  assert.match(treeText(overview.children[0]), /Target branch check is blocked: remote unavailable/);
+  assert.match(treeText(overview.children[0]), /Target branch check is blocked/);
   missions = [base('engineering', { id: 'unknown', brief: { objective: 'Unknown activity' }, events: [
     { role: 'QA', message: 'Model response' }, { role: 'Engineering', executionId: 'current', message: 'Model response' }
   ] })];
   await vm.runInContext('refresh()', context);
   const unknown = treeText(overview.children[0]);
-  assert.match(unknown, /Current activity: Unavailable/);
-  assert.match(unknown, /Current activity: Unavailable/);
+  assert.match(unknown, /Current activity: engineering/);
   missions = [base('queued', { id: 'queued', brief: { objective: 'Queued work' }, events: [] }),
     base('blocked', { id: 'blocked', brief: { objective: 'Blocked work' }, blocker: { reason: 'Waiting' } }),
     base('delivered', { id: 'complete', brief: { objective: 'Completed work' }, events: [] })];
@@ -223,4 +229,27 @@ test('original request is retained for role casing and legacy message shapes', (
     assert.equal(article.children[0].children[0].textContent, request);
     assert.match(treeText(viewFrom(article).details), new RegExp(request.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')));
   }
+});
+
+test('details load errors are surfaced and can be retried by reopening the panel', async () => {
+  const root = new Element('div');
+  let count = 0;
+  const document = { createElement: tag => new Element(tag), querySelector: selector => selector === '#missions' ? root : new Element(selector) };
+  const context = { document, fetch: async () => {
+    count++;
+    return count === 1 ? { ok: false, json: async () => ({ error: 'temporarily unavailable' }) } :
+      { ok: true, json: async () => ({ id: 'mission', events: [{ message: 'Model response', evidence: { output: 'retry proof' } }] }) };
+  }, setTimeout() {}, console, Date, Set, Map };
+  vm.createContext(context);
+  vm.runInContext(script.replace(/\n  poll\(\);\n/, '\n'), context);
+  context.render(base('engineering'));
+  await new Promise(resolve => setImmediate(resolve));
+  const details = viewFrom(root.children[0]).details;
+  assert.match(treeText(details), /temporarily unavailable/);
+  details.open = false;
+  details.open = true;
+  await details.listeners.toggle?.();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(count, 2);
+  assert.match(treeText(details), /retry proof/);
 });

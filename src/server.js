@@ -47,7 +47,9 @@ export function web(factory) {
       try { return json(202, { id: factory.cancel(decodeURIComponent(cancelMatch[1])) }); }
       catch (error) { return json(400, { error: error.message }); }
     }
-    const missionListUrl = new URL(request.url, `http://${request.headers.host}`);
+    let missionListUrl;
+    try { missionListUrl = new URL(request.url, `http://${request.headers.host}`); }
+    catch { return json(400, { error: 'Invalid request URL' }); }
     if (missionListUrl.pathname !== '/api/missions') return json(404, { error: 'Not found' });
     if (request.method === 'GET') {
       const archived = missionListUrl.searchParams.get('archived') === 'true';
