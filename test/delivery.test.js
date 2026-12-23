@@ -18,7 +18,7 @@ async function waitFor(factory, id, statuses) {
   assert.fail(JSON.stringify(factory.list()));
 }
 
-async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false, interruptEngineering = false, recoverAutonomously = false, extraAssessments = 0, maxModelCalls, maxRunMs, slowBriefing = false, lostMergeResponse = false, expectConflict = false } = {}) {
+async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false, interruptEngineering = false, recoverAutonomously = false, recoveryTargetNonFastForward = false, recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, maxModelCalls, maxRunMs, slowBriefing = false, lostMergeResponse = false, expectConflict = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
   const remote = join(root, 'remote');
@@ -60,14 +60,23 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
         return { guidance: 'Keep the same brief and verify the rounding boundary independently.' };
       }
       if (role === 'Product Owner') return { accepted: true, reason: 'Pod evidence supports the brief.' };
-      if (role === 'Mission Owner' && input.blocker && input.completedWork && recoverAutonomously) {
-        return { action: 'engineering', summary: 'Continue the preserved checkout and retry the failed work.' };
+      if (role === 'Mission Owner' && input.blocker && input.completedWork &&
+          (recoverAutonomously || recoveryInvestigationFails)) {
+        if (recoveryInvestigationFails) throw new Error('Mission Owner investigation failed');
+        if (input.blocker.reason === 'Engineering retry failed differently') {
+          return { action: 'blocked', summary: 'No remaining viable Engineering approach.' };
+        }
+        return { action: recoveryFailureType === 'qa' ? 'assurance' : 'engineering',
+          summary: 'Continue from the preserved checkout and evidence.' };
       }
       if (role === 'Mission Owner' && input.previousAction) {
         if (input.previousAction === 'resume' && input.recovery.unfinished) {
           return { action: 'assurance', summary: 'Check the saved work.' };
         }
         if (input.previousAction === 'resume') return { action: 'ready', summary: 'Continue verified delivery.' };
+        if (input.assessmentFailure?.reason === 'QA runner unavailable') {
+          return { action: 'assurance', summary: 'Run independent QA again after the execution failure.' };
+        }
         if (qaDirectories.length <= extraAssessments) {
           return { action: 'assurance', summary: 'Check the next outstanding scenario.' };
         }
@@ -86,11 +95,28 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
       }
       if (role === 'Mission Owner') return { engineering: 'Update the answer', assurance: 'Read the answer from the candidate' };
       if (role === 'Engineering') {
+        if (recoveryFailureType === 'policy') {
+          throw Object.assign(new Error('Provider flagged the request'), { failure: {
+            kind: 'provider-policy', code: 'invalid_prompt', requestId: 'req_simulated'
+          } });
+        }
+        if (recoveryFailureType === 'engineering-again' && input.recovery) {
+          throw new Error('Engineering retry failed differently');
+        }
         if (interruptEngineering) {
           if (!input.recovery) {
             await writeFile(join(directory, 'answer.txt'), '43\n');
             await writeFile(join(directory, 'preserved.txt'), 'Work before interruption\n');
-            throw new Error('Engineering interrupted');
+            if (recoveryTargetNonFastForward) {
+              await writeFile(join(seed, 'target.txt'), 'Updated target\n');
+              await git(seed, 'add', '--all');
+              await git(seed, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'Advance target');
+              await git(seed, 'push', remote, 'main');
+              target = await git(remote, 'rev-parse', 'main');
+            }
+            const error = new Error('Engineering interrupted');
+            if (recoveryFailureType === 'transient') error.failure = { kind: 'transient', httpStatus: 503 };
+            throw error;
           }
           assert.equal(await readFile(join(directory, 'preserved.txt'), 'utf8'), 'Work before interruption\n');
           if (expectConflict) {
@@ -114,6 +140,9 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
       assert.equal(role, 'QA');
       assert.ok(!qaDirectories.includes(directory));
       qaDirectories.push(directory);
+      if (recoverAutonomously && recoveryFailureType === 'qa' && qaDirectories.length === 1) {
+        throw new Error('QA runner unavailable');
+      }
       if (qaDirectories.length === failingQaAttempt) throw new Error('QA process timed out');
       assert.equal(await git(directory, 'rev-parse', 'HEAD'), input.candidate);
       assert.equal(await git(directory, 'remote'), '');
@@ -341,6 +370,58 @@ async function resume(url, id) {
   assert.equal((await response.json()).id, id);
 }
 
+
+test('recoverable Engineering failure is investigated and autonomously continued with preserved work', async (t) => {
+  const { factory, calls, git, remote, url } = await fixture(t, {
+    interruptEngineering: true, recoverAutonomously: true
+  });
+  const mission = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  assert.match(mission.events.find(e => e.message === 'Investigated execution failure').evidence.summary, /preserved/);
+  assert.ok(mission.events.some(e => e.message === 'Continuing autonomously from preserved work'));
+  assert.equal(await git(remote, 'show', 'main:preserved.txt'), 'Work before interruption');
+  assert.equal(calls.filter(role => role === 'Engineering').length, 2);
+});
+
+test('autonomous recovery integrates an advanced target and preserves unfinished work', async (t) => {
+  const { factory, git, remote, url } = await fixture(t, {
+    interruptEngineering: true, recoverAutonomously: true, recoveryTargetNonFastForward: true
+  });
+  const mission = await waitFor(factory, await submit(url), ['blocked', 'delivered']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  assert.ok(mission.events.some(e => e.message === 'Integrated current target branch'));
+  assert.ok(mission.events.some(e => e.message === 'Continuing autonomously from preserved work'));
+  assert.equal(await git(remote, 'show', 'main:target.txt'), 'Updated target');
+  assert.equal(await git(remote, 'show', 'main:preserved.txt'), 'Work before interruption');
+});
+
+test('QA runner failure can autonomously continue with assurance', async (t) => {
+  const { factory, calls, url } = await fixture(t, { recoverAutonomously: true, recoveryFailureType: 'qa' });
+  const mission = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  assert.ok(mission.events.some(e => e.message === 'Reported delivery outcome' && e.evidence.action === 'assurance'));
+  assert.ok(calls.filter(role => role === 'QA').length >= 2);
+  assert.ok(mission.events.some(e => e.message === 'Independent assessment failed to complete' && /QA runner unavailable/.test(e.evidence.reason)));
+});
+
+test('a materially different Engineering retry failure is investigated with both causes retained', async (t) => {
+  const { factory, url } = await fixture(t, { interruptEngineering: true, recoverAutonomously: true, recoveryFailureType: 'engineering-again' });
+  const mission = await waitFor(factory, await submit(url), ['blocked']);
+  assert.ok(mission.events.some(e => e.evidence?.reason === 'Engineering retry failed differently'));
+  const secondInvestigation = mission.events.filter(e => e.message === 'Investigated execution failure');
+  assert.equal(secondInvestigation.length, 2);
+  assert.match(mission.blocker.reason, /Engineering retry failed differently/);
+});
+
+test('Mission Owner investigation error is recorded without replacing the execution cause', async (t) => {
+  const { factory, url } = await fixture(t, { interruptEngineering: true, recoverAutonomously: true, recoveryInvestigationFails: true });
+  const mission = await waitFor(factory, await submit(url), ['blocked']);
+  assert.match(mission.blocker.reason, /Engineering interrupted/);
+  const investigation = mission.events.find(e => e.message === 'Failure investigation could not complete');
+  assert.match(investigation.evidence.reason, /Mission Owner investigation failed/);
+  assert.match(investigation.evidence.blocker.reason, /Engineering interrupted/);
+});
+
 test('a blocked mission resumes after restart with uncommitted work and usage preserved', async (t) => {
   const { factory, calls, git, remote, url, restart } = await fixture(t, { interruptEngineering: true });
   const id = await submit(url);
@@ -489,4 +570,29 @@ test('resume checkpoints unfinished work and gives target conflicts to Engineeri
   assert.deepEqual(calls.slice(-7), ['Engineering', 'QA', 'Mission Owner', 'Product Owner', 'Publish', 'CI', 'Merge']);
   assert.deepEqual(mission.events.find(event => event.message === 'Target integration needs conflict resolution').evidence.paths,
     ['answer.txt']);
+});
+
+test('a provider policy rejection is recorded and cannot trigger an automatic or manual retry', async (t) => {
+  const { factory, calls, url } = await fixture(t, {
+    recoverAutonomously: true, recoveryFailureType: 'policy'
+  });
+  const id = await submit(url);
+  const mission = await waitFor(factory, id, ['blocked']);
+  assert.equal(mission.blocker.failure.kind, 'provider-policy');
+  assert.equal(mission.blocker.failure.requestId, 'req_simulated');
+  assert.equal(calls.filter(role => role === 'Engineering').length, 1);
+  assert.throws(() => factory.resume(id), /requires review/);
+  assert.ok(!calls.includes('Publish'));
+});
+
+test('a transient provider failure is passed to the Mission Owner and recovery keeps the work', async (t) => {
+  const { factory, git, remote, url } = await fixture(t, {
+    interruptEngineering: true, recoverAutonomously: true, recoveryFailureType: 'transient'
+  });
+  const mission = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
+  const event = mission.events.find(item => item.message === 'Execution failure detected');
+  assert.equal(event.evidence.failure.kind, 'transient');
+  assert.equal(event.evidence.failure.httpStatus, 503);
+  assert.equal(await git(remote, 'show', 'main:preserved.txt'), 'Work before interruption');
 });
