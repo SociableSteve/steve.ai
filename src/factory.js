@@ -13,6 +13,7 @@ const digest = (value) => createHash('sha256').update(JSON.stringify(value)).dig
 const nonempty = (value) => typeof value === 'string' && value.trim().length > 0;
 const strings = (value) => Array.isArray(value) && value.every(nonempty);
 const failedAssessmentLimit = 3;
+const providerCooldownLimit = 2;
 const assessmentEvents = new Set(['Independent assessment failed to complete',
   'Independent assessment recorded', 'Independent QA reported material verification gaps']);
 const requiresReview = failure => failure?.kind === 'provider-policy' || failure?.rejectionUnclassified === true;
@@ -99,7 +100,8 @@ An API policy or unclassified rejection always requires review and is never a re
   // Explicit projection keeps future mission fields from accidentally exposing execution payloads.
   const summaryFields = [
     'id', 'createdAt', 'updatedAt', 'status', 'archived', 'brief', 'answer', 'outcome',
-    'blocker', 'currentActivity', 'progress', 'resumeCount', 'target', 'conversationId', 'activeAgent', 'modelTotals', 'agentTotals'
+    'blocker', 'currentActivity', 'progress', 'resumeCount', 'target', 'conversationId', 'activeAgent', 'modelTotals', 'agentTotals',
+    'providerRetryAt'
   ];
   const summary = mission => {
     const projected = {};
@@ -180,13 +182,17 @@ An API policy or unclassified rejection always requires review and is never a re
     const operatorRequest = resumed ? mission.pendingOperatorRequest : undefined;
     delete mission.resumeRequested;
     if (resumed) delete mission.blocker;
-    const deadline = runState?.deadline ?? performance.now() + maxRunMs;
+    const previousBudget = mission.providerRetryBudget;
+    delete mission.providerRetryBudget;
+    const runMs = Math.min(maxRunMs, previousBudget?.remainingMs ?? maxRunMs);
+    const deadline = runState?.deadline ?? performance.now() + runMs;
     const deadlineTimer = runState ? null :
-      setTimeout(() => controller.abort(new Error('Mission execution time limit reached')), maxRunMs);
+      setTimeout(() => controller.abort(new Error('Mission execution time limit reached')), runMs);
     deadlineTimer?.unref();
     const signal = controller.signal;
     const git = (directory, ...args) => runGit(signal, directory, ...args);
-    const resources = runState ?? { deadline, modelCalls: 0, failedAssessments: new Map() };
+    const resources = runState ?? { deadline, modelCalls: previousBudget?.modelCalls ?? 0,
+      failedAssessments: new Map(previousBudget?.failedAssessments) };
     let currentReview = resources.currentReview;
     delete resources.currentReview;
     let guidanceWorkspace;
@@ -216,6 +222,26 @@ An API policy or unclassified rejection always requires review and is never a re
       checkTime();
       if (maxModelCalls !== undefined && resources.modelCalls >= maxModelCalls) throw new Error('Mission model call limit reached');
       resources.modelCalls++;
+    }
+    function parkForProvider(failure) {
+      const retryAt = Date.parse(failure?.rateLimitRetryAt);
+      const remainingMs = Math.floor(deadline - performance.now());
+      const delays = mission.providerCooldowns ?? 0;
+      if (!signal.aborted && !terminalDecision && failure?.kind === 'transient' && failure.httpStatus === 429 &&
+          failure.code === 'rate_limit_exceeded' && !requiresReview(failure) &&
+          Number.isFinite(retryAt) && retryAt > Date.now() && retryAt <= Date.now() + 60 * 60_000 &&
+          delays < providerCooldownLimit && remainingMs > 0 &&
+          (maxModelCalls === undefined || resources.modelCalls < maxModelCalls)) {
+        mission.providerCooldowns = delays + 1;
+        mission.providerRetryAt = failure.rateLimitRetryAt;
+        mission.providerRetryBudget = { remainingMs, modelCalls: resources.modelCalls, failedAssessments: [...resources.failedAssessments] };
+        mission.resumeRequested = Boolean(mission.plan);
+        mission.queueOrder = queueOrder = Math.max(Date.now(), queueOrder + 1);
+        phase(mission, 'queued', 'Runtime', 'Waiting for the provider rate limit to reset', { retryAt: mission.providerRetryAt });
+        waitingMissions.set(mission.id, mission);
+        return true;
+      }
+      return false;
     }
     async function ask(role, instructions, input, directory, { readOnly, validate, modelOverride } = {}) {
       checkTime();
@@ -985,6 +1011,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         // Record the underlying cause before any recovery attempt. Investigation errors are
         // secondary evidence and must never replace the operation failure.
         record(mission, 'Runtime', 'Execution failure detected', mission.blocker);
+        if (parkForProvider(failure)) return;
         const canInvestigate = !stopRecovery(failure) && !terminalDecision && mission.brief && mission.plan && !signal.aborted &&
           (maxModelCalls === undefined || resources.modelCalls < maxModelCalls);
         if (canInvestigate) {
@@ -1047,6 +1074,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
             record(mission, 'Mission Owner', 'Failure investigation could not complete', {
               ...investigationFailure, blocker: mission.blocker
             });
+            if (parkForProvider(investigationError.failure)) return;
           }
         }
         phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
@@ -1161,11 +1189,27 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     reviewTimer.unref();
   }
   const waitingMissions = new Map();
+  let queueTimer;
   function startNextMission() {
+    clearTimeout(queueTimer);
+    queueTimer = undefined;
     if (closing || active.size >= maxConcurrentMissions || !waitingMissions.size) return;
-    const mission = waitingMissions.values().next().value;
-    waitingMissions.delete(mission.id);
-    start(mission);
+    const now = Date.now();
+    let earliest = Infinity;
+    for (const mission of waitingMissions.values()) {
+      const retryAt = Date.parse(mission.providerRetryAt);
+      if (retryAt > now) {
+        earliest = Math.min(earliest, retryAt);
+        continue;
+      }
+      waitingMissions.delete(mission.id);
+      start(mission);
+      if (active.size >= maxConcurrentMissions) return;
+    }
+    if (earliest !== Infinity) {
+      queueTimer = setTimeout(startNextMission, Math.max(1, earliest - Date.now()));
+      queueTimer.unref();
+    }
   }
   let checkingTargets = false;
   // Shared target publication is serialized; implementation, QA and reconciliation remain per-mission.
@@ -1254,15 +1298,22 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       phase(mission, 'cancelled', 'Runtime', 'Mission cancelled by request', mission.blocker);
       return;
     }
-    if (active.size >= maxConcurrentMissions) {
+    const coolingDown = Date.parse(mission.providerRetryAt) > Date.now();
+    if (coolingDown || active.size >= maxConcurrentMissions) {
       if (mission.queueOrder === undefined) {
         mission.queueOrder = queueOrder = Math.max(Date.now(), queueOrder + 1);
         phase(mission, 'queued', 'Runtime', 'Waiting for an available delivery slot');
       }
       waitingMissions.set(mission.id, mission);
+      if (coolingDown) startNextMission();
       return;
     }
     delete mission.queueOrder;
+    if (mission.providerRetryAt) {
+      delete mission.providerRetryAt;
+      delete mission.blocker;
+      record(mission, 'Runtime', 'Resuming after the provider rate limit reset');
+    }
     const controller = new AbortController();
     active.set(mission.id, controller);
     activeMissions.set(mission.id, mission);
@@ -1324,7 +1375,10 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       waitingMissions.delete(id);
       delete mission.queueOrder;
       delete mission.reviewWait;
+      delete mission.providerRetryAt;
+      delete mission.providerRetryBudget;
       phase(mission, 'cancelled', 'Runtime', 'Mission cancelled by request');
+      startNextMission();
       return id;
     }
     const controller = active.get(id);
@@ -1433,6 +1487,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     const conversationsStopped = conversation.close();
     stopTargetPoll();
     clearTimeout(reviewTimer);
+    clearTimeout(queueTimer);
     reviewObserver?.abort(stopping);
     for (const controller of active.values()) controller.abort(stopping);
     shutdownTask = Promise.allSettled([conversationsStopped, reviewTask, ...runners.values()]).then(() => store.close());

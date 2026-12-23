@@ -19,13 +19,20 @@ async function waitFor(factory, id, statuses) {
   assert.fail(JSON.stringify(factory.list()));
 }
 
+function providerThrottle(cooldownMs) {
+  return Object.assign(new Error('Model API returned HTTP 429'), { failure: {
+    kind: 'transient', code: 'rate_limit_exceeded', httpStatus: 429, retryDeferred: true,
+    rateLimitRetryAt: new Date(Date.now() + cooldownMs).toISOString()
+  } });
+}
+
 async function fixture(t, {
   defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false,
   qaPasses, interruptEngineering = false, recoverAutonomously = false, recoveryTargetNonFastForward = false,
   recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [],
   qaFollowUpModel, maxModelCalls, maxRunMs, maxConcurrentMissions, slowBriefing = false, lostMergeResponse = false,
   loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
-  repositoryGuidance, requestedChanges
+  repositoryGuidance, requestedChanges, throttledBriefings = 0, cooldownMs = 2000, observeAgent
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
@@ -47,6 +54,7 @@ async function fixture(t, {
   const repository = 'owner/test';
   let mergedCandidate;
   let publishedCandidate;
+  let cooldownAttempts = 0;
   let reviewDecision = requestedChanges ? 'CHANGES_REQUESTED' : requiredReview ? 'REVIEW_REQUIRED' : undefined;
   let repairedChecksReady = false;
   const feedback = {
@@ -62,6 +70,7 @@ async function fixture(t, {
     agent: async (role, instructions, input, { directory, readOnly, record, beforeModel, signal, modelOverride }) => {
       beforeModel();
       calls.push(role);
+      observeAgent?.(role, input, calls.length);
       if (modelOverride) actualModels.push({ role, model: modelOverride });
       if (slowBriefing) await delay(10_000, undefined, { signal });
       record('Model response', { usage: { total_tokens: 10 } });
@@ -86,6 +95,10 @@ async function fixture(t, {
       if (role === 'Product Owner' && input.messages?.[0].text === 'What does this repo do?') {
         return { inspect: true };
       }
+      if (role === 'Product Owner' && input.messages?.[0].text === 'Please verify the answer after throttling.' &&
+          cooldownAttempts++ < throttledBriefings) {
+        throw providerThrottle(cooldownMs);
+      }
       if (role === 'Product Owner' && input.messages) return {
         objective: 'Set the answer', requirements: ['Set the requested answer'],
         acceptance: ['Read the expected number from answer.txt'], constraints: [], assumptions: []
@@ -106,6 +119,7 @@ async function fixture(t, {
       }
       if (role === 'Mission Owner' && input.blocker && input.completedWork &&
           (recoverAutonomously || recoveryInvestigationFails)) {
+        if (recoveryFailureType === 'cooldown-investigation' && cooldownAttempts++ === 0) throw providerThrottle(cooldownMs);
         if (recoveryInvestigationFails) throw new Error('Mission Owner investigation failed');
         if (input.blocker.reason === 'Engineering retry failed differently') {
           return { action: 'blocked', summary: 'No remaining viable Engineering approach.' };
@@ -328,7 +342,9 @@ async function fixture(t, {
   };
   let factory = createFactory(options);
   const server = web({
-    list: () => factory.list(), listVisible: archived => factory.listVisible(archived), archive: id => factory.archive(id), submit: (...args) => factory.submit(...args), resume: id => factory.resume(id), cancel: id => factory.cancel(id)
+    list: () => factory.list(), listSummaries: archived => factory.listSummaries(archived),
+    archive: id => factory.archive(id), submit: (...args) => factory.submit(...args),
+    resume: id => factory.resume(id), cancel: id => factory.cancel(id)
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   const url = `http://127.0.0.1:${server.address().port}`;
@@ -1128,6 +1144,78 @@ test('a transient provider failure is passed to the Mission Owner and recovery k
   assert.equal(event.evidence.failure.kind, 'transient');
   assert.equal(event.evidence.failure.httpStatus, 503);
   assert.equal(await git(remote, 'show', 'main:preserved.txt'), 'Work before interruption');
+});
+
+test('a rate-limited mission releases its slot and resumes after a restart', async t => {
+  const { factory, url, calls, restartAfterShutdown } = await fixture(t, {
+    throttledBriefings: 1, maxConcurrentMissions: 1, maxModelCalls: 10
+  });
+  const id = await submit(url, 'Please verify the answer after throttling.');
+  const waiting = await waitFor(factory, id, ['queued']);
+  assert.ok(Date.parse(waiting.providerRetryAt) > Date.now());
+  const summaries = await (await fetch(`${url}/api/missions`)).json();
+  assert.equal(summaries.find(item => item.id === id).providerRetryAt, waiting.providerRetryAt);
+  const restart = await restartAfterShutdown();
+  assert.equal(restart.detail(id).providerRetryAt, waiting.providerRetryAt);
+  const other = await submit(url, 'What does this repo do?');
+  await waitFor(restart, other, ['answered']);
+  assert.equal(restart.detail(id).status, 'queued');
+  const delivered = await waitFor(restart, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(delivered.providerRetryAt, undefined);
+  assert.ok(Date.parse(delivered.events.find(event =>
+    event.message === 'Resuming after the provider rate limit reset').at) >= Date.parse(waiting.providerRetryAt));
+  assert.equal(calls.filter(role => role === 'Engineering').length, 1);
+});
+
+test('cooldown recovery preserves model-call limits and does not retry endlessly', async t => {
+  const budgeted = await fixture(t, { throttledBriefings: 1, cooldownMs: 50, maxModelCalls: 2 });
+  const first = await submit(budgeted.url, 'Please verify the answer after throttling.');
+  const exhausted = await waitFor(budgeted.factory, first, ['blocked']);
+  assert.equal(exhausted.blocker.reason, 'Mission model call limit reached');
+  assert.deepEqual(budgeted.calls, ['Product Owner', 'Product Owner']);
+  const limited = await fixture(t, { throttledBriefings: 4, cooldownMs: 50 });
+  const second = await submit(limited.url, 'Please verify the answer after throttling.');
+  const blocked = await waitFor(limited.factory, second, ['blocked']);
+  assert.equal(blocked.blocker.failure.httpStatus, 429);
+  assert.equal(blocked.providerCooldowns, 2);
+  assert.equal(blocked.providerRetryAt, undefined);
+  assert.deepEqual(limited.calls, ['Product Owner', 'Product Owner', 'Product Owner']);
+});
+
+test('a restarted cooldown retains the active-time budget and excludes time spent waiting', async t => {
+  let clock = 100;
+  const remaining = [];
+  t.mock.method(performance, 'now', () => clock);
+  const { factory, url, restartAfterShutdown } = await fixture(t, {
+    throttledBriefings: 1, cooldownMs: 200, maxRunMs: 5000,
+    observeAgent(_role, input, calls) {
+      if (calls === 1) clock += 1800;
+      if (input.resources) remaining.push(input.resources.secondsRemaining);
+    }
+  });
+  const id = await submit(url, 'Please verify the answer after throttling.');
+  const waiting = await waitFor(factory, id, ['queued']);
+  assert.equal(waiting.providerRetryBudget.remainingMs, 3200);
+  clock += 45_000;
+  const restart = await restartAfterShutdown();
+  const delivered = await waitFor(restart, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.deepEqual(remaining, [3]);
+});
+
+test('a provider cooldown during failure investigation preserves the original blocker and work', async t => {
+  const { factory, url } = await fixture(t, {
+    interruptEngineering: true, recoverAutonomously: true, recoveryFailureType: 'cooldown-investigation', cooldownMs: 250
+  });
+  const id = await submit(url);
+  const waiting = await waitFor(factory, id, ['queued']);
+  assert.equal(waiting.blocker.reason, 'Engineering interrupted');
+  assert.equal(waiting.blocker.investigationFailure.failure.httpStatus, 429);
+  const delivered = await waitFor(factory, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.ok(delivered.events.some(event => event.message === 'Execution failure detected' &&
+    event.evidence.reason === 'Engineering interrupted'));
 });
 
 test('active target reconciliation integrates the newest tip and obtains fresh QA', async t => {

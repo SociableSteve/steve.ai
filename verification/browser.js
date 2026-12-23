@@ -130,6 +130,27 @@ test('conversation citations and failed checks render as safe, usable links', as
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
 });
 
+test('a queued provider cooldown shows the retry time on the mission card', async t => {
+  const providerRetryAt = '2026-12-24T00:30:00.000Z';
+  const server = web({
+    listSummaries: () => [{
+      id: 'provider-wait', status: 'queued', providerRetryAt, brief: { objective: 'Check the report layout' }
+    }]
+  }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
+  const card = page.locator('#mission-provider-wait');
+  await card.getByText('Provider cooldown', { exact: true }).waitFor();
+  const formatted = await page.evaluate(iso => new Date(iso).toLocaleString(undefined, {
+    dateStyle: 'short', timeStyle: 'short'
+  }), providerRetryAt);
+  await card.getByText(`The model provider paused requests. Delivery resumes after ${formatted}`, { exact: true }).waitFor();
+});
+
 test('run log search and role filters retain the complete downloadable history', async t => {
   const id = 'finished-mission';
   const at = '2026-12-23T20:00:00Z';
