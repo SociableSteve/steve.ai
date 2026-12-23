@@ -111,6 +111,7 @@ An API policy or unclassified rejection always requires review and is never a re
 
   function phase(mission, status, role, message, evidence) {
     mission.status = status;
+    if (['delivered', 'satisfied', 'answered', 'cancelled'].includes(status)) delete mission.pendingOperatorRequest;
     record(mission, role, message, evidence);
   }
 
@@ -148,8 +149,7 @@ An API policy or unclassified rejection always requires review and is never a re
     const autonomousRecovery = Boolean(mission.recovery);
     const previousBlocker = mission.blocker ?? mission.events.findLast(event =>
       event.role === 'Runtime' && event.evidence?.during)?.evidence;
-    const operatorRequest = resumed ? mission.events.findLast(event => event.message === 'Resume requested')
-      ?.evidence?.operatorRequest : undefined;
+    const operatorRequest = resumed ? mission.pendingOperatorRequest : undefined;
     delete mission.resumeRequested;
     if (resumed) delete mission.blocker;
     const deadline = runState?.deadline ?? performance.now() + maxRunMs;
@@ -770,6 +770,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           if (!await requireCurrentBase()) {
             return await recoverTarget('The target advanced during PR publication. Integrate and verify again.');
           }
+          delete mission.pendingOperatorRequest;
           phase(mission, 'ci', 'Runtime', 'Waiting for GitHub CI', { url: mission.pr.url });
           releasePublication();
           releasePublication = undefined;
@@ -1079,6 +1080,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     delete mission.recoveredOnStartup;
     if (reply) reply.missionId = id;
     const operatorRequest = conversation?.messages.at(-2)?.text;
+    if (operatorRequest) mission.pendingOperatorRequest = operatorRequest;
     mission.status = 'queued';
     record(mission, 'Runtime', 'Resume requested', {
       maxModelCalls: maxModelCalls ?? null, maxRunMs, operatorRequest

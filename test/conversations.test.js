@@ -227,6 +227,7 @@ test('the Product Owner can resume the linked mission with the operator request 
       if (input.messages.at(-1).text === directive) {
         const [mission] = input.missions;
         assert.equal(mission.canResume, true);
+        assert.deepEqual(mission.brief, brief);
         return { action: 'resume', text: 'I’ve resumed the filter mission.', missionId: mission.id };
       }
       return { action: 'commission', text: 'I’ve commissioned the filter mission.', brief };
@@ -262,6 +263,7 @@ test('the Product Owner can resume the linked mission with the operator request 
   assert.equal(engineeringCalls, 2);
   const mission = f.factory.detail(id);
   assert.equal(mission.brief.objective, brief.objective);
+  assert.equal(mission.pendingOperatorRequest, undefined);
   assert.equal(mission.events.find(event => event.message === 'Resume requested').evidence.operatorRequest, directive);
 });
 

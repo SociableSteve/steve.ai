@@ -95,8 +95,9 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const linked = listMissions(conversation.id).slice(0, 12);
     const missions = linked.map(mission => {
       const { id, status, brief, blocker, outcome, pr } = mission;
+      const canResume = canResumeMission(mission);
       return { id, status, objective: brief?.objective, blocker: blocker?.reason, outcome: outcome?.summary,
-        canResume: canResumeMission(mission), ...(pr?.number && { pr: { number: pr.number, url: pr.url } }) };
+        canResume, ...(canResume && { brief }), ...(pr?.number && { pr: { number: pr.number, url: pr.url } }) };
     });
     const input = { repository, base, messages, missions };
     let reply;
