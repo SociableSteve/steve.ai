@@ -69,3 +69,21 @@ test('tool-enabled agents continue without a configured turn cap', async (t) => 
   assert.deepEqual(result, { ok: true });
   assert.equal(requests, 23);
 });
+
+
+test('tool-enabled agents enforce an explicitly configured turn budget', async (t) => {
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    requests++;
+    return Response.json({ choices: [{ message: {
+      content: null, tool_calls: [{ id: `call-${requests}`, function: {
+        name: 'shell', arguments: '{"command":"true"}'
+      } }]
+    } }] });
+  });
+  const agent = createAgents({ apiKey: 'test-key', model: 'test-model', maxTurns: 2, endpoint: 'http://model.test' });
+  await assert.rejects(agent('Engineering', 'Work on the mission.', {}, {
+    directory: '/unused', record() {}, beforeModel() {}
+  }), /configured model turns/);
+  assert.equal(requests, 2);
+});
