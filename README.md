@@ -41,6 +41,8 @@ Independent conversations and delivery pods can run concurrently. A slow check o
 
 Use **Resume mission** to continue recoverable work from the preserved checkout, brief and history. Use **Retry reply** to retry a recoverable Product Owner response within its conversation. A provider policy rejection remains blocked for review.
 
+You can also ask the Product Owner to continue a recoverable mission linked in the conversation. It forwards your request to the existing delivery pod, which uses the preserved checkout and original brief.
+
 ## Provider rejections
 
 The blocker card shows the provider's status and code, request ID, role, model, turn and policy signal when available. A generic OpenAI policy response may omit the exact trigger. Copy the diagnostic details to follow up with the request ID and timestamp. The **Model request rejected** event also records request size, message sizes by role, and the latest tool result size when available. These measurements do not include the request text or headers.

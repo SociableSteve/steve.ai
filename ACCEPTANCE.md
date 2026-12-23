@@ -23,6 +23,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Deliberately introduced defect | Independent QA detects the defect; the Mission Owner commissions remediation and reassessment before publication. |
 | QA execution or reporting failure | The pod recovers or reports a genuine blocker without misclassifying a failed assessment as an implementation defect. |
 | Engineering or runtime interruption | Useful work, mission identity and history survive; responsible agents investigate and resume or explain why recovery cannot continue. |
+| Resume from the Product Owner | The operator can ask the PO to continue a recoverable linked mission. The original mission, checkout and brief are preserved, the direction is recorded, and a provider rejection requiring review remains blocked. |
 | PR, review or CI failure | The factory evaluates feedback, remediates where needed, re-verifies and resumes delivery without the human advancing the workflow. |
 | Mission revised or candidate changed | Prior evidence remains historical; the final decision relates to the actual revised brief and candidate. |
 | Parallel missions | Independent pods can progress concurrently; overlapping changes are detected or reconciled without lost work or unsafe publication. |

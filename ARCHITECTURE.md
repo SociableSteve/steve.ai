@@ -69,6 +69,8 @@ Provide actionable failures and enough persisted context for the responsible age
 
 The PO may commission several pods without waiting for existing missions to finish. Pods may operate across subsystem boundaries. The PO considers expected overlap and dependencies, while the runtime provides isolated work and conflict-safe publication. The Mission Owner discovers and communicates changes in scope or dependencies during delivery.
 
+An explicit direction in a conversation can resume a recoverable mission linked there. The runtime verifies the mission's current status and connection to that conversation, then saves the reply and queued resume together. The Mission Owner receives the operator's direction along with the retained checkout and original brief. A provider rejection requiring review stays blocked.
+
 The PO owns the final delivery decision, with the runtime carrying out authorised GitHub and existing deployment operations. Review findings must be evaluated against mission intent and evidence rather than followed blindly.
 
 ## Design principles

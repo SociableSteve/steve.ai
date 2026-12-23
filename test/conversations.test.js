@@ -218,6 +218,75 @@ test('a PO policy rejection preserves diagnostics, blocks replay, and leaves ano
   assert.equal(reopened.list().length, 0);
 });
 
+test('the Product Owner can resume the linked mission with the operator request and no duplicate commission', async t => {
+  const directive = 'Continue the blocked filter mission. Check the preserved verification note before retrying.';
+  let engineeringCalls = 0;
+  const f = await fixture(t, async (role, instructions, input, { directory, beforeModel }) => {
+    beforeModel();
+    if (role === 'Product Owner' && instructions.includes('primary point of contact')) {
+      if (input.messages.at(-1).text === directive) {
+        const [mission] = input.missions;
+        assert.equal(mission.canResume, true);
+        return { action: 'resume', text: 'I’ve resumed the filter mission.', missionId: mission.id };
+      }
+      return { action: 'commission', text: 'I’ve commissioned the filter mission.', brief };
+    }
+    if (role === 'Mission Owner' && input.blocker) return { action: 'blocked', summary: 'The first check could not run.' };
+    if (role === 'Mission Owner' && input.previousAction === 'resume') {
+      assert.equal(input.recovery.operatorRequest, directive);
+      return { action: 'engineering', summary: 'Verify the preserved checkout.' };
+    }
+    if (role === 'Mission Owner' && !input.previousAction) {
+      return { engineering: 'Verify the filter behavior', assurance: 'Verify the candidate independently' };
+    }
+    if (role === 'Engineering') {
+      if (++engineeringCalls === 1) throw new Error('The first check could not run.');
+      assert.equal(input.recovery.operatorRequest, directive);
+      assert.match(await readFile(join(directory, 'README.md'), 'utf8'), /Filters are preserved/);
+      return { summary: 'Filters are already preserved', verification: 'Read README', gaps: [] };
+    }
+    if (role === 'QA') return { passed: true, findings: 'Preserved filters are documented', verification: 'Read README', gaps: [] };
+    if (role === 'Mission Owner') return { action: 'ready', summary: 'The brief is verified' };
+    assert.equal(role, 'Product Owner');
+    return { accepted: true, reason: 'The brief is verified' };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'Please preserve the filters.');
+  const blocked = await until(() => f.detail(thread.id), item => item.missions[0]?.status === 'blocked');
+  const id = blocked.missions[0].id;
+  await f.send(thread.id, directive);
+  const resumed = await until(() => f.detail(thread.id), item => item.status === 'failed' || item.missions[0]?.status === 'satisfied');
+  assert.equal(resumed.status, 'ready', resumed.error?.message);
+  assert.equal(resumed.messages.at(-1).missionId, id);
+  assert.deepEqual(resumed.missions.map(item => item.id), [id]);
+  assert.equal(engineeringCalls, 2);
+  const mission = f.factory.detail(id);
+  assert.equal(mission.brief.objective, brief.objective);
+  assert.equal(mission.events.find(event => event.message === 'Resume requested').evidence.operatorRequest, directive);
+});
+
+test('a Product Owner resume decision cannot replay a mission blocked by provider policy', async t => {
+  const id = 'provider-rejected';
+  const f = await fixture(t, async (_role, _instructions, input, { beforeModel }) => {
+    beforeModel();
+    assert.equal(input.missions[0].canResume, false);
+    return { action: 'resume', text: 'Resume the mission', missionId: id };
+  });
+  const thread = await f.create();
+  const store = missionStore(f.data);
+  store.save({
+    id, conversationId: thread.id, target: thread.target, brief, status: 'blocked',
+    blocker: { reason: 'Provider policy rejection', failure: { kind: 'provider-policy' } }
+  });
+  store.close();
+  await f.send(thread.id, 'Resume the linked mission');
+  const reply = await until(() => f.detail(thread.id), item => item.status !== 'working');
+  assert.equal(reply.status, 'failed');
+  const mission = f.factory.detail(id);
+  assert.equal(mission.status, 'blocked');
+  assert.ok(!mission.events.some(event => event.message === 'Resume requested'));
+});
+
 test('older mission records migrate with all evidence and serve incremental history', async t => {
   const f = await fixture(t, async () => assert.fail('No model call expected'));
   await f.restart();

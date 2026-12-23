@@ -137,7 +137,7 @@ An API policy or unclassified rejection always requires review and is never a re
     }
     delete mission.cancelRequested;
     const reason = 'Execution interrupted. Workspaces and recorded evidence were retained.';
-    mission.blocker = { during: mission.status, reason };
+    if (!mission.resumeRequested || !mission.blocker) mission.blocker = { during: mission.status, reason };
     phase(mission, 'interrupted', 'Runtime', reason, mission.blocker);
     if (recoverOnStartup && !mission.recoveredOnStartup &&
         mission.target?.repository === repository && mission.target?.base === base) interrupted.push(mission);
@@ -148,6 +148,8 @@ An API policy or unclassified rejection always requires review and is never a re
     const autonomousRecovery = Boolean(mission.recovery);
     const previousBlocker = mission.blocker ?? mission.events.findLast(event =>
       event.role === 'Runtime' && event.evidence?.during)?.evidence;
+    const operatorRequest = resumed ? mission.events.findLast(event => event.message === 'Resume requested')
+      ?.evidence?.operatorRequest : undefined;
     delete mission.resumeRequested;
     if (resumed) delete mission.blocker;
     const deadline = runState?.deadline ?? performance.now() + maxRunMs;
@@ -422,6 +424,7 @@ Choose "ready" only when the brief is satisfied and the current candidate has a 
 independent assessment. Choose "blocked" when no useful action remains within delegated authority.
 On resume, use the preserved work and blocker to choose the next useful action. An unfinished checkout or
 target integration conflict must be reviewed by Engineering before it can become a candidate.
+Consider the operator's request to resume within the original brief and acceptance criteria.
 If current CI evidence identifies a defect in the candidate, commission Engineering to address it.
 Return {action, summary} with the reason and concrete guidance for any follow-up.
 ${modelGuidance}
@@ -463,7 +466,7 @@ For an engineering or assurance action, you may optionally include {model, model
           // Target reconciliation is one possible failed approach, not a reason to bypass the
           // stored Mission Owner choice or discard preserved work. Continue against the saved base.
           deferTargetReconciliation = true;
-          recovery = { previousBlocker, candidate: savedHead, unfinished: hadPendingWork,
+          recovery = { previousBlocker, candidate: savedHead, unfinished: hadPendingWork, operatorRequest,
             targetUnavailable: true, reconciliationFailure: error.message, conflicts: [] };
           record(mission, 'Runtime', 'Target reconciliation deferred during autonomous recovery',
             { cause: error.message, candidate: savedHead });
@@ -495,7 +498,7 @@ For an engineering or assurance action, you may optionally include {model, model
           save(mission);
         }
         if (!deferTargetReconciliation) {
-          recovery = { previousBlocker, candidate, unfinished, target: targetTip, conflicts };
+          recovery = { previousBlocker, candidate, unfinished, target: targetTip, conflicts, operatorRequest };
           if (!autonomousRecovery && !mission.recoveredOnStartup && !unfinished && mission.pr?.number &&
               remote.failedCheckDetails) {
             try {
@@ -512,7 +515,7 @@ For an engineering or assurance action, you may optionally include {model, model
               record(mission, 'Runtime', 'Could not refresh GitHub check evidence for the preserved candidate');
             }
           }
-          reusePublishedCandidate = mission.recoveredOnStartup === true && !autonomousRecovery &&
+          reusePublishedCandidate = mission.recoveredOnStartup === true && !autonomousRecovery && !operatorRequest &&
             previousBlocker?.during === 'ci' && Boolean(mission.pr?.number) && !unfinished &&
             baseBeforeIntegration === currentBase() && targetTip === currentBase() && evidenceApplies();
           if (reusePublishedCandidate) {
@@ -994,7 +997,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       targetObserver = undefined;
     }
   }
-  function start(mission) {
+  function start(mission, { alreadyQueued = false } = {}) {
     if (mission.cancelRequested) {
       delete mission.cancelRequested;
       mission.blocker = { during: 'queued', reason: 'Mission cancelled by request' };
@@ -1013,7 +1016,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       }, 1_000);
       targetPoll.unref();
     }
-    phase(mission, 'queued', 'Runtime', 'Request queued');
+    if (!alreadyQueued) phase(mission, 'queued', 'Runtime', 'Request queued');
     const runner = execute(mission, controller);
     runners.set(mission.id, runner);
     const removeRunner = () => runners.delete(mission.id);
@@ -1059,25 +1062,35 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     }
     return id;
   }
-  function resume(id) {
+  const blockedByProvider = mission => requiresReview(mission.blocker?.failure) ||
+    requiresReview(mission.blocker?.investigationFailure?.failure) ||
+    /flagged as potentially violating|usage policy/i.test(mission.blocker?.reason ?? '');
+  const isResumable = mission => mission && !active.has(mission.id) && ['blocked', 'interrupted'].includes(mission.status);
+  function resume(id, { conversation, reply, turnEvents } = {}) {
     if (closing) throw stopping;
     const mission = read(id);
-    if (!mission || active.has(id) || !['blocked', 'interrupted'].includes(mission.status)) {
+    if (!isResumable(mission) || (conversation && (mission.conversationId !== conversation.id || mission.archived))) {
       throw new Error('Only blocked or interrupted missions can be resumed');
     }
-    if (requiresReview(mission.blocker?.failure) || requiresReview(mission.blocker?.investigationFailure?.failure) ||
-        /flagged as potentially violating|usage policy/i.test(mission.blocker?.reason ?? '')) {
+    if (blockedByProvider(mission)) {
       throw new Error('Provider rejection requires review before this mission can continue');
     }
     mission.resumeRequested = true;
     delete mission.recoveredOnStartup;
-    record(mission, 'Runtime', 'Resume requested', { maxModelCalls: maxModelCalls ?? null, maxRunMs });
-    start(mission);
+    if (reply) reply.missionId = id;
+    const operatorRequest = conversation?.messages.at(-2)?.text;
+    mission.status = 'queued';
+    record(mission, 'Runtime', 'Resume requested', {
+      maxModelCalls: maxModelCalls ?? null, maxRunMs, operatorRequest
+    }, undefined, { conversation, turnEvents });
+    start(mission, { alreadyQueued: true });
     return mission.id;
   }
   const conversation = conversations({
     store, agent, repository, base, maxModelCalls, maxRunMs, recoverOnStartup,
     listMissions: store.conversationMissions,
+    canResumeMission: mission => !mission.archived && isResumable(mission) && !blockedByProvider(mission),
+    resumeMission: (conversation, reply, id, turnEvents) => resume(id, { conversation, reply, turnEvents }),
     async inspect(signal, mission, callback) {
       const directory = await mkdtemp(join(data, 'conversation-inspection-'));
       const workspace = join(directory, 'repository');

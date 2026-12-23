@@ -17,18 +17,24 @@ Exploration, status questions, greetings, and requests for a recommendation are 
 Do not commission delivery until the user requests a concrete product change. For consequential ambiguity,
 ask a focused question in your reply and wait. Make reasonable low-risk assumptions within the user's request.
 If a related mission is already underway, explain its status before commissioning additional work.
+If the user explicitly asks to continue, repair, or retry an existing linked mission with canResume=true,
+resume that mission when the requested work fits its existing brief. Status questions alone do not authorize a resume.
+If the request would change the brief, discuss or commission that scope instead. Do not resume a mission for a provider rejection.
 
 Return {action:"reply", text} for a plain-text response or a question.
+Return {action:"resume", text, missionId} when the user authorizes continuing an existing resumable mission.
 Return {action:"commission", text, brief} when the request authorizes delivery. The brief has an objective
 string, nonempty requirements and acceptance arrays of strings, and constraints and assumptions arrays of strings.
 The reply should describe the commission and any material assumptions, without claiming work has been delivered.`;
 
-function validate(decision, inspectableMissions) {
-  if (inspectableMissions && decision?.action === 'inspect' && (decision.missionId === undefined ||
-      inspectableMissions.some(mission => mission.id === decision.missionId && mission.pr))) return;
+function validate(decision, missions, canInspect = false) {
+  if (canInspect && decision?.action === 'inspect' && (decision.missionId === undefined ||
+      missions.some(mission => mission.id === decision.missionId && mission.pr))) return;
   if (decision?.action === 'reply' && text(decision.text)) return;
+  if (decision?.action === 'resume' && text(decision.text) &&
+      missions.some(mission => mission.id === decision.missionId && mission.canResume)) return;
   if (decision?.action === 'commission' && text(decision.text) && validBrief(decision.brief)) return;
-  return 'Return a valid reply, commission with a complete brief, or a repository inspection request if available';
+  return 'Return a valid reply, complete commission, authorized resume, or repository inspection request if available';
 }
 
 function reviewRequired(failure) {
@@ -42,7 +48,8 @@ function diagnostics(failure = {}) {
     policySignal, receivedAt, rejectionUnclassified };
 }
 
-export function conversations({ store, agent, repository, base, maxModelCalls, maxRunMs, recoverOnStartup, inspect, commission, listMissions }) {
+export function conversations({ store, agent, repository, base, maxModelCalls, maxRunMs, recoverOnStartup,
+  inspect, commission, listMissions, canResumeMission, resumeMission }) {
   const target = { repository, base };
   const pending = new Map();
   const interrupted = [];
@@ -86,9 +93,11 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     let calls = 0;
     const messages = conversation.messages.slice(-24).map(({ role, text, missionId }) => ({ role, text, missionId }));
     const linked = listMissions(conversation.id).slice(0, 12);
-    const missions = linked.map(({ id, status, brief, blocker, outcome, pr }) =>
-      ({ id, status, objective: brief?.objective, blocker: blocker?.reason, outcome: outcome?.summary,
-        ...(pr?.number && { pr: { number: pr.number, url: pr.url } }) }));
+    const missions = linked.map(mission => {
+      const { id, status, brief, blocker, outcome, pr } = mission;
+      return { id, status, objective: brief?.objective, blocker: blocker?.reason, outcome: outcome?.summary,
+        canResume: canResumeMission(mission), ...(pr?.number && { pr: { number: pr.number, url: pr.url } }) };
+    });
     const input = { repository, base, messages, missions };
     let reply;
     const turnEvents = [];
@@ -96,7 +105,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
       const executionId = randomUUID();
       return agent('Product Owner', instructions, { ...input, inspection }, {
         directory, readOnly: true, signal,
-        validate: decision => validate(decision, directory ? undefined : missions),
+        validate: decision => validate(decision, missions, !directory),
         beforeModel() {
           signal.throwIfAborted();
           if (maxModelCalls !== undefined && calls >= maxModelCalls) throw new Error('The Product Owner response reached the model call limit.');
@@ -117,7 +126,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
 Return {action:"inspect", missionId} when you need evidence from a linked mission's pull request.
 Omit missionId to inspect the configured base for general repository questions.`);
       signal.throwIfAborted();
-      let issue = validate(decision, missions);
+      let issue = validate(decision, missions, true);
       if (issue) throw new Error(issue);
       if (decision.action === 'inspect') {
         const mission = linked.find(item => item.id === decision.missionId);
@@ -125,7 +134,7 @@ Omit missionId to inspect the configured base for general repository questions.`
 You have a read-only checkout at /work at the ref identified in inspection.
 Inspect relevant files before you respond, and cite their paths and relevant check URLs when useful.`, directory, inspection));
         signal.throwIfAborted();
-        issue = validate(decision);
+        issue = validate(decision, missions);
         if (issue) throw new Error(issue);
       }
       if (closed) return;
@@ -134,6 +143,7 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       const complete = { ...conversation, status: 'ready', updatedAt: at, messages: [...conversation.messages, reply] };
       delete complete.error;
       if (decision.action === 'commission') commission(complete, reply, decision.brief, turnEvents);
+      else if (decision.action === 'resume') resumeMission(complete, reply, decision.missionId, turnEvents);
       else store.saveConversation(complete);
     } catch (error) {
       const failure = reviewRequired(error.failure) ? diagnostics(error.failure) :
