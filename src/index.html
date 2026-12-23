@@ -53,6 +53,7 @@
     showingArchived = !showingArchived;
     archiveToggle.textContent = showingArchived ? 'View active missions' : 'View archived missions';
     archiveToggle.setAttribute('aria-pressed', String(showingArchived));
+    // Drop cached nodes as well as the DOM so polling cannot reuse stale cards.
     articles.clear();
     missions.replaceChildren();
     await refresh();
@@ -101,6 +102,13 @@
   }
   bind(request, outcome);
   function render(mission) {
+    // The same mission may occur in a different view after a toggle or archive action.
+    // Defensively remove any card from the opposite view before rendering.
+    const existing = articles.get(mission.id);
+    if (existing && existing.archived !== (mission.archived === true)) {
+      existing.article.remove();
+      articles.delete(mission.id);
+    }
     let view = articles.get(mission.id);
     if (!view) {
       const article = document.createElement('article');
@@ -111,6 +119,7 @@
       add(details, 'summary', 'Execution history and evidence');
       const actions = add(article, 'div');
       view = {
+        article, archived: mission.archived === true,
         actions, title: add(header, 'h3'), status: add(header, 'p'), outcome: add(header, 'p'),
         activity: add(summary, 'p'), progress: add(summary, 'p'), issues: add(summary, 'p'),
         details, answer: add(details, 'p'), link: add(details, 'a'), resources: add(details, 'section'), replies: add(details, 'div'),
@@ -328,10 +337,10 @@
   async function refresh() {
     const response = await fetch('/api/missions' + (showingArchived ? '?archived=true' : ''));
     if (!response.ok) throw new Error('Could not load missions');
-    const state = await response.json();
+    const state = (await response.json()).filter(mission => (mission.archived === true) === showingArchived);
     const visible = new Set(state.map(mission => mission.id));
     for (const [id, view] of articles) {
-      if (!visible.has(id)) { view.actions.closest('article')?.remove(); articles.delete(id); }
+      if (!visible.has(id)) { view.article.remove(); articles.delete(id); }
     }
     state.reverse().forEach(render);
   }

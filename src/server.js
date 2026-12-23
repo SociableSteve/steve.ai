@@ -37,9 +37,10 @@ export function web(factory) {
       try { return json(202, { id: factory.cancel(decodeURIComponent(cancelMatch[1])) }); }
       catch (error) { return json(400, { error: error.message }); }
     }
-    if (request.url !== '/api/missions') return json(404, { error: 'Not found' });
+    const missionListUrl = new URL(request.url, `http://${request.headers.host}`);
+    if (missionListUrl.pathname !== '/api/missions') return json(404, { error: 'Not found' });
     if (request.method === 'GET') {
-      const archived = new URL(request.url, `http://${request.headers.host}`).searchParams.get('archived') === 'true';
+      const archived = missionListUrl.searchParams.get('archived') === 'true';
       return json(200, factory.listVisible ? factory.listVisible(archived) : factory.list().filter(mission => (mission.archived === true) === archived));
     }
     if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
