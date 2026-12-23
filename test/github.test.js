@@ -177,6 +177,37 @@ test('review feedback read after approval does not trigger remediation', async (
   assert.equal(views, 2);
 });
 
+test('replacement blocking reviewers are reread even while GitHub still requests changes', async () => {
+  const changed = { ...checked, reviewDecision: 'CHANGES_REQUESTED' };
+  const review = (id, login) => ({ id, state: 'CHANGES_REQUESTED', author: { login }, url: checked.url + '#' + id });
+  const previous = review('previous-review', 'previous');
+  const current = review('current-review', 'current');
+  let lists = 0;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], pollMs: 1, waitMs: 500,
+    async execute(_file, args) {
+      if (args[0] === 'pr') return JSON.stringify(changed);
+      const fetchingBody = args.some(arg => arg.startsWith('ids[]='));
+      const blocking = fetchingBody || lists++ > 0 ? current : previous;
+      return JSON.stringify({ data: {
+        repository: { pullRequest: {
+          ...changed, latestOpinionatedReviews: { nodes: [blocking] },
+          reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } }
+        } },
+        nodes: fetchingBody ? [{ id: current.id, body: 'Update the regression test.' }] : []
+      } });
+    }
+  });
+  await assert.rejects(remote.waitForChecks(1, branch, candidate), error => {
+    assert.equal(error.failure.kind, 'github-review-changes');
+    assert.deepEqual(error.failure.reviews, [{
+      reviewer: 'current', url: current.url, body: 'Update the regression test.'
+    }]);
+    return true;
+  });
+  assert.equal(lists, 2);
+});
+
 test('a failed feedback lookup rechecks the current GitHub decision before remediation', async () => {
   let views = 0;
   const remote = github({

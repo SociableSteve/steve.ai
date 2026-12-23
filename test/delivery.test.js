@@ -95,7 +95,12 @@ async function fixture(t, {
       if (role === 'Product Owner') return { accepted: true, reason: 'Pod evidence supports the brief.' };
       if (role === 'Mission Owner' && input.blocker?.failure?.kind === 'github-review-changes') {
         assert.deepEqual(input.blocker.failure.comments, feedback.comments);
-        if (requestedChanges === 'approved-during-investigation') reviewDecision = 'APPROVED';
+        if (requestedChanges.startsWith('approved-during-')) {
+          reviewDecision = 'APPROVED';
+          if (requestedChanges === 'approved-during-block-decision') {
+            return { action: 'blocked', summary: 'Await reviewer direction.' };
+          }
+        }
         return { action: 'engineering', summary: 'Document the rounding boundary raised in review.' };
       }
       if (role === 'Mission Owner' && input.blocker && input.completedWork &&
@@ -152,7 +157,6 @@ async function fixture(t, {
           assert.equal(requestedChanges, 'fix');
           assert.deepEqual(input.reviewFeedback, feedback);
           await writeFile(join(directory, 'rounding.txt'), 'Documented rounding boundary.\n');
-          reviewDecision = 'REVIEW_REQUIRED';
         }
         if (recoveryFailureType === 'unclassified') {
           throw Object.assign(new Error('Provider rejection body could not be read'), { failure: {
@@ -772,6 +776,11 @@ test('GitHub changes reach Engineering, then the repaired head passes fresh QA a
   assert.equal(waiting.candidate, qaInputs[1].candidate);
   assert.equal(waiting.assurance.candidate, waiting.candidate);
   assert.equal(waiting.acceptance.candidate, waiting.candidate);
+  assert.equal(waiting.reviewWait.addressed, true);
+  await delay(150);
+  assert.equal(factory.detail(id).status, 'awaiting-review');
+  assert.equal(engineeringInputs.length, 2);
+  assert.equal(qaInputs.length, 2);
   assert.ok(!calls.includes('Merge'));
   approveReview();
   const delivered = await waitFor(factory, id, ['delivered', 'blocked']);
@@ -780,15 +789,17 @@ test('GitHub changes reach Engineering, then the repaired head passes fresh QA a
   assert.equal(qaInputs.length, 2);
 });
 
-test('a GitHub approval that arrives during the recovery decision skips stale Engineering work', async t => {
-  const { factory, calls, url, engineeringInputs, qaInputs } = await fixture(t, { requestedChanges: 'approved-during-investigation' });
-  const id = await submit(url);
-  const delivered = await waitFor(factory, id, ['delivered', 'blocked']);
-  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
-  assert.equal(engineeringInputs.length, 1);
-  assert.equal(qaInputs.length, 1);
-  assert.equal(calls.filter(role => role === 'Publish').length, 1);
-  assert.ok(delivered.events.some(event => event.message === 'Rechecking GitHub after review feedback changed'));
+test('an approval that arrives during a recovery decision skips both obsolete Engineering and stale blockers', async t => {
+  for (const requestedChanges of ['approved-during-investigation', 'approved-during-block-decision']) {
+    const { factory, calls, url, engineeringInputs, qaInputs } = await fixture(t, { requestedChanges });
+    const id = await submit(url);
+    const delivered = await waitFor(factory, id, ['delivered', 'blocked']);
+    assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+    assert.equal(engineeringInputs.length, 1);
+    assert.equal(qaInputs.length, 1);
+    assert.equal(calls.filter(role => role === 'Publish').length, 1);
+    assert.ok(delivered.events.some(event => event.message === 'Rechecking GitHub after review feedback changed'));
+  }
 });
 
 test('cancelling a parked review prevents an approval from resuming it', async t => {

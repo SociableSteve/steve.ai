@@ -15,6 +15,11 @@ const failedAssessmentLimit = 3;
 const assessmentEvents = new Set(['Independent assessment failed to complete',
   'Independent assessment recorded', 'Independent QA reported material verification gaps']);
 const requiresReview = failure => failure?.kind === 'provider-policy' || failure?.rejectionUnclassified === true;
+const reviewNotes = ({ reviews, comments, feedbackTruncated }) => ({ reviews, comments, feedbackTruncated });
+const reviewKeys = feedback => [...(feedback.reviews ?? []), ...(feedback.comments ?? [])]
+  .map(({ reviewer, url, body }) => digest({ reviewer, url, body })).sort();
+const matchesAddressedReview = (addressed, feedback) => !feedback.changed && !feedback.feedbackUnavailable &&
+  reviewKeys(feedback).every(key => addressed.keys.includes(key));
 const stopRecovery = failure => requiresReview(failure) || failure?.retryDeferred ||
   ['provider-request', 'provider-quota', 'github-review-required', 'github-review-recheck-timeout',
     'github-review-feedback-unavailable', 'assurance-no-progress'].includes(failure?.kind);
@@ -187,6 +192,22 @@ An API policy or unclassified rejection always requires review and is never a re
     let terminalDecision = false;
     function checkTime() {
       if (signal.aborted) throw signal.reason ?? new Error('Mission execution time limit reached');
+    }
+    function recheckReview(candidate) {
+      mission.recovery = { reviewIdentity: { candidate, number: mission.pr.number } };
+      mission.resumeRequested = true;
+      phase(mission, 'recovering', 'Runtime', 'Rechecking GitHub after review feedback changed');
+      return execute(mission, controller, resources);
+    }
+    async function refreshReview(candidate, expected) {
+      if (candidate !== mission.candidate) return false;
+      const feedback = await remote.refreshReviewFeedback(mission.pr.number, mission.branch, candidate, { signal });
+      if (feedback.feedbackUnavailable) {
+        throw Object.assign(new Error('Could not verify that the GitHub review feedback is still current'), {
+          failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
+        });
+      }
+      return !feedback.changed && digest(feedback) === digest(expected);
     }
     function beforeModel() {
       checkTime();
@@ -653,18 +674,8 @@ For an engineering or assurance action, you may optionally include {model, model
         const previousAssurance = mission.assurance;
         if (action === 'engineering') {
           if (currentReview) {
-            const feedback = currentReview.candidate === mission.candidate &&
-              await remote.refreshReviewFeedback(mission.pr.number, mission.branch, mission.candidate, { signal });
-            if (feedback?.feedbackUnavailable) {
-              throw Object.assign(new Error('Could not verify that the GitHub review feedback is still current'), {
-                failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
-              });
-            }
-            if (!feedback || feedback.changed || digest(feedback) !== digest(currentReview.feedback)) {
-              mission.recovery = { reviewIdentity: { candidate: currentReview.candidate, number: mission.pr.number } };
-              mission.resumeRequested = true;
-              phase(mission, 'recovering', 'Runtime', 'Rechecking GitHub after review feedback changed');
-              return await execute(mission, controller, resources);
+            if (!await refreshReview(currentReview.candidate, currentReview.feedback)) {
+              return await recheckReview(currentReview.candidate);
             }
           }
           const selected = assignment('Engineering', action === outcome.action ? outcome.model : undefined, outcome.modelReason);
@@ -687,7 +698,6 @@ is an array of strings about material unverified behavior. Use an empty array wh
             validate: value => nonempty(value?.summary) && nonempty(value.verification) && strings(value.gaps)
               ? undefined : 'Engineering returned an incomplete implementation report'
           });
-          currentReview = undefined;
           await git(engineering, 'add', '--all');
           const resolving = mergeInProgress();
           if (resolving) await git(engineering, 'diff', '--cached', '--check');
@@ -704,6 +714,10 @@ is an array of strings about material unverified behavior. Use an empty array wh
             }
           }
           mission.candidate = await git(engineering, 'rev-parse', 'HEAD');
+          if (currentReview) {
+            mission.addressedReview = { candidate: mission.candidate, keys: reviewKeys(currentReview.feedback) };
+            currentReview = undefined;
+          }
           if (mission.targetAdvance?.state === 'conflict' && currentBase() === targetTip) {
             mission.targetAdvance = { ...mission.targetAdvance, revision: targetTip, state: 'integrated' };
           }
@@ -888,9 +902,12 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           });
         } catch (error) {
           if (error.failure?.kind === 'stale-base-during-ci') return await recoverTarget(error.message);
-          if (error.failure?.kind === 'github-review-required' && remote.lookup) {
-            mission.reviewWait = { candidate: mission.candidate, number: mission.pr.number, assuranceKey };
-            phase(mission, 'awaiting-review', 'Runtime', 'Waiting for a required GitHub review', { url: mission.pr.url });
+          const addressed = error.failure?.kind === 'github-review-changes' && mission.addressedReview?.candidate === mission.candidate &&
+            matchesAddressedReview(mission.addressedReview, error.failure);
+          if ((addressed || error.failure?.kind === 'github-review-required') && remote.lookup) {
+            mission.reviewWait = { candidate: mission.candidate, number: mission.pr.number, assuranceKey, addressed };
+            phase(mission, 'awaiting-review', 'Runtime', addressed ? 'Waiting for review of the repaired candidate' :
+              'Waiting for a required GitHub review', { url: mission.pr.url });
             scheduleReviewPoll();
             return;
           }
@@ -977,17 +994,21 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
                 : 'Mission Owner returned an incomplete recovery decision'
             });
             record(mission, 'Mission Owner', 'Investigated execution failure', investigation);
+            const review = failure.kind === 'github-review-changes' ? reviewNotes(failure) : undefined;
+            if (review && !await refreshReview(mission.candidate, review)) {
+              return await recheckReview(mission.candidate);
+            }
             if (investigation.action !== 'blocked') {
               const retryAction = during === 'implementation' || !mission.candidate ? 'engineering' : 'assurance';
               mission.recovery = {
                 action: investigation.action === 'retry' ? retryAction : investigation.action,
                 guidance: investigation.summary, model: investigation.model, modelReason: investigation.modelReason
               };
-              if (mission.recovery.action === 'engineering' && failure.kind === 'github-review-changes') {
+              if (mission.recovery.action === 'engineering' && review) {
                 mission.recovery.reviewIdentity = { candidate: mission.candidate, number: mission.pr.number };
                 resources.currentReview = {
                   candidate: mission.candidate,
-                  feedback: { reviews: failure.reviews, comments: failure.comments, feedbackTruncated: failure.feedbackTruncated }
+                  feedback: review
                 };
               }
               mission.resumeRequested = true;
@@ -1034,21 +1055,24 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     if (mission?.status === 'awaiting-review' && mission.reviewWait?.candidate === snapshot.reviewWait.candidate &&
         mission.reviewWait.number === snapshot.reviewWait.number) return mission;
   }
+  function flagReviewLookup(snapshot, reason) {
+    const mission = waitingMission(snapshot);
+    if (mission && !mission.reviewWait.lookupUnavailable) {
+      mission.reviewWait.lookupUnavailable = true;
+      record(mission, 'Runtime', 'GitHub review status unavailable', { reason });
+    }
+  }
   async function reconcileReviews(signal) {
     for (const snapshot of pendingReviews()) {
       let pull;
       try { pull = await remote.lookup(snapshot.reviewWait.number, { signal }); }
       catch (error) {
         if (signal.aborted) return;
-        const mission = waitingMission(snapshot);
-        if (mission && !mission.reviewWait.lookupUnavailable) {
-          mission.reviewWait.lookupUnavailable = true;
-          record(mission, 'Runtime', 'GitHub review status unavailable', { reason: error.message });
-        }
+        flagReviewLookup(snapshot, error.message);
         continue;
       }
       if (signal.aborted) return;
-      const mission = waitingMission(snapshot);
+      let mission = waitingMission(snapshot);
       if (!mission) continue;
       const matches = pull.headRefOid === mission.reviewWait.candidate && pull.headRefName === mission.branch &&
         pull.baseRefName === base && !pull.isCrossRepository;
@@ -1057,8 +1081,30 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         const reason = 'The pull request changed or closed while waiting for review';
         mission.blocker = { during: 'ci', reason, failure: { kind: 'github-pr-changed', url: mission.pr.url } };
         phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
-      } else if (pull.state === 'MERGED' || pull.reviewDecision !== 'REVIEW_REQUIRED' ||
-          remote.hasFailedChecks?.(pull, { assuranceKey: mission.reviewWait.assuranceKey })) {
+        continue;
+      }
+      const failed = remote.hasFailedChecks?.(pull, { assuranceKey: mission.reviewWait.assuranceKey });
+      let stillWaiting = pull.reviewDecision === 'REVIEW_REQUIRED';
+      if (!failed && pull.state === 'OPEN' && pull.reviewDecision === 'CHANGES_REQUESTED' && mission.reviewWait.addressed) {
+        let feedback;
+        try {
+          feedback = await remote.refreshReviewFeedback(pull.number ?? snapshot.reviewWait.number,
+            mission.branch, pull.headRefOid, { signal });
+        } catch (error) {
+          if (signal.aborted) return;
+          flagReviewLookup(snapshot, error.message);
+          continue;
+        }
+        if (signal.aborted) return;
+        mission = waitingMission(snapshot);
+        if (!mission) continue;
+        if (feedback.feedbackUnavailable) {
+          flagReviewLookup(snapshot, 'Review details could not be read');
+          continue;
+        }
+        stillWaiting = matchesAddressedReview(mission.addressedReview, feedback);
+      }
+      if (pull.state === 'MERGED' || failed || !stillWaiting) {
         if (pull.state === 'MERGED') mission.mergePending = true;
         mission.resumeRequested = true;
         delete mission.recoveredOnStartup;

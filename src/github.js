@@ -98,6 +98,8 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     const pullArgs = ['-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${number}`];
     const matching = pull => matchesCandidate(pull, branch, candidate) && pull.reviewDecision === 'CHANGES_REQUESTED';
     const summary = ({ id, author, url }) => ({ id, reviewer: author?.login, url });
+    const reviewerSet = reviews => JSON.stringify(reviews.map(review => review.id).sort());
+    let expectedReviewers;
     let reviews = [];
     let comments = [];
     let after;
@@ -111,6 +113,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         if (!pull) return { feedbackUnavailable: true };
         if (!matching(pull)) return { changed: true };
         const blocking = pull.latestOpinionatedReviews.nodes.filter(review => review.state === 'CHANGES_REQUESTED');
+        const snapshot = reviewerSet(blocking);
+        if (expectedReviewers !== undefined && snapshot !== expectedReviewers) return { changed: true };
+        expectedReviewers = snapshot;
         reviews = blocking.slice(0, 5).map(summary);
         const reviewers = new Set(blocking.map(review => review.author?.login).filter(Boolean));
         comments = comments.filter(comment => reviewers.has(comment.reviewer));
@@ -140,6 +145,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         if (!pull) return { feedbackUnavailable: true };
         if (!matching(pull)) return { changed: true };
         const blocking = pull.latestOpinionatedReviews.nodes.filter(review => review.state === 'CHANGES_REQUESTED');
+        if (reviewerSet(blocking) !== expectedReviewers) return { changed: true };
         const reviewerIds = new Set(blocking.map(review => review.id));
         const reviewers = new Set(blocking.map(review => review.author?.login).filter(Boolean));
         const items = new Map((data.nodes ?? []).filter(Boolean).map(item => [item.id, item]));
@@ -290,6 +296,20 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         if (!matchesCandidate(current, branch, candidate)) {
           throw new Error('PR no longer targets the approved candidate and base');
         }
+        reviewRequired = current.reviewDecision === 'REVIEW_REQUIRED';
+        rollup = describeChecks(current.statusCheckRollup);
+        // The rollup has no external_id. Read the actual check run before
+        // accepting the assurance status for this particular approval.
+        if (assuranceKey) {
+          rollup = rollup.filter(check => check.name !== assuranceCheck);
+          const run = await assuranceRun(candidate, assuranceKey, signal);
+          if (run) rollup.push({ name: assuranceCheck, state: 'SUCCESS', url: run.details_url });
+        }
+        const failed = failedChecks(rollup);
+        if (failed.length) {
+          const checks = await Promise.all(failed.slice(0, 4).map(check => addAnnotations(check, signal)));
+          throw failure('github-ci-failed', `CI failed: ${failed.map(check => check.name).join(', ')}`, { checks });
+        }
         if (current.reviewDecision === 'CHANGES_REQUESTED') {
           const feedback = await withReviewBudget(number, deadline, signal, async reviewSignal => {
             const feedback = await reviewFeedback(number, branch, candidate, reviewSignal);
@@ -308,20 +328,6 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
             continue;
           }
           throw failure('github-review-changes', 'PR review requests changes', { url: current.url, ...feedback });
-        }
-        reviewRequired = current.reviewDecision === 'REVIEW_REQUIRED';
-        rollup = describeChecks(current.statusCheckRollup);
-        // The rollup has no external_id. Read the actual check run before
-        // accepting the assurance status for this particular approval.
-        if (assuranceKey) {
-          rollup = rollup.filter(check => check.name !== assuranceCheck);
-          const run = await assuranceRun(candidate, assuranceKey, signal);
-          if (run) rollup.push({ name: assuranceCheck, state: 'SUCCESS', url: run.details_url });
-        }
-        const failed = failedChecks(rollup);
-        if (failed.length) {
-          const checks = await Promise.all(failed.slice(0, 4).map(check => addAnnotations(check, signal)));
-          throw failure('github-ci-failed', `CI failed: ${failed.map(check => check.name).join(', ')}`, { checks });
         }
         missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
         if (!missing.length && rollup.every(check => successful.has(check.state))) {
