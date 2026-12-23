@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { github } from '../src/github.js';
 
 const candidate = 'a'.repeat(40);
@@ -104,6 +105,31 @@ test('review feedback read after approval does not trigger remediation', async (
   });
   await remote.waitForChecks(1, branch, candidate);
   assert.equal(views, 2);
+});
+
+test('a failed feedback lookup rechecks the current GitHub decision before remediation', async () => {
+  let views = 0;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], pollMs: 1, waitMs: 500,
+    async execute(_file, args) {
+      if (args[0] === 'api') throw new Error('Feedback unavailable');
+      return JSON.stringify({ ...checked, reviewDecision: ++views === 1 ? 'CHANGES_REQUESTED' : 'APPROVED' });
+    }
+  });
+  await remote.waitForChecks(1, branch, candidate);
+  assert.equal(views, 3);
+});
+
+test('review feedback reads share the remaining CI time budget', async () => {
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], waitMs: 30,
+    async execute(_file, args, { signal }) {
+      if (args[0] === 'pr') return JSON.stringify({ ...checked, reviewDecision: 'CHANGES_REQUESTED' });
+      await delay(5000, undefined, { signal });
+    }
+  });
+  await assert.rejects(remote.waitForChecks(1, branch, candidate),
+    error => error.failure?.kind === 'github-review-recheck-timeout');
 });
 
 test('failed checks report the exact check that requires investigation', async () => {

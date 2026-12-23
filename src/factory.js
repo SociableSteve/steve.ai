@@ -153,7 +153,9 @@ An API policy or unclassified rejection always requires review and is never a re
 
   async function execute(mission, controller, runState) {
     const resumed = mission.resumeRequested === true;
-    const autonomousRecovery = Boolean(mission.recovery);
+    const savedReviewIdentity = mission.recovery?.reviewIdentity;
+    const recheckSavedReview = Boolean(savedReviewIdentity && !runState?.currentReview);
+    const autonomousRecovery = Boolean(mission.recovery) && !recheckSavedReview;
     const savedBlocker = mission.blocker ?? mission.events.findLast(event =>
       event.role === 'Runtime' && event.evidence?.during)?.evidence;
     const previousBlocker = savedBlocker && { ...savedBlocker, failure: historicalFailure(savedBlocker.failure) };
@@ -544,9 +546,11 @@ For an engineering or assurance action, you may optionally include {model, model
               record(mission, 'Runtime', 'Could not refresh GitHub check evidence for the preserved candidate');
             }
           }
-          reusePublishedCandidate = (mission.recoveredOnStartup === true || previousBlocker?.failure?.kind === 'github-review-changes') &&
-            !autonomousRecovery &&
-            previousBlocker?.during === 'ci' && Boolean(mission.pr?.number) && !unfinished &&
+          const sameReview = recheckSavedReview && savedReviewIdentity.candidate === candidate &&
+            savedReviewIdentity.number === mission.pr?.number;
+          reusePublishedCandidate = (sameReview || (previousBlocker?.during === 'ci' &&
+            (mission.recoveredOnStartup === true || previousBlocker.failure?.kind === 'github-review-changes'))) &&
+            !autonomousRecovery && Boolean(mission.pr?.number) && !unfinished &&
             baseBeforeIntegration === currentBase() && targetTip === currentBase() && evidenceApplies();
           if (reusePublishedCandidate) {
             // The verified commit was already published. Recheck the existing PR
@@ -555,12 +559,12 @@ For an engineering or assurance action, you may optionally include {model, model
               { action: 'ready', summary: 'Continuing previously verified delivery.' };
             assessedThisRun = true;
           } else {
-            outcome = mission.recovery
+            outcome = autonomousRecovery && mission.recovery
               ? { ...mission.recovery, action: mission.recovery.action === 'retry' ? 'engineering' : mission.recovery.action,
                   summary: mission.recovery.guidance }
               : await decide('resume', recovery);
           }
-          delete mission.recovery;
+          if (!sameReview || !reusePublishedCandidate) delete mission.recovery;
         }
         if (unfinished && ['ready', 'assurance'].includes(outcome.action)) {
           outcome = { action: 'engineering', summary: `Review and capture the preserved work before QA. ${outcome.summary}` };
@@ -790,6 +794,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
       }
       try {
         if (reusePublishedCandidate) {
+          delete mission.recovery;
           phase(mission, 'ci', 'Runtime', 'Rechecking GitHub CI for the verified PR', { url: mission.pr.url });
         } else {
           releasePublication = await acquirePublication(signal);
@@ -934,6 +939,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
                 guidance: investigation.summary, model: investigation.model, modelReason: investigation.modelReason
               };
               if (mission.recovery.action === 'engineering' && failure.kind === 'github-review-changes') {
+                mission.recovery.reviewIdentity = { candidate: mission.candidate, number: mission.pr.number };
                 resources.currentReview = {
                   candidate: mission.candidate,
                   feedback: { reviews: failure.reviews, comments: failure.comments, truncated: failure.feedbackTruncated }

@@ -30,6 +30,8 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
   const view = (number, { signal } = {}) => read(() => pr('view', [
     String(number), '--json', 'number,url,headRefOid,headRefName,baseRefName,state,isCrossRepository,mergeCommit,reviewDecision,statusCheckRollup'
   ], signal), signal);
+  const matchesCandidate = (pull, branch, candidate) => pull.headRefOid === candidate && pull.headRefName === branch &&
+    pull.baseRefName === base && !pull.isCrossRepository && pull.state === 'OPEN';
   async function addAnnotations(check, signal) {
     const url = URL.canParse(check.url) && new URL(check.url);
     const parts = url?.pathname?.split('/');
@@ -84,9 +86,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       }
     }`;
     const pullArgs = ['-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${number}`];
-    const matching = pull => pull.headRefOid === candidate && pull.headRefName === branch &&
-      pull.baseRefName === base && !pull.isCrossRepository && pull.state === 'OPEN' &&
-      pull.reviewDecision === 'CHANGES_REQUESTED';
+    const matching = pull => matchesCandidate(pull, branch, candidate) && pull.reviewDecision === 'CHANGES_REQUESTED';
     const summary = ({ id, author, url }) => ({ id, reviewer: author?.login, url });
     let reviews = [];
     let comments = [];
@@ -204,12 +204,31 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         if (targetAdvanced?.()) throw failure('stale-base-during-ci', 'The target advanced during CI. Integrate and verify again.');
         const current = await view(number, { signal });
         recheckingReview = false;
-        if (current.headRefOid !== candidate || current.headRefName !== branch ||
-            current.baseRefName !== base || current.isCrossRepository || current.state !== 'OPEN') {
+        if (!matchesCandidate(current, branch, candidate)) {
           throw new Error('PR no longer targets the approved candidate and base');
         }
         if (current.reviewDecision === 'CHANGES_REQUESTED') {
-          const feedback = await reviewFeedback(number, branch, candidate, signal);
+          const remaining = deadline - Date.now();
+          const recheckTimeout = () => failure(
+            'github-review-recheck-timeout', 'Timed out confirming GitHub review feedback', { number }
+          );
+          if (remaining <= 0) throw recheckTimeout();
+          const budget = AbortSignal.timeout(remaining);
+          const reviewSignal = signal ? AbortSignal.any([signal, budget]) : budget;
+          let feedback;
+          try {
+            feedback = await reviewFeedback(number, branch, candidate, reviewSignal);
+            if (feedback.feedbackUnavailable) {
+              const refreshed = await view(number, { signal: reviewSignal });
+              if (!matchesCandidate(refreshed, branch, candidate) || refreshed.reviewDecision !== 'CHANGES_REQUESTED') {
+                feedback = { changed: true };
+              }
+            }
+          } catch (error) {
+            signal?.throwIfAborted();
+            if (budget.aborted) throw recheckTimeout();
+            throw error;
+          }
           if (targetAdvanced?.()) throw failure('stale-base-during-ci', 'The target advanced during CI. Integrate and verify again.');
           if (feedback.changed) {
             recheckingReview = true;
