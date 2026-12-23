@@ -101,6 +101,11 @@
   pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .78rem; background: var(--canvas); padding: .75rem; border-radius: 8px; }
   .log-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: .45rem; margin-top: 1rem; }
   .log-toolbar a { font-size: .82rem; }
+  .log-filters { display: flex; flex-wrap: wrap; align-items: end; gap: .55rem .8rem; margin-top: .75rem; }
+  .log-filters label { display: grid; gap: .2rem; font-size: .82rem; }
+  .log-filters label:first-child { flex: 1 1 14rem; }
+  .log-filters input, .log-filters select { width: 100%; padding: .4rem .55rem; border: 1px solid var(--line); border-radius: 6px; font: inherit; background: var(--surface); color: var(--ink); }
+  .log-count { color: var(--muted); font-size: .8rem; margin-top: .55rem; }
   .execution-history { padding-left: 1.35rem; }
   .execution-history li { margin: .55rem 0; overflow-wrap: anywhere; font-size: .85rem; }
   time { color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -497,8 +502,31 @@
       download.href = `/api/missions/${encodeURIComponent(mission.id)}/log`;
       const runLog = add(details, 'details');
       view.logTitle = add(runLog, 'summary', 'View full run log');
+      const filters = add(runLog, 'div');
+      filters.className = 'log-filters';
+      const search = add(add(filters, 'label', 'Search log'), 'input');
+      search.type = 'search';
+      const role = add(add(filters, 'label', 'Agent or runtime'), 'select');
+      for (const name of ['', 'Product Owner', 'Mission Owner', 'Engineering', 'QA', 'Runtime']) {
+        const option = add(role, 'option', name || 'All roles');
+        option.value = name;
+      }
+      view.logQuery = search;
+      view.logRole = role;
+      view.logCount = add(runLog, 'p');
+      view.logCount.className = 'log-count';
+      view.logCount.setAttribute('role', 'status');
       view.events = add(runLog, 'ol');
       view.runLog = runLog;
+      view.matchedEvents = 0;
+      const applyFilters = () => {
+        view.events.replaceChildren();
+        view.eventsShown = 0;
+        view.matchedEvents = 0;
+        renderHistory(view, view.detail?.events ?? []);
+      };
+      search.addEventListener('input', applyFilters);
+      role.addEventListener('change', applyFilters);
       runLog.addEventListener('toggle', () => {
         if (runLog.open) renderHistory(view, view.detail?.events ?? []);
       });
@@ -669,7 +697,12 @@
     if (view.runLog.open) renderHistory(view, events);
   }
   function renderHistory(view, events) {
+    const text = (view.logQuery.value || '').trim().toLowerCase();
+    const role = view.logRole.value;
     for (const event of events.slice(view.eventsShown)) {
+      if (role && event.role !== role) continue;
+      if (text && !`${event.message} ${JSON.stringify(event.evidence) ?? ''}`.toLowerCase().includes(text)) continue;
+      view.matchedEvents++;
       const item = document.createElement('li');
       view.events.prepend(item);
       const time = add(item, 'time', new Date(event.at).toLocaleString() + ' ');
@@ -682,6 +715,12 @@
       }
     }
     view.eventsShown = events.length;
+    const count = view.matchedEvents;
+    const label = !view.detailLoaded && !events.length ? (view.detailError ? 'Log unavailable' : 'Loading log…') :
+      !count && (text || role) ? 'No matching events' :
+      text || role ? `${count} of ${events.length} events` :
+      `${events.length} ${events.length === 1 ? 'event' : 'events'}`;
+    if (view.logCount.textContent !== label) view.logCount.textContent = label;
   }
   const currency = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 });
   const costLabel = amount => amount > 0 && amount < 0.000001 ? '<$0.000001' : currency.format(amount);
