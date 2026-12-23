@@ -32,7 +32,7 @@ If the request would change the brief, discuss or commission that scope instead.
 If a linked mission has a productQuestion, show the question when the user asks about its status.
 Send an answer to the pod only when the user's message supplies a direction for that specific question.
 If the user accepts an earlier recommendation, resolve that reference in the direction you send. Ask if it is unclear.
-Keep the direction within the existing brief and use the user's actual intent.
+Use the existing brief and recorded product decisions to interpret the answer. Keep the direction within the existing brief.
 
 Return {action:"reply", text} for a plain-text response or a question.
 Return {action:"resume", text, missionId} when the user authorizes continuing an existing resumable mission.
@@ -171,9 +171,10 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const missions = linked.map(mission => {
       const { id, status, brief, blocker, outcome, pr } = mission;
       const canResume = canResumeMission(mission);
+      const productQuestion = pendingQuestion(mission);
       return { id, status, objective: brief?.objective, blocker: blocker?.reason, outcome: outcome?.summary,
-        canResume, ...(canResume && { brief }), ...(pr?.number && { pr: { number: pr.number, url: pr.url } }),
-        productQuestion: pendingQuestion(mission) || undefined };
+        canResume, ...((canResume || productQuestion) && { brief }), ...(pr?.number && { pr: { number: pr.number, url: pr.url } }),
+        productQuestion: productQuestion || undefined, productDecisions: mission.productDecisions?.slice(-6) };
     });
     const input = { repository, base, messages, missions };
     let reply;

@@ -14,6 +14,8 @@ const strings = (value) => Array.isArray(value) && value.every(nonempty);
 const failedAssessmentLimit = 3;
 const assessmentEvents = new Set(['Independent assessment failed to complete',
   'Independent assessment recorded', 'Independent QA reported material verification gaps']);
+const recordedProductDecisions = mission => mission.events.filter(event => event.role === 'Human' &&
+  event.message === 'Recorded product guidance').map(event => event.evidence);
 const requiresReview = failure => failure?.kind === 'provider-policy' || failure?.rejectionUnclassified === true;
 const stopRecovery = failure => requiresReview(failure) || failure?.retryDeferred ||
   ['provider-request', 'provider-quota', 'github-review-required', 'assurance-no-progress'].includes(failure?.kind);
@@ -164,6 +166,7 @@ An API policy or unclassified rejection always requires review and is never a re
     const previousBlocker = mission.blocker ?? mission.events.findLast(event =>
       event.role === 'Runtime' && event.evidence?.during)?.evidence;
     const operatorRequest = resumed ? mission.pendingOperatorRequest : undefined;
+    const productDecisions = recordedProductDecisions(mission);
     delete mission.resumeRequested;
     if (resumed) delete mission.blocker;
     const deadline = runState?.deadline ?? performance.now() + maxRunMs;
@@ -443,8 +446,6 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
       assessmentFailure = assessmentFailure?.message === 'Independent assessment failed to complete'
         ? assessmentFailure.evidence : undefined;
       let productGuidance = mission.events.findLast(event => event.message === 'Recorded product guidance')?.evidence?.guidance;
-      const productDecisions = mission.events.filter(event => event.role === 'Human' &&
-        event.message === 'Recorded product guidance').map(event => event.evidence);
       const history = mission.events.filter(event => event.message === 'Reported delivery outcome').slice(-6).map(event => event.evidence);
       let attempt = mission.deliveryAttempt ?? mission.events.filter(event => event.message === 'Reported delivery outcome').length;
       let assessedThisRun = false;
@@ -945,7 +946,7 @@ ${modelGuidance}
 For engineering or assurance you may optionally include {model, modelReason}.`, {
               brief: mission.brief, plan: mission.plan, modelPolicy,
               blocker: mission.blocker,
-              candidate: mission.candidate, assurance: mission.assurance,
+              candidate: mission.candidate, assurance: mission.assurance, productDecisions,
               completedWork: mission.events.filter(event => ['Candidate captured', 'Independent assessment recorded',
                 'Integrated current target branch'].includes(event.message)).slice(-6),
               previousFailures: mission.events.filter(event => event.message === 'Execution failure detected')
@@ -1205,9 +1206,13 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       const question = mission.productQuestion;
       delete mission.productQuestion;
       delete mission.productQuestionId;
+      const guidance = text.trim();
+      const decision = { question, guidance, ...interpretation };
+      mission.productDecisions = [...recordedProductDecisions(mission), decision].slice(-6)
+        .map(({ question, direction, guidance }) => ({ question, direction: direction ?? guidance }));
       mission.resumeRequested = true;
       mission.status = 'queued';
-      record(mission, 'Human', 'Recorded product guidance', { question, guidance: text.trim(), ...interpretation }, undefined,
+      record(mission, 'Human', 'Recorded product guidance', decision, undefined,
         { conversation, turnEvents });
       start(mission, { alreadyQueued: true });
       return mission.id;

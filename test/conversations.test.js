@@ -382,6 +382,10 @@ test('successive product questions retain short answers, recommendations and ear
       if ([answer, laterAnswer].includes(message)) {
         const mission = input.missions.find(item => item.productQuestion);
         assert.equal(mission.productQuestion, message === answer ? question : followUp);
+        assert.deepEqual(mission.brief, brief);
+        if (message === laterAnswer) {
+          assert.deepEqual(mission.productDecisions, [{ question, direction: 'Preserve filters when switching reports.' }]);
+        }
         return { action: 'answer', text: 'I shared your direction with the pod.', missionId: mission.id,
           direction: message === answer ? 'Preserve filters when switching reports.' : recommendation };
       }
