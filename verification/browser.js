@@ -245,6 +245,11 @@ test('each conversation retains its draft across reloads and clears it only afte
         const thread = threads.find(item => item.id === id);
         return { ...thread, messages: thread.messages.slice(after) };
       },
+      create() {
+        const thread = { id: 'follow-up', title: 'Follow-up', status: 'ready', messages: [] };
+        threads.push(thread);
+        return thread;
+      },
       submit(id, text) {
         if (reject) throw new Error('Temporary send failure');
         const thread = threads.find(item => item.id === id);
@@ -287,6 +292,36 @@ test('each conversation retains its draft across reloads and clears it only afte
   await select('Release');
   await heading('Release');
   assert.equal(await input.inputValue(), 'Review the release checklist');
+
+  for (const [id, name, sent, newer] of [
+    ['release', 'Release', 'Review the release checklist', 'Confirm the release timing'],
+    ['follow-up', 'Follow-up', 'Start a separate discussion', 'Ask for evidence on the next turn']
+  ]) {
+    const requested = Promise.withResolvers();
+    const continueSend = Promise.withResolvers();
+    t.after(() => continueSend.resolve());
+    await page.route(`**/api/conversations/${id}/messages`, async route => {
+      requested.resolve();
+      await continueSend.promise;
+      await route.continue();
+    }, { times: 1 });
+    if (id === 'follow-up') await page.getByRole('button', { name: 'New conversation' }).click();
+    await input.fill(sent);
+    await input.press('Control+Enter');
+    await requested.promise;
+    await input.fill(newer);
+    continueSend.resolve();
+    await page.getByText(sent, { exact: true }).waitFor();
+    await select('Operations');
+    await heading('Operations');
+    await select(name);
+    await heading(name);
+    await page.reload();
+    await heading(name);
+    assert.equal(await input.inputValue(), newer);
+  }
+  await page.getByRole('button', { name: 'New conversation' }).click();
+  assert.equal(await input.inputValue(), '');
 });
 
 test('Product Owner rejection details are copyable without replaying the prompt', async t => {
