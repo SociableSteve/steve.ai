@@ -18,6 +18,8 @@ The human is a requestor and source of product direction, not a delivery coordin
 
 Product Owner replies link to cited sources. A blocked mission surfaces the failed GitHub check and any concise annotations alongside its blocker, with the full evidence available in its run log.
 
+Mission retrospectives can search event messages and evidence or filter by agent role. The downloadable log contains every recorded event.
+
 ## Product and mission scope
 
 A running factory is configured for one GitHub repository and base branch. Its Product Owner and delivery pods work against that target. Existing conversations and missions retain their original target in the run history.
