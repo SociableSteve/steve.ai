@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createAgents } from './agents.js';
@@ -195,8 +195,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     (maxModelCalls !== undefined && (!Number.isSafeInteger(maxModelCalls) || maxModelCalls < 1))) {
     throw new Error('Set FACTORY_REPOSITORY (owner/repo), FACTORY_CHECKS (comma-separated names) and OPENAI_API_KEY. Configured resource limits must be positive integers.');
   }
+  const rustToolchain = env.FACTORY_RUST_TOOLCHAIN ? resolve(env.FACTORY_RUST_TOOLCHAIN) : undefined;
+  if (rustToolchain && !['cargo', 'rustc'].every(tool => existsSync(resolve(rustToolchain, 'bin', tool)))) {
+    throw new Error('FACTORY_RUST_TOOLCHAIN must point to an installed toolchain with Cargo and rustc');
+  }
   const agent = createAgents({
-    apiKey: env.OPENAI_API_KEY, model, models, escalationModels, prices, maxTurns, maxCompletionTokens, retryTransient: true
+    apiKey: env.OPENAI_API_KEY, model, models, escalationModels, prices, maxTurns, maxCompletionTokens, rustToolchain, retryTransient: true
   });
   const remote = github({ repository, base, checks, assuranceWorkflow, deploymentEnvironment: env.FACTORY_DEPLOYMENT_ENVIRONMENT });
   const factory = createFactory({
