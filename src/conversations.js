@@ -31,10 +31,13 @@ resume that mission when the requested work fits its existing brief. Status ques
 If the request would change the brief, discuss or commission that scope instead. Do not resume a mission for a provider rejection.
 If a linked mission has a productQuestion, show the question when the user asks about its status.
 Send an answer to the pod only when the user's message supplies a direction for that specific question.
+If the user accepts an earlier recommendation, resolve that reference in the direction you send. Ask if it is unclear.
+Keep the direction within the existing brief and use the user's actual intent.
 
 Return {action:"reply", text} for a plain-text response or a question.
 Return {action:"resume", text, missionId} when the user authorizes continuing an existing resumable mission.
-Return {action:"answer", text, missionId} when the user answers the linked mission's product question.
+Return {action:"answer", text, missionId, direction} when the user answers the linked mission's product question.
+The direction is a concise description of what the user authorized, with any relevant conversational reference resolved.
 Return {action:"commission", text, brief} when the request authorizes delivery. The brief has an objective
 string, nonempty requirements and acceptance arrays of strings, and constraints and assumptions arrays of strings.
 The reply should describe the commission and any material assumptions, without claiming work has been delivered.`;
@@ -45,7 +48,7 @@ function validate(decision, missions, canInspect = false) {
   if (decision?.action === 'reply' && text(decision.text)) return;
   if (decision?.action === 'resume' && text(decision.text) &&
       missions.some(mission => mission.id === decision.missionId && mission.canResume)) return;
-  if (decision?.action === 'answer' && text(decision.text) &&
+  if (decision?.action === 'answer' && text(decision.text) && text(decision.direction) && decision.direction.length <= 2000 &&
       missions.some(mission => mission.id === decision.missionId && mission.productQuestion)) return;
   if (decision?.action === 'commission' && text(decision.text) && validBrief(decision.brief)) return;
   return 'Return a valid reply, complete commission, authorized resume, product answer, or repository inspection request if available';
@@ -233,9 +236,10 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       if (decision.action === 'commission') commission(complete, reply, decision.brief, turnEvents);
       else if (decision.action === 'resume') resumeMission(complete, reply, decision.missionId, turnEvents);
       else if (decision.action === 'answer') {
-        answerMission(complete, reply, linked.find(mission => mission.id === decision.missionId), turnEvents);
-      }
-      else store.saveConversation(complete);
+        const question = linked.find(mission => mission.id === decision.missionId);
+        const context = messages.slice(-7, -1).map(({ role, text }) => ({ role, text: text.slice(0, 1200).toWellFormed() }));
+        answerMission(complete, reply, question, { direction: decision.direction.trim(), context }, turnEvents);
+      } else store.saveConversation(complete);
     } catch (error) {
       const observed = turnEvents.findLast(event => event.evidence?.kind === error.failure?.kind &&
         event.evidence?.requestId === error.failure?.requestId);

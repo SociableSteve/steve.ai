@@ -356,25 +356,40 @@ test('the Product Owner can resume an older linked mission explicitly requested 
   assert.equal(mission.events.find(event => event.message === 'Resume requested').evidence.operatorRequest, directive);
 });
 
-test('a material product question can be answered from the linked conversation', async t => {
+test('successive product questions retain short answers, recommendations and earlier decisions', async t => {
   const question = 'Should users keep filters after switching reports?';
+  const followUp = 'Should sorting be shared between reports?';
   const answer = 'Yes.';
-  const decision = { question, guidance: answer };
+  const laterAnswer = 'Use your recommendation.';
+  const recommendation = 'Keep sorting local to each report.';
+  function verifyDecisions(decisions) {
+    assert.equal(decisions.length, 2);
+    assert.equal(decisions[0].question, question);
+    assert.equal(decisions[0].guidance, answer);
+    assert.equal(decisions[0].direction, 'Preserve filters when switching reports.');
+    assert.equal(decisions[1].question, followUp);
+    assert.equal(decisions[1].guidance, laterAnswer);
+    assert.equal(decisions[1].direction, recommendation);
+    assert.ok(decisions[1].context.some(message => message.role === 'Product Owner' && message.text === recommendation));
+  }
   let engineeringCalls = 0;
   let qaCalls = 0;
   const f = await fixture(t, async (role, instructions, input, { beforeModel }) => {
     beforeModel();
     if (role === 'Product Owner' && instructions.includes('primary point of contact')) {
-      if (input.messages.at(-1).text === answer) {
-        const [mission] = input.missions;
-        assert.equal(mission.productQuestion, question);
-        return { action: 'answer', text: 'I shared your direction with the pod.', missionId: mission.id };
+      const message = input.messages.at(-1).text;
+      if (message === 'What do you recommend for sorting?') return { action: 'reply', text: recommendation };
+      if ([answer, laterAnswer].includes(message)) {
+        const mission = input.missions.find(item => item.productQuestion);
+        assert.equal(mission.productQuestion, message === answer ? question : followUp);
+        return { action: 'answer', text: 'I shared your direction with the pod.', missionId: mission.id,
+          direction: message === answer ? 'Preserve filters when switching reports.' : recommendation };
       }
       return { action: 'commission', text: 'I’ve commissioned the filter mission.', brief };
     }
     if (role === 'Mission Owner') {
-      if (input.productDecision) {
-        assert.deepEqual(input.productDecision, decision);
+      if (input.productDecisions?.length === 2) {
+        verifyDecisions(input.productDecisions);
         return { action: 'ready', summary: 'The confirmed filter behavior is verified' };
       }
       if (input.previousAction) return { action: 'product', summary: 'Confirm whether filters are shared across reports.' };
@@ -385,11 +400,13 @@ test('a material product question can be answered from the linked conversation',
       return { summary: 'The current behavior preserves filters', verification: 'Read README', gaps: [] };
     }
     if (role === 'QA') {
-      if (++qaCalls === 2) assert.deepEqual(input.productDecision, decision);
+      if (++qaCalls === 2) verifyDecisions(input.productDecisions);
       return { passed: true, findings: 'Filters stay selected', verification: 'Read README', gaps: [] };
     }
-    if (instructions.includes('Advise the Mission Owner')) return { question };
-    assert.deepEqual(input.productDecision, decision);
+    if (instructions.includes('Advise the Mission Owner')) {
+      return { question: input.productDecisions.length ? followUp : question };
+    }
+    verifyDecisions(input.productDecisions);
     return { accepted: true, reason: 'The original brief matches the product decision' };
   });
   const thread = await f.create();
@@ -403,6 +420,11 @@ test('a material product question can be answered from the linked conversation',
   }
   store.close();
   await f.send(thread.id, answer);
+  await until(() => f.detail(thread.id), item => item.status === 'ready' &&
+    item.missions.find(item => item.id === mission.id)?.productQuestion === followUp);
+  await f.send(thread.id, 'What do you recommend for sorting?');
+  await until(() => f.detail(thread.id), item => item.status === 'ready' && item.messages.at(-1).text === recommendation);
+  await f.send(thread.id, laterAnswer);
   const complete = await until(() => f.detail(thread.id), item => item.status === 'failed' ||
     item.missions.find(item => item.id === mission.id)?.status === 'satisfied');
   assert.equal(complete.status, 'ready', complete.error?.message);
