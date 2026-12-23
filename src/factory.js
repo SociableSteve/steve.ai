@@ -570,16 +570,28 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         phase(mission, 'publication', 'Runtime', 'Publishing the independently verified candidate');
         await git(engineering, 'push', '--', remote.remote, `${mission.candidate}:refs/heads/${mission.branch}`);
         checkTime();
-        await requireCurrentBase();
+        if (!await requireCurrentBase()) {
+          throw Object.assign(new Error('Target advanced during delivery; reconcile and verify the new candidate'), {
+            failure: { kind: 'stale-base' }
+          });
+        }
         mission.pr = await remote.publish(mission);
         checkTime();
-        await requireCurrentBase();
+        if (!await requireCurrentBase()) {
+          throw Object.assign(new Error('Target advanced during delivery; reconcile and verify the new candidate'), {
+            failure: { kind: 'stale-base' }
+          });
+        }
         phase(mission, 'ci', 'Runtime', 'Waiting for GitHub CI', { url: mission.pr.url });
         const checks = await remote.waitForChecks(mission.pr.number, mission.branch, mission.candidate);
         record(mission, 'Runtime', 'GitHub CI passed', checks);
         requireEvidence();
         checkTime();
-        await requireCurrentBase();
+        if (!await requireCurrentBase()) {
+          throw Object.assign(new Error('Target advanced during delivery; reconcile and verify the new candidate'), {
+            failure: { kind: 'stale-base' }
+          });
+        }
         checkTime();
         mission.mergePending = true;
         phase(mission, 'merge', 'Runtime', 'Merging the verified PR');
