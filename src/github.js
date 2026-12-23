@@ -108,20 +108,27 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         const submitted = current.reviews.nodes.filter(item => item?.commit?.oid && item.state !== 'PENDING').reverse();
         const comparable = submitted.filter(item => item.commit.oid === headRefOid);
         const historical = submitted.filter(item => item.commit.oid !== headRefOid);
+        let truncated = comparable.length > 4 || historical.length > 2 ||
+          current.reviews.totalCount > current.reviews.nodes.length;
         function details(items, limit) {
-          return items.slice(0, limit).map(item => ({
-            reviewer: item.author?.login, state: item.state, commit: item.commit.oid, url: item.url,
-            summary: item.body?.slice(0, 750).toWellFormed(),
-            comments: item.comments.nodes.map(comment => ({
-              path: comment.path.slice(0, 200).toWellFormed(), line: comment.line, url: comment.url,
-              text: comment.body.slice(0, 500).toWellFormed()
-            })),
-            commentsTruncated: item.comments.totalCount > item.comments.nodes.length
-          }));
+          return items.slice(0, limit).map(item => {
+            const commentsTruncated = item.comments.totalCount > item.comments.nodes.length ||
+              item.comments.nodes.some(comment => comment.body.length > 500 || comment.path.length > 200);
+            const summaryTruncated = item.body?.length > 750;
+            truncated ||= summaryTruncated || commentsTruncated;
+            return {
+              reviewer: item.author?.login, state: item.state, commit: item.commit.oid, url: item.url,
+              summary: item.body?.slice(0, 750).toWellFormed(), summaryTruncated,
+              comments: item.comments.nodes.map(comment => ({
+                path: comment.path.slice(0, 200).toWellFormed(), line: comment.line, url: comment.url,
+                text: comment.body.slice(0, 500).toWellFormed()
+              })),
+              commentsTruncated
+            };
+          });
         }
         return {
-          decision: current.reviewDecision, current: details(comparable, 4), earlier: details(historical, 2),
-          truncated: comparable.length > 4 || historical.length > 2 || current.reviews.totalCount > current.reviews.nodes.length
+          decision: current.reviewDecision, current: details(comparable, 4), earlier: details(historical, 2), truncated
         };
       } catch {
         signal?.throwIfAborted();

@@ -55,6 +55,7 @@ test('linked PR review evidence distinguishes revisions, reports limits and reje
     }] }
   });
   let headRefOid = candidate;
+  let oneReview = false;
   const remote = github({
     repository: 'example/workspace', base: 'main', checks: ['test'],
     async execute(file, args) {
@@ -63,7 +64,10 @@ test('linked PR review evidence distinguishes revisions, reports limits and reje
       assert.deepEqual(args.slice(4), ['-f', 'owner=example', '-f', 'repo=workspace', '-F', 'number=1']);
       return JSON.stringify({ data: { repository: { pullRequest: {
         headRefOid, reviewDecision: 'REVIEW_REQUIRED',
-        reviews: { totalCount: 13, nodes: [
+        reviews: oneReview ? { totalCount: 1, nodes: [
+          { ...review(candidate, 'COMMENTED', 'x'.repeat(900)),
+            comments: { ...review(candidate, 'COMMENTED', '').comments, totalCount: 1 } }
+        ] } : { totalCount: 13, nodes: [
           review(target, 'CHANGES_REQUESTED', 'Earlier implementation'),
           review(candidate, 'APPROVED', 'Current revision'),
           review(candidate, 'PENDING', 'This has not been submitted')
@@ -81,6 +85,12 @@ test('linked PR review evidence distinguishes revisions, reports limits and reje
     path: 'src/server.js', line: 41, url: 'https://github.com/example/workspace/pull/1#discussion_r20',
     text: 'a'.repeat(499) + '�'
   });
+  oneReview = true;
+  const clipped = await remote.reviewDetails(checked);
+  assert.equal(clipped.truncated, true);
+  assert.equal(clipped.current[0].summaryTruncated, true);
+  assert.equal(clipped.current[0].summary.length, 750);
+  assert.equal(clipped.current[0].commentsTruncated, true);
   headRefOid = target;
   assert.deepEqual(await remote.reviewDetails(checked), { headChanged: true });
   await assert.rejects(remote.reviewDetails({ number: '1' }), /Invalid pull request number/);
