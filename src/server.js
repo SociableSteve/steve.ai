@@ -73,7 +73,7 @@ export function web(factory) {
         return json(201, factory.conversation.create());
       } catch (error) { return json(error.status ?? 400, { error: error.message }); }
     }
-    const conversationMatch = /^\/api\/conversations\/([^/]+)(?:\/(messages|retry|log))?$/.exec(url.pathname);
+    const conversationMatch = /^\/api\/conversations\/([^/]+)(?:\/(messages|retry|title|log))?$/.exec(url.pathname);
     if (conversationMatch) {
       const action = conversationMatch[2];
       const posting = action && action !== 'log';
@@ -88,7 +88,8 @@ export function web(factory) {
           return json(200, log);
         }
         if (posting) {
-          const { text } = await readJson(request);
+          const { text, title } = await readJson(request);
+          if (action === 'title') return json(200, factory.conversation.rename(id, title));
           const idResult = action === 'retry' ? factory.conversation.retry(id) : factory.conversation.submit(id, text);
           return json(202, { id: idResult });
         }

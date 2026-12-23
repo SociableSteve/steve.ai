@@ -8,6 +8,11 @@
   const listEmpty = byId('conversation-list-empty');
   const createButton = byId('new-conversation');
   const title = byId('thread-title');
+  const renameButton = byId('rename-conversation');
+  const renameForm = byId('conversation-rename');
+  const renameInput = byId('conversation-name');
+  const renameSave = renameForm.querySelector('button[type="submit"]');
+  const renameError = byId('rename-error');
   const target = byId('thread-target');
   const log = byId('conversation-log');
   const content = byId('thread-content');
@@ -110,6 +115,7 @@
   function renderConversation(thread) {
     selected = thread;
     title.textContent = thread?.title ?? (selectedId ? 'Loading conversation…' : 'Product Owner');
+    renameButton.hidden = !thread || !renameForm.hidden;
     target.hidden = !thread?.target?.repository;
     target.textContent = thread?.target ? `${thread.target.repository} · ${thread.target.base}` : '';
     log.hidden = !thread;
@@ -202,6 +208,8 @@
     else drafts.delete(selectedId);
     selectedId = id;
     input.value = drafts.get(id) ?? '';
+    renameForm.hidden = true;
+    renameError.textContent = '';
     renderConversation(null);
   }
 
@@ -245,6 +253,40 @@
     select(null);
     location.hash = '#conversations';
     input.focus();
+  });
+
+  function closeRename() {
+    renameForm.hidden = true;
+    renameError.textContent = '';
+    renameButton.hidden = !selected;
+    renameButton.focus();
+  }
+  renameButton.addEventListener('click', () => {
+    renameInput.value = selected.title;
+    renameForm.hidden = false;
+    renameButton.hidden = true;
+    renameInput.focus();
+    renameInput.select();
+  });
+  byId('cancel-rename').addEventListener('click', closeRename);
+  renameForm.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !event.isComposing) closeRename();
+  });
+  renameForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!selectedId || renameSave.disabled) return;
+    const id = selectedId;
+    renameSave.disabled = true;
+    renameError.textContent = '';
+    try {
+      await api(`/api/conversations/${encodeURIComponent(id)}/title`, { title: renameInput.value });
+      if (id === selectedId) {
+        closeRename();
+        await load();
+      }
+    } catch (error) {
+      if (id === selectedId) renameError.textContent = error.message;
+    } finally { renameSave.disabled = false; }
   });
 
   form.addEventListener('submit', async event => {

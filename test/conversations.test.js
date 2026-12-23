@@ -255,6 +255,27 @@ test('exploratory conversation events are downloadable before and after the repl
   assert.deepEqual(restarted.conversation.log(thread.id).events, complete.events);
 });
 
+test('renaming a conversation survives a concurrent Product Owner reply and a restart', async t => {
+  let finishReply;
+  const replyGate = new Promise(resolve => { finishReply = resolve; });
+  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel }) => {
+    beforeModel();
+    await replyGate;
+    return { action: 'reply', text: 'Here are the current requirements.' };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'Tell me about the product');
+  assert.equal((await f.detail(thread.id)).status, 'working');
+  const renamed = await f.post(`/api/conversations/${thread.id}/title`, { title: '  Release planning  ' });
+  assert.equal(renamed.title, 'Release planning');
+  finishReply();
+  const complete = await until(() => f.detail(thread.id), item => item.status === 'ready');
+  assert.equal(complete.title, 'Release planning');
+  assert.equal(complete.messages.length, 2);
+  const restarted = await f.restart();
+  assert.equal(restarted.conversation.get(thread.id).title, 'Release planning');
+});
+
 test('a PO policy rejection preserves diagnostics, blocks replay, and leaves another conversation available', async t => {
   let calls = 0;
   const f = await fixture(t, async (_role, _instructions, input, { beforeModel, record }) => {

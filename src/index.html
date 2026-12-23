@@ -143,6 +143,12 @@
   .thread { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-height: 32rem; }
   .thread-header { border-bottom: 1px solid var(--line); padding: .95rem 1.2rem; display: grid; gap: .1rem; }
   .thread-header h2 { overflow-wrap: anywhere; }
+  .thread-title-row { display: flex; align-items: start; justify-content: space-between; gap: .6rem; }
+  .thread-title-row button { flex-shrink: 0; font-size: .8rem; }
+  .thread-rename { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem; margin-top: .4rem; }
+  .thread-rename input { min-width: 0; flex: 1 1 10rem; padding: .4rem .6rem; border: 1px solid var(--line); border-radius: 7px; font: inherit; color: var(--ink); }
+  .thread-rename p { flex-basis: 100%; }
+  .thread-rename p:empty { display: none; }
   .thread-header p { color: var(--muted); font-size: .84rem; }
   .thread-header a { width: fit-content; font-size: .82rem; }
   .thread-content { min-width: 0; max-height: max(28rem, calc(100dvh - 24rem)); overflow-y: auto; padding: 1.2rem; }
@@ -204,9 +210,18 @@
     </aside>
     <section class="thread" aria-labelledby="thread-title">
       <header class="thread-header">
-        <h2 id="thread-title">Product Owner</h2>
+        <div class="thread-title-row">
+          <h2 id="thread-title">Product Owner</h2>
+          <button id="rename-conversation" type="button" hidden>Rename</button>
+        </div>
         <p id="thread-target" hidden></p>
         <a id="conversation-log" hidden>Download conversation log</a>
+        <form id="conversation-rename" class="thread-rename" hidden>
+          <input id="conversation-name" type="text" aria-label="Conversation name" maxlength="64" required>
+          <button type="submit">Save name</button>
+          <button id="cancel-rename" type="button">Cancel</button>
+          <p id="rename-error" role="status"></p>
+        </form>
       </header>
       <div id="thread-content" class="thread-content">
         <div id="thread-empty" class="thread-empty">
