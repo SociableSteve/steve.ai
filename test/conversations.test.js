@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm, mkdir, writeFile } from 'node:fs/promises';
+import { get } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -27,6 +28,50 @@ const brief = {
   acceptance: ['The documented selection survives reopening'],
   constraints: [], assumptions: []
 };
+
+test('shutdown drains active conversation exports and aborts stalled downloads at the deadline', async t => {
+  for (const stalled of [false, true]) {
+    let closed = false;
+    let emitted = 0;
+    const count = 160;
+    const body = 'a'.repeat(96_000);
+    const factory = {
+      conversation: {
+        log: () => ({
+          thread: { id: 'fixture', messages: [] },
+          events: (function* () {
+            while (emitted < count) {
+              assert.equal(closed, false, 'SQLite must remain available while exports read more batches');
+              yield { sequence: ++emitted, body };
+            }
+          })()
+        })
+      },
+      async shutdown({ drain }) {
+        await drain;
+        closed = true;
+      }
+    };
+    const server = web(factory, { exportDrainMs: stalled ? 50 : 5000 }).listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const request = get(`http://127.0.0.1:${server.address().port}/api/conversations/fixture/log`);
+    t.after(() => request.destroy());
+    const [response] = await once(request, 'response');
+    assert.equal(response.statusCode, 200);
+    if (stalled) response.on('error', () => {});
+    assert.ok(emitted < count);
+    const shutdown = server.shutdown();
+    assert.equal(closed, false);
+    const received = stalled ? undefined : once(response, 'end');
+    if (!stalled) response.resume();
+    await shutdown;
+    await received;
+    assert.equal(closed, true);
+    assert.equal(response.complete, !stalled);
+    if (stalled) assert.ok(emitted < count);
+    else assert.equal(emitted, count);
+  }
+});
 
 async function fixture(t, agent, setupRemote) {
   const root = await mkdtemp(join(tmpdir(), 'steve-conversation-'));

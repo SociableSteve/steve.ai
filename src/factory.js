@@ -1310,7 +1310,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
   });
   scheduleReviewPoll();
   let shutdownTask;
-  function shutdown() {
+  function shutdown({ drain } = {}) {
     if (shutdownTask) return shutdownTask;
     closing = true;
     const conversationsStopped = conversation.close();
@@ -1318,7 +1318,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     clearTimeout(reviewTimer);
     reviewObserver?.abort(stopping);
     for (const controller of active.values()) controller.abort(stopping);
-    shutdownTask = Promise.allSettled([conversationsStopped, reviewTask, ...runners.values()]).then(() => store.close());
+    shutdownTask = Promise.allSettled([conversationsStopped, reviewTask, drain, ...runners.values()]).then(() => store.close());
     return shutdownTask;
   }
   return { list, listVisible, listSummaries, detail, history: store.history, archive, submit, resume, cancel, conversation,

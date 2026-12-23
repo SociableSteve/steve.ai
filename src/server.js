@@ -53,8 +53,10 @@ async function readJson(request) {
   return payload;
 }
 
-export function web(factory) {
-  return createServer(async (request, response) => {
+export function web(factory, { exportDrainMs = 5000 } = {}) {
+  const exports = new Map();
+  let shutdownTask;
+  const server = createServer(async (request, response) => {
     const address = response.socket.localPort;
     if (![`127.0.0.1:${address}`, `localhost:${address}`].includes(request.headers.host)) {
       response.writeHead(403).end();
@@ -63,6 +65,7 @@ export function web(factory) {
     const json = (status, value) => response.writeHead(status, {
       'Content-Type': 'application/json', 'Cache-Control': 'no-store'
     }).end(JSON.stringify(value));
+    if (shutdownTask) return json(503, { error: 'The factory is stopping' });
     if (request.method === 'GET' && request.url === '/') {
       response.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8', 'X-Frame-Options': 'DENY',
@@ -105,7 +108,12 @@ export function web(factory) {
             'Content-Type': 'application/json', 'Cache-Control': 'no-store',
             'Content-Disposition': `attachment; filename="steve-conversation-${name}.json"`
           });
-          await pipeline(Readable.from(conversationExport(log), { objectMode: false }), response);
+          const controller = new AbortController();
+          const transfer = pipeline(Readable.from(conversationExport(log), { objectMode: false }), response,
+            { signal: controller.signal });
+          exports.set(transfer, controller);
+          try { await transfer; }
+          finally { exports.delete(transfer); }
           return;
         }
         if (posting) {
@@ -196,6 +204,18 @@ export function web(factory) {
       json(error.status ?? 400, { error: error.message });
     }
   });
+  server.shutdown = () => {
+    if (shutdownTask) return shutdownTask;
+    server.close();
+    const deadline = setTimeout(() => {
+      for (const controller of exports.values()) controller.abort();
+    }, exportDrainMs);
+    deadline.unref();
+    const drain = Promise.allSettled(exports.keys()).finally(() => clearTimeout(deadline));
+    shutdownTask = factory.shutdown({ drain });
+    return shutdownTask;
+  };
+  return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
@@ -249,13 +269,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   });
   const port = Number(env.PORT || 3000);
   const server = web(factory).listen(port, '127.0.0.1', () => console.log(`steve.ai at http://127.0.0.1:${server.address().port}`));
-  let shuttingDown = false;
-  async function shutdown() {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    server.close();
-    await factory.shutdown();
-  }
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', server.shutdown);
+  process.on('SIGTERM', server.shutdown);
 }
