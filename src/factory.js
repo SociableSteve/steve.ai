@@ -38,10 +38,10 @@ async function cloneBranch(signal, directory, workspace, remote, base) {
 }
 
 export function createFactory({ data, repository, base, agent, remote,
-  maxModelCalls, maxRunMs = 30 * 60_000, maxConcurrentMissions = Infinity, recoverOnStartup = true,
+  maxModelCalls, maxRunMs = 30 * 60_000, maxConcurrentMissions = Infinity, recoverOnStartup = true, reviewPollMs = 30_000,
   model = defaultModel, models = {}, escalationModels = [], prices }) {
   if ((maxModelCalls !== undefined && (!Number.isSafeInteger(maxModelCalls) || maxModelCalls < 1)) ||
-      !Number.isSafeInteger(maxRunMs) || maxRunMs < 1 || maxRunMs > 2_147_483_647 ||
+      ![maxRunMs, reviewPollMs].every(ms => Number.isSafeInteger(ms) && ms >= 1 && ms <= 2_147_483_647) ||
       (maxConcurrentMissions !== Infinity && (!Number.isSafeInteger(maxConcurrentMissions) || maxConcurrentMissions < 1))) {
     throw new Error('Invalid mission resource limits');
   }
@@ -81,7 +81,7 @@ An API policy or unclassified rejection always requires review and is never a re
   const stopping = Object.assign(new Error('The factory stopped before this mission finished.'), { code: 'FACTORY_STOPPING' });
   let closing = false;
   const { list, read, save } = store;
-  const idleStatuses = new Set(['clarification', 'blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled']);
+  const idleStatuses = new Set(['clarification', 'awaiting-review', 'blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled']);
   const terminalStatuses = new Set(['blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled']);
   const listVisible = (archived = false) => list().filter(mission => archived ? mission.archived === true : mission.archived !== true);
   // Explicit projection keeps future mission fields from accidentally exposing execution payloads.
@@ -158,6 +158,7 @@ An API policy or unclassified rejection always requires review and is never a re
   async function execute(mission, controller, runState) {
     const resumed = mission.resumeRequested === true;
     const autonomousRecovery = Boolean(mission.recovery);
+    const parkedReview = mission.reviewWait;
     const previousBlocker = mission.blocker ?? mission.events.findLast(event =>
       event.role === 'Runtime' && event.evidence?.during)?.evidence;
     delete mission.resumeRequested;
@@ -369,11 +370,19 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
         '-c', 'commit.gpgSign=false'];
       let targetTip;
       let deferTargetReconciliation = false;
-      async function integrateTarget() {
+      async function integrateTarget({ markAdvance = false } = {}) {
+        function advance(state) {
+          if (markAdvance) mission.targetAdvance = { revision: targetTip, state };
+        }
         if (mergeInProgress()) {
           const paths = await conflictPaths();
-          return paths.length ? paths : mission.events.findLast(event =>
+          const conflicts = paths.length ? paths : mission.events.findLast(event =>
             event.message === 'Target integration needs conflict resolution')?.evidence.paths ?? [];
+          if (markAdvance && (mission.targetAdvance?.revision !== targetTip || mission.targetAdvance.state !== 'conflict')) {
+            advance('conflict');
+            record(mission, 'Runtime', 'Target integration needs conflict resolution', { target: targetTip, paths: conflicts });
+          }
+          return conflicts;
         }
         const head = await git(engineering, 'rev-parse', 'HEAD');
         if (await git(engineering, 'merge-base', head, targetTip) !== targetTip) {
@@ -382,15 +391,16 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
           } catch (error) {
             const paths = await conflictPaths();
             if (!mergeInProgress() || !paths.length) throw error;
+            advance('conflict');
             record(mission, 'Runtime', 'Target integration needs conflict resolution', { target: targetTip, paths });
             return paths;
           }
         }
         if (targetTip !== currentBase()) {
+          const head = await git(engineering, 'rev-parse', 'HEAD');
           mission.integratedBase = targetTip;
-          record(mission, 'Runtime', 'Integrated current target branch', {
-            base, target: targetTip, head: await git(engineering, 'rev-parse', 'HEAD')
-          });
+          advance('integrated');
+          record(mission, 'Runtime', 'Integrated current target branch', { base, target: targetTip, head });
         }
         return [];
       }
@@ -404,7 +414,7 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
           throw new Error('Target branch history changed non-fast-forward. Human investigation is required.');
         }
         const beforeReconcile = await currentCandidate();
-        const conflicts = await integrateTarget();
+        const conflicts = await integrateTarget({ markAdvance: true });
         if (conflicts.length) {
           mission.targetAdvance = { revision: targetTip, detectedAt: new Date().toISOString(), state: 'conflict' };
           recovery = { candidate: await currentCandidate(), target: targetTip, conflicts, unfinished: true };
@@ -514,10 +524,8 @@ For an engineering or assurance action, you may optionally include {model, model
           }
         }
         const baseBeforeIntegration = currentBase();
-        const conflicts = targetTip && !deferTargetReconciliation ? await integrateTarget() : [];
-        if (targetTip && (conflicts.length || currentBase() !== baseBeforeIntegration) && autonomousRecovery) {
-          mission.targetAdvance = { revision: targetTip, state: conflicts.length ? 'conflict' : 'integrated' };
-        }
+        const conflicts = targetTip && !deferTargetReconciliation
+          ? await integrateTarget({ markAdvance: autonomousRecovery || Boolean(parkedReview) }) : [];
         const candidate = await git(engineering, 'rev-parse', 'HEAD');
         const unfinished = hadPendingWork || mergeInProgress();
         if (!deferTargetReconciliation) recovery = undefined;
@@ -545,8 +553,9 @@ For an engineering or assurance action, you may optionally include {model, model
               record(mission, 'Runtime', 'Could not refresh GitHub check evidence for the preserved candidate');
             }
           }
-          reusePublishedCandidate = mission.recoveredOnStartup === true && !autonomousRecovery &&
-            previousBlocker?.during === 'ci' && Boolean(mission.pr?.number) && !unfinished &&
+          reusePublishedCandidate = ((parkedReview && parkedReview.candidate === mission.candidate) ||
+            (mission.recoveredOnStartup === true && previousBlocker?.during === 'ci')) &&
+            !autonomousRecovery && Boolean(mission.pr?.number) && !unfinished &&
             baseBeforeIntegration === currentBase() && targetTip === currentBase() && evidenceApplies();
           if (reusePublishedCandidate) {
             // The verified commit was already published. Recheck the existing PR
@@ -788,8 +797,10 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
       }
       try {
         if (reusePublishedCandidate) {
+          delete mission.reviewWait;
           phase(mission, 'ci', 'Runtime', 'Rechecking GitHub CI for the verified PR', { url: mission.pr.url });
         } else {
+          delete mission.reviewWait;
           releasePublication = await acquirePublication(signal);
           if (!await requireCurrentBase() && !await reconcileCandidateForPublication()) {
             return await recoverTarget('Verify the reconciled candidate. Engineering must resolve any unfinished integration first.');
@@ -836,12 +847,18 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         let checks;
         try {
           checks = await remote.waitForChecks(mission.pr.number, mission.branch, mission.candidate, {
-            signal, assuranceKey,
+            signal, assuranceKey, deferReview: Boolean(remote.lookup),
             targetAdvanced: () => mission.targetAdvance?.state === 'pending',
             onReviewWait: () => record(mission, 'Runtime', 'Waiting for a required GitHub review', { url: mission.pr.url })
           });
         } catch (error) {
           if (error.failure?.kind === 'stale-base-during-ci') return await recoverTarget(error.message);
+          if (error.failure?.kind === 'github-review-required' && remote.lookup) {
+            mission.reviewWait = { candidate: mission.candidate, number: mission.pr.number, assuranceKey };
+            phase(mission, 'awaiting-review', 'Runtime', 'Waiting for a required GitHub review', { url: mission.pr.url });
+            scheduleReviewPoll();
+            return;
+          }
           throw error;
         }
         checkTime();
@@ -960,6 +977,71 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
   const active = new Map();
   const activeMissions = new Map();
   const runners = new Map();
+  let reviewTimer;
+  let reviewTask;
+  let reviewObserver;
+  function pendingReviews() {
+    return store.pendingReviews().filter(mission => mission.reviewWait &&
+      mission.target?.repository === repository && mission.target?.base === base);
+  }
+  function waitingMission(snapshot) {
+    const mission = read(snapshot.id);
+    if (mission?.status === 'awaiting-review' && mission.reviewWait?.candidate === snapshot.reviewWait.candidate &&
+        mission.reviewWait.number === snapshot.reviewWait.number) return mission;
+  }
+  async function reconcileReviews(signal) {
+    for (const snapshot of pendingReviews()) {
+      let pull;
+      try { pull = await remote.lookup(snapshot.reviewWait.number, { signal }); }
+      catch (error) {
+        if (signal.aborted) return;
+        const mission = waitingMission(snapshot);
+        if (mission && !mission.reviewWait.lookupUnavailable) {
+          mission.reviewWait.lookupUnavailable = true;
+          record(mission, 'Runtime', 'GitHub review status unavailable', { reason: error.message });
+        }
+        continue;
+      }
+      if (signal.aborted) return;
+      const mission = waitingMission(snapshot);
+      if (!mission) continue;
+      const matches = pull.headRefOid === mission.reviewWait.candidate && pull.headRefName === mission.branch &&
+        pull.baseRefName === base && !pull.isCrossRepository;
+      if (!matches || !['OPEN', 'MERGED'].includes(pull.state)) {
+        delete mission.reviewWait;
+        const reason = 'The pull request changed or closed while waiting for review';
+        mission.blocker = { during: 'ci', reason, failure: { kind: 'github-pr-changed', url: mission.pr.url } };
+        phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
+      } else if (pull.state === 'MERGED' || pull.reviewDecision !== 'REVIEW_REQUIRED' ||
+          remote.hasFailedChecks?.(pull, { assuranceKey: mission.reviewWait.assuranceKey })) {
+        if (pull.state === 'MERGED') mission.mergePending = true;
+        mission.resumeRequested = true;
+        delete mission.recoveredOnStartup;
+        phase(mission, 'queued', 'Runtime', 'Rechecking GitHub status after waiting for review', {
+          url: mission.pr.url, decision: pull.reviewDecision
+        });
+        start(mission);
+      } else if (mission.reviewWait.lookupUnavailable) {
+        delete mission.reviewWait.lookupUnavailable;
+        record(mission, 'Runtime', 'Waiting for a required GitHub review', { url: mission.pr.url });
+      }
+    }
+  }
+  function scheduleReviewPoll() {
+    if (closing || !remote.lookup || reviewTimer || reviewTask || !pendingReviews().length) return;
+    reviewTimer = setTimeout(() => {
+      reviewTimer = undefined;
+      reviewObserver = new AbortController();
+      reviewTask = reconcileReviews(reviewObserver.signal).catch(error => {
+        console.error(`Could not reconcile GitHub reviews: ${error.message}`);
+      }).finally(() => {
+        reviewObserver = undefined;
+        reviewTask = undefined;
+        scheduleReviewPoll();
+      });
+    }, reviewPollMs);
+    reviewTimer.unref();
+  }
   const waitingMissions = new Map();
   function startNextMission() {
     if (closing || active.size >= maxConcurrentMissions || !waitingMissions.size) return;
@@ -1113,13 +1195,18 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
   }
   function cancel(id) {
     const waiting = waitingMissions.get(id);
-    const mission = waiting ?? activeMissions.get(id);
-    if (!mission || idleStatuses.has(mission.status)) throw new Error('Only queued or active missions can be cancelled');
+    const running = activeMissions.get(id);
+    const mission = waiting ?? running ?? read(id);
+    const parked = mission?.status === 'awaiting-review';
+    if (!mission || (!parked && ((!waiting && !running) || idleStatuses.has(mission.status)))) {
+      throw new Error('Only queued or active missions can be cancelled');
+    }
     if (mission.mergePending || mission.mergeCommit) throw new Error('GitHub merge has started and cannot be cancelled');
-    if (waiting) {
+    if (waiting || parked) {
       waitingMissions.delete(id);
-      delete waiting.queueOrder;
-      phase(waiting, 'cancelled', 'Runtime', 'Mission cancelled by request');
+      delete mission.queueOrder;
+      delete mission.reviewWait;
+      phase(mission, 'cancelled', 'Runtime', 'Mission cancelled by request');
       return id;
     }
     const controller = active.get(id);
@@ -1203,14 +1290,17 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     const queuedOrder = mission => mission.queueOrder ?? (Date.parse(mission.createdAt) || 0);
     for (const mission of queuedAtStartup.sort((left, right) => queuedOrder(left) - queuedOrder(right))) start(mission);
   });
+  scheduleReviewPoll();
   let shutdownTask;
   function shutdown() {
     if (shutdownTask) return shutdownTask;
     closing = true;
     const conversationsStopped = conversation.close();
     stopTargetPoll();
+    clearTimeout(reviewTimer);
+    reviewObserver?.abort(stopping);
     for (const controller of active.values()) controller.abort(stopping);
-    shutdownTask = Promise.allSettled([conversationsStopped, ...runners.values()]).then(() => store.close());
+    shutdownTask = Promise.allSettled([conversationsStopped, reviewTask, ...runners.values()]).then(() => store.close());
     return shutdownTask;
   }
   return { list, listVisible, listSummaries, detail, history: store.history, archive, submit, resume, cancel, conversation,
