@@ -143,7 +143,7 @@ An API policy or unclassified rejection always requires review and is never a re
       continue;
     }
     const sameTarget = mission.target?.repository === repository && mission.target?.base === base;
-    if (mission.status === 'queued' && sameTarget) {
+    if (mission.status === 'queued' && Number.isSafeInteger(mission.queueOrder) && sameTarget) {
       queuedAtStartup.push(mission);
       queueOrder = Math.max(queueOrder, mission.queueOrder ?? 0);
       continue;
@@ -1113,16 +1113,16 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
   }
   function cancel(id) {
     const waiting = waitingMissions.get(id);
+    const mission = waiting ?? activeMissions.get(id);
+    if (!mission || idleStatuses.has(mission.status)) throw new Error('Only queued or active missions can be cancelled');
+    if (mission.mergePending || mission.mergeCommit) throw new Error('GitHub merge has started and cannot be cancelled');
     if (waiting) {
       waitingMissions.delete(id);
       delete waiting.queueOrder;
       phase(waiting, 'cancelled', 'Runtime', 'Mission cancelled by request');
       return id;
     }
-    const mission = activeMissions.get(id);
     const controller = active.get(id);
-    if (!mission || idleStatuses.has(mission.status)) throw new Error('Only queued or active missions can be cancelled');
-    if (mission.mergePending || mission.mergeCommit) throw new Error('GitHub merge has started and cannot be cancelled');
     if (!mission.cancelRequested) {
       mission.cancelRequested = true;
       record(mission, 'Runtime', 'Cancellation requested');
