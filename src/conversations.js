@@ -3,6 +3,8 @@ import { marked } from 'marked';
 import { repositoryGuidanceInstructions } from './repository-guidance.js';
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
+const uuid = value => typeof value === 'string' &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
 
 export function validBrief(brief) {
   return text(brief?.objective) && ['requirements', 'acceptance', 'constraints', 'assumptions']
@@ -121,10 +123,16 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     } else if (!shouldRecover) store.saveConversation(conversation);
   }
 
-  function create() {
+  function create(id = randomUUID()) {
     const at = new Date().toISOString();
     if (closed) throw new Error('The factory is stopping');
-    const conversation = { id: randomUUID(), title: 'New conversation', createdAt: at, updatedAt: at, status: 'ready', target, messages: [] };
+    if (!uuid(id)) throw new Error('Enter a valid conversation ID');
+    const saved = store.readConversation(id);
+    if (saved) {
+      if (!matchesTarget(saved)) throw new Error('This conversation belongs to a different repository or base branch');
+      return saved;
+    }
+    const conversation = { id, title: 'New conversation', createdAt: at, updatedAt: at, status: 'ready', target, messages: [] };
     store.saveConversation(conversation);
     return conversation;
   }
@@ -283,20 +291,30 @@ Inspect relevant files before you respond, and cite their paths and relevant che
     }
   }
 
-  function submit(id, request) {
+  function submit(id, request, requestId = randomUUID()) {
     if (!text(request) || request.length > 20_000) throw new Error('Enter a message of up to 20,000 characters');
+    if (!uuid(requestId)) {
+      throw new Error('Enter a valid message request ID');
+    }
     const conversation = store.readConversation(id);
     if (!conversation) throw new Error('Conversation not found');
     if (!matchesTarget(conversation)) throw new Error('This conversation belongs to a different repository or base branch');
+    const content = request.trim();
+    const accepted = conversation.messages.find(message => message.id === requestId);
+    if (accepted) {
+      if (accepted.role !== 'Human' || accepted.text !== content) {
+        throw Object.assign(new Error('This message request ID has already been accepted with different content'), { status: 409 });
+      }
+      return conversation.id;
+    }
     if (pending.has(id)) throw new Error('The Product Owner is still replying in this conversation');
     if (conversation.status === 'blocked') throw new Error('The provider rejection in this conversation requires review');
-    const content = request.trim();
     if (!conversation.messages.length && !conversation.customTitle) {
       const title = content.split(/[\r\n]/, 1)[0];
       conversation.title = title.length > 64 ? title.slice(0, 63).toWellFormed().trimEnd() + '…' : title;
     }
     const at = new Date().toISOString();
-    conversation.messages.push({ id: randomUUID(), role: 'Human', text: content, at });
+    conversation.messages.push({ id: requestId, role: 'Human', text: content, at });
     delete conversation.recoveredOnStartup;
     return start(conversation);
   }

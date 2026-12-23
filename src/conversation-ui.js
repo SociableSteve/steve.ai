@@ -23,7 +23,7 @@
   const form = byId('conversation-form');
   const input = byId('conversation-input');
   const sendButton = byId('conversation-send');
-  const drafts = new Map();
+  const tabFallback = new Map();
   let selectedId;
   let selected = null;
   let renderedId;
@@ -35,19 +35,32 @@
 
   const conversationHash = id => `#conversation/${encodeURIComponent(id)}`;
   const draftKey = id => `steve.conversation.draft/${encodeURIComponent(id ?? '')}`;
-  function draft(id) {
-    if (drafts.has(id)) return drafts.get(id);
-    try { return sessionStorage.getItem(draftKey(id)) ?? ''; }
+  const attemptKey = id => `steve.conversation.send/${encodeURIComponent(id ?? '')}`;
+  function tabValue(key) {
+    if (tabFallback.has(key)) return tabFallback.get(key);
+    try { return sessionStorage.getItem(key) ?? ''; }
     catch { return ''; }
   }
-  function saveDraft(id, value) {
+  function saveTabValue(key, value) {
     try {
-      if (value) sessionStorage.setItem(draftKey(id), value);
-      else sessionStorage.removeItem(draftKey(id));
-      drafts.delete(id);
+      if (value) sessionStorage.setItem(key, value);
+      else sessionStorage.removeItem(key);
+      tabFallback.delete(key);
     } catch {
-      drafts.set(id, value);
+      tabFallback.set(key, value);
     }
+  }
+  const draft = id => tabValue(draftKey(id));
+  const saveDraft = (id, value) => saveTabValue(draftKey(id), value);
+  function sendAttempt(id, value) {
+    const key = attemptKey(id);
+    let pending;
+    try { pending = JSON.parse(tabValue(key) || 'null'); } catch { /* A corrupt attempt can be replaced. */ }
+    if (pending?.value === value) return pending;
+    if (!globalThis.crypto?.randomUUID) return { id };
+    const attempt = { value, id: id ?? globalThis.crypto.randomUUID(), requestId: globalThis.crypto.randomUUID() };
+    saveTabValue(key, JSON.stringify(attempt));
+    return attempt;
   }
   async function api(url, payload) {
     const options = { signal: requestSignal() };
@@ -309,8 +322,11 @@
     renderError('');
     updateControls();
     try {
-      const id = originId ?? (await api('/api/conversations', {})).id;
-      await api(`/api/conversations/${encodeURIComponent(id)}/messages`, { text: value });
+      const attempt = sendAttempt(originId, value);
+      const id = originId ?? (await api('/api/conversations', { id: attempt.id })).id;
+      const { requestId } = attempt;
+      await api(`/api/conversations/${encodeURIComponent(id)}/messages`, { text: value, requestId });
+      saveTabValue(attemptKey(originId), '');
       if (draft(originId) === value) saveDraft(originId, '');
       if (selectedId === originId) {
         if (input.value === value) input.value = '';

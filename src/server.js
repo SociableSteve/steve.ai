@@ -88,9 +88,9 @@ export function web(factory, { exportDrainMs = 5000, exportIdleMs = 30_000 } = {
       if (request.method === 'GET') return json(200, factory.conversation?.list() ?? []);
       if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
       try {
-        await readJson(request);
+        const { id } = await readJson(request);
         if (!factory.conversation) return json(503, { error: 'Conversations are unavailable' });
-        return json(201, factory.conversation.create());
+        return json(201, factory.conversation.create(id));
       } catch (error) { return json(error.status ?? 400, { error: error.message }); }
     }
     const conversationMatch = /^\/api\/conversations\/([^/]+)(?:\/(messages|retry|title|log))?$/.exec(url.pathname);
@@ -122,9 +122,10 @@ export function web(factory, { exportDrainMs = 5000, exportIdleMs = 30_000 } = {
           return;
         }
         if (posting) {
-          const { text, title } = await readJson(request);
+          const { text, title, requestId } = await readJson(request);
           if (action === 'title') return json(200, factory.conversation.rename(id, title));
-          const idResult = action === 'retry' ? factory.conversation.retry(id) : factory.conversation.submit(id, text);
+          const idResult = action === 'retry'
+            ? factory.conversation.retry(id) : factory.conversation.submit(id, text, requestId);
           return json(202, { id: idResult });
         }
         const offset = historyOffset(url);
