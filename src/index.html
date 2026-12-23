@@ -50,6 +50,7 @@
     <div id="active-pods"><p>No active delivery pods.</p></div>
   </section>
   <h2>Missions</h2>
+  <button id="archive-toggle" type="button" aria-pressed="false">View archived missions</button>
   <div id="missions"></div>
 </main>
 <script>
@@ -57,6 +58,16 @@
   const activePods = document.querySelector('#active-pods');
   const error = document.querySelector('#error');
   const request = document.querySelector('#request');
+  const archiveToggle = document.querySelector('#archive-toggle');
+  let showingArchived = false;
+  archiveToggle.addEventListener('click', async () => {
+    showingArchived = !showingArchived;
+    archiveToggle.textContent = showingArchived ? 'View active missions' : 'View archived missions';
+    archiveToggle.setAttribute('aria-pressed', String(showingArchived));
+    articles.clear();
+    missions.replaceChildren();
+    await refresh();
+  });
   const outcome = document.querySelector('#outcome');
   const articles = new Map();
   // These are the terminal statuses defined by the mission lifecycle.
@@ -101,6 +112,11 @@
   }
   bind(request, outcome);
   function render(mission) {
+    const existing = articles.get(mission.id);
+    if (existing && existing.archived !== (mission.archived === true)) {
+      existing.article.remove();
+      articles.delete(mission.id);
+    }
     let view = articles.get(mission.id);
     if (!view) {
       const article = document.createElement('article');
@@ -109,7 +125,9 @@
       summary.className = 'mission-summary';
       const details = add(article, 'details');
       add(details, 'summary', 'Execution history and evidence');
+      const actions = add(article, 'div');
       view = {
+        article, archived: mission.archived === true, actions,
         title: add(header, 'h3'), status: add(header, 'p'), outcome: add(header, 'p'),
         activity: add(summary, 'p'), progress: add(summary, 'p'), issues: add(summary, 'p'),
         details, answer: add(details, 'p'), link: add(details, 'a'), resources: add(details, 'section'), replies: add(details, 'div'),
@@ -120,6 +138,21 @@
       view.answer.className = 'answer';
       view.answer.setAttribute('aria-live', 'polite');
       articles.set(mission.id, view);
+    }
+    view.actions.replaceChildren();
+    if (showingArchived) {
+      add(view.actions, 'p', 'Archived mission');
+    } else if (terminalStatuses.has(mission.status)) {
+      const button = add(view.actions, 'button', 'Archive mission');
+      button.addEventListener('click', async () => {
+        button.disabled = true;
+        try {
+          const response = await fetch(`/api/missions/${encodeURIComponent(mission.id)}/archive`, { method: 'POST' });
+          if (!response.ok) throw new Error((await response.json()).error);
+          articles.delete(mission.id);
+          await refresh();
+        } catch (failure) { error.textContent = failure.message; button.disabled = false; }
+      });
     }
     view.title.textContent = mission.brief?.objective ?? mission.messages?.[0]?.text ?? 'Mission';
     view.status.textContent = [mission.status,
@@ -367,10 +400,10 @@
     }
   }
   async function refresh() {
-    const response = await fetch('/api/missions');
+    const response = await fetch('/api/missions' + (showingArchived ? '?archived=true' : ''));
     if (!response.ok) throw new Error('Could not load missions');
-    const state = await response.json();
-    renderActivePods(state);
+    const state = (await response.json()).filter(mission => (mission.archived === true) === showingArchived);
+    renderActivePods(showingArchived ? [] : state);
     state.reverse().forEach(render);
   }
   async function poll() {

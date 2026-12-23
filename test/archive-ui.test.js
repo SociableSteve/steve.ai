@@ -20,7 +20,7 @@ class Element {
 }
 const node = (tag) => new Element(tag);
 function boot(initial) {
-  const elements = new Map(['#missions', '#error', '#request', '#archive-toggle', '#outcome'].map(s => [s, node(s.slice(1))]));
+  const elements = new Map(['#missions', '#active-pods', '#error', '#request', '#archive-toggle', '#outcome'].map(s => [s, node(s.slice(1))]));
   elements.get('#request').querySelector = () => node('button');
   const calls = [];
   let list = initial;
