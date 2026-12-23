@@ -11,9 +11,12 @@ import { engineeringDefaults, publicationGuidance, repositoryGuidance, repositor
 const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const nonempty = (value) => typeof value === 'string' && value.trim().length > 0;
 const strings = (value) => Array.isArray(value) && value.every(nonempty);
+const failedAssessmentLimit = 3;
+const assessmentEvents = new Set(['Independent assessment failed to complete',
+  'Independent assessment recorded', 'Independent QA reported material verification gaps']);
 const requiresReview = failure => failure?.kind === 'provider-policy' || failure?.rejectionUnclassified === true;
 const stopRecovery = failure => requiresReview(failure) || failure?.retryDeferred ||
-  ['provider-request', 'provider-quota', 'github-review-required'].includes(failure?.kind);
+  ['provider-request', 'provider-quota', 'github-review-required', 'assurance-no-progress'].includes(failure?.kind);
 const cleanGitEnv = {
   ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_TERMINAL_PROMPT: '0'
@@ -158,7 +161,7 @@ An API policy or unclassified rejection always requires review and is never a re
     deadlineTimer?.unref();
     const signal = controller.signal;
     const git = (directory, ...args) => runGit(signal, directory, ...args);
-    const resources = runState ?? { deadline, modelCalls: 0 };
+    const resources = runState ?? { deadline, modelCalls: 0, failedAssessments: new Map() };
     let guidanceWorkspace;
     let loadedGuidance;
     let terminalDecision = false;
@@ -416,10 +419,7 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
         return true;
       }
       let implementation = mission.events.findLast(event => event.message === 'Candidate captured')?.evidence;
-      let assessmentFailure = mission.events.findLast(event =>
-        event.message === 'Independent assessment failed to complete' ||
-        event.message === 'Independent assessment recorded' ||
-        event.message === 'Independent QA reported material verification gaps');
+      let assessmentFailure = mission.events.findLast(event => assessmentEvents.has(event.message));
       assessmentFailure = assessmentFailure?.message === 'Independent assessment failed to complete'
         ? assessmentFailure.evidence : undefined;
       let productGuidance = mission.events.findLast(event => event.message === 'Recorded product guidance')?.evidence?.guidance;
@@ -427,6 +427,11 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
       let attempt = mission.deliveryAttempt ?? mission.events.filter(event => event.message === 'Reported delivery outcome').length;
       let assessedThisRun = false;
       let reusePublishedCandidate = false;
+      const failedAssessments = () => resources.failedAssessments.get(mission.candidate) ?? 0;
+      function noteAssessment(passed) {
+        if (passed) resources.failedAssessments.delete(mission.candidate);
+        else resources.failedAssessments.set(mission.candidate, failedAssessments() + 1);
+      }
 
       async function decide(previousAction, recovery) {
         phase(mission, 'evaluation', 'Mission Owner', 'Evaluating the delivery evidence');
@@ -441,11 +446,14 @@ independent assessment. Choose "blocked" when no useful action remains within de
 On resume, use the preserved work and blocker to choose the next useful action. An unfinished checkout or
 target integration conflict must be reviewed by Engineering before it can become a candidate.
 If current CI evidence identifies a defect in the candidate, commission Engineering to address it.
+If failedAssessments is at the retry limit, another assessment of the same candidate cannot run.
+Choose Engineering for a concrete remedy, Product Owner for a product decision, or report the blocker.
 Return {action, summary} with the reason and concrete guidance for any follow-up.
 ${modelGuidance}
 For an engineering or assurance action, you may optionally include {model, modelReason}.`, {
           brief, modelPolicy, implementation, assurance: mission.assurance, assessmentFailure, productGuidance,
-          previousAction, history, recovery, resources: {
+          previousAction, history, recovery, failedAssessments: failedAssessments(), failedAssessmentLimit,
+          resources: {
             modelCallsRemaining: maxModelCalls === undefined ? null : maxModelCalls - resources.modelCalls,
             modelCallsUsed: resources.modelCalls,
             secondsRemaining: Math.max(0, Math.floor((deadline - performance.now()) / 1000))
@@ -669,6 +677,16 @@ This consultation does not revise the brief or accept the candidate. Return {gui
           productGuidance = advice.guidance;
           record(mission, 'Product Owner', 'Recorded product guidance', { attempt, guidance: productGuidance });
         } else {
+          if (failedAssessments() >= failedAssessmentLimit) {
+            const latest = mission.events.findLast(event => event.role === 'QA' &&
+              assessmentEvents.has(event.message) && event.evidence?.candidate === mission.candidate);
+            const executionFailure = latest?.message === 'Independent assessment failed to complete';
+            throw Object.assign(new Error('Independent QA could not verify the same candidate after three attempts.'), {
+              failure: { kind: 'assurance-no-progress', candidate: mission.candidate,
+                failedAssessments: failedAssessments(), gaps: latest?.evidence.gaps, findings: latest?.evidence.findings,
+                assessmentFailure: executionFailure ? latest.evidence : undefined }
+            });
+          }
           const qa = join(directory, `qa-${randomUUID()}`);
           await git(directory, 'clone', '--no-local', '--no-tags', '--', engineering, qa);
           await git(qa, 'checkout', '--detach', mission.candidate);
@@ -715,6 +733,7 @@ when the evidence supports readiness, including coverage of material behavior.`,
               passed: assessment.passed && assessment.gaps.length === 0, reportedPassed: assessment.passed,
               findings: assessment.findings, verification: assessment.verification, gaps: assessment.gaps
             };
+            noteAssessment(mission.assurance.passed);
             record(mission, 'QA', assessment.gaps.length
               ? 'Independent QA reported material verification gaps'
               : 'Independent assessment recorded', mission.assurance);
@@ -723,6 +742,7 @@ when the evidence supports readiness, including coverage of material behavior.`,
             assessmentFailure = { kind: 'qa-execution', ...error.failure,
               briefId: mission.briefId, candidate: mission.candidate, reason: error.message
             };
+            noteAssessment(false);
             record(mission, 'QA', 'Independent assessment failed to complete', assessmentFailure);
           }
         }

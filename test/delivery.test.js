@@ -19,7 +19,13 @@ async function waitFor(factory, id, statuses) {
   assert.fail(JSON.stringify(factory.list()));
 }
 
-async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false, interruptEngineering = false, recoverAutonomously = false, recoveryTargetNonFastForward = false, recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [], qaFollowUpModel, maxModelCalls, maxRunMs, slowBriefing = false, lostMergeResponse = false, loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false, repositoryGuidance } = {}) {
+async function fixture(t, {
+  defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false,
+  qaPasses, interruptEngineering = false, recoverAutonomously = false, recoveryTargetNonFastForward = false,
+  recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [],
+  qaFollowUpModel, maxModelCalls, maxRunMs, slowBriefing = false, lostMergeResponse = false, loseInitialMergeLookup = false,
+  pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false, repositoryGuidance
+} = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
   const remote = join(root, 'remote');
@@ -99,6 +105,9 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
           return { action: 'assurance', summary: 'Run independent QA again after the execution failure.' };
         }
         if (qaDirectories.length <= extraAssessments) {
+          if (browserGap && qaDirectories.length === 3) {
+            return { action: 'engineering', summary: 'Try to verify the browser behavior without changing the candidate.' };
+          }
           return {
             action: 'assurance', summary: 'Check the next outstanding scenario.',
             ...(qaFollowUpModel && { model: qaFollowUpModel, modelReason: 'Reassess the edge case with deeper independent analysis.' })
@@ -196,7 +205,7 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
       assert.ok(['engineering', 'assurance'].includes(input.findings.previousAction));
       if (input.findings.previousAction === 'assurance' && input.findings.priorAssurance) {
         assert.equal(input.findings.priorAssurance.candidate, input.candidate);
-        assert.equal(input.findings.priorAssurance.passed, true);
+        assert.equal(input.findings.priorAssurance.passed, qaPasses?.[qaDirectories.length - 2] ?? !browserGap);
       }
       if (input.findings.assessmentFailure) {
         assert.match(input.findings.assessmentFailure.reason, /QA process timed out|QA runner unavailable/);
@@ -222,7 +231,7 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
         target = await git(remote, 'rev-parse', 'main');
       }
       return { passed: answer === (unchanged ? '42' : '43'), findings: `Saw ${answer}`, verification: 'Read answer.txt',
-        gaps: browserGap ? ['Could not verify form submission in Chromium'] : []
+        gaps: (qaPasses?.[qaDirectories.length - 1] ?? !browserGap) ? [] : ['Could not verify form submission in Chromium']
       };
     },
     remote: {
@@ -551,6 +560,33 @@ test('delivery can go beyond three attempts when the model call budget allows it
   assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
   assert.equal(calls.filter(role => role === 'QA').length, 5);
   assert.equal(calls.filter(role => role === 'Engineering').length, 1);
+});
+
+test('repeated inconclusive QA on an unchanged candidate stops without publishing', async t => {
+  const { factory, calls } = await fixture(t, { extraAssessments: 20, browserGap: true });
+  const id = factory.submit('Set the answer');
+  const mission = await waitFor(factory, id, ['blocked', 'delivered']);
+  assert.equal(mission.status, 'blocked');
+  assert.equal(mission.blocker?.failure?.kind, 'assurance-no-progress');
+  assert.deepEqual(mission.blocker.failure.gaps, ['Could not verify form submission in Chromium']);
+  assert.equal(mission.blocker.failure.findings, 'Saw 43');
+  assert.equal(calls.filter(role => role === 'QA').length, 3);
+  assert.equal(calls.filter(role => role === 'Engineering').length, 2);
+  const events = factory.detail(id).events;
+  assert.equal(events.filter(event => event.message === 'Independent QA reported material verification gaps').length, 3);
+  assert.ok(!events.some(event => event.message === 'Independent assessment failed to complete'));
+  assert.equal(calls.includes('CI'), false);
+});
+
+test('a passing assessment resets the failed QA count on the same candidate', async t => {
+  const { factory, calls } = await fixture(t, { extraAssessments: 5, qaPasses: [false, false, true, false, false, true] });
+  const id = factory.submit('Set the answer');
+  const mission = await waitFor(factory, id, ['blocked', 'delivered']);
+  assert.equal(mission.status, 'delivered', mission.blocker?.reason);
+  assert.equal(calls.filter(role => role === 'Engineering').length, 1);
+  const reports = factory.detail(id).events.filter(event => event.role === 'QA' && typeof event.evidence?.passed === 'boolean');
+  assert.deepEqual(reports.map(event => event.evidence.passed), [false, false, true, false, false, true]);
+  assert.equal(new Set(reports.map(event => event.evidence.candidate)).size, 1);
 });
 
 test('missions have no default model call budget and report resource usage', async (t) => {
