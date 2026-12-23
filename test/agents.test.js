@@ -41,13 +41,21 @@ test('a rejected model request records actionable details without the API key', 
     }),
     { message: 'Model API returned HTTP 400: Unsupported setting for key [redacted]' }
   );
-  assert.deepEqual(events, [{
-    message: 'Model request rejected',
-    evidence: {
-      kind: 'provider-request', model: 'gpt-6-luna', httpStatus: 400, requestId: 'req_test',
-      code: 'unsupported_value', parameter: 'reasoning_effort'
-    }
-  }]);
+  assert.equal(events.length, 1);
+  const [{ message, evidence: { request, ...failure } }] = events;
+  assert.equal(message, 'Model request rejected');
+  assert.deepEqual(failure, {
+    kind: 'provider-request', model: 'gpt-6-luna', httpStatus: 400, requestId: 'req_test',
+    code: 'unsupported_value', parameter: 'reasoning_effort'
+  });
+  const actualBody = globalThis.fetch.mock.calls[0].arguments[1].body;
+  assert.equal(request.bodyBytes, Buffer.byteLength(actualBody));
+  assert.equal(request.turn, 1);
+  assert.equal(request.reasoningEffort, 'none');
+  assert.equal(request.toolCount, 1);
+  assert.equal(request.messagesByRole.system.count, 1);
+  assert.equal(request.messagesByRole.user.count, 1);
+  assert.doesNotMatch(JSON.stringify(events), /test-secret|Work on the mission/);
 });
 
 
@@ -112,4 +120,32 @@ test('truncated and malformed structured assessments have distinct provider fini
       error => error.failure?.kind === 'structured-response' && error.failure.finishReason === finish_reason);
     fetch.mock.restore();
   }
+});
+
+test('rejection after a tool call records accumulated context without copying tool text', async t => {
+  const command = 'printf diagnostic-probe';
+  let sentToolMessage;
+  t.mock.method(globalThis, 'fetch', async (url, { body }) => {
+    const { messages } = JSON.parse(body);
+    if (messages.length === 2) return Response.json({
+      usage: { prompt_tokens: 123 },
+      choices: [{ message: { role: 'assistant', tool_calls: [{
+        id: 'test-tool', type: 'function', function: { name: 'shell', arguments: JSON.stringify({ command }) }
+      }] } }]
+    });
+    sentToolMessage = messages.at(-1);
+    return Response.json({ error: { code: 'invalid_prompt' } }, { status: 400 });
+  });
+  const events = [];
+  await assert.rejects(createAgents({ apiKey: 'key', model: 'gpt-6-luna' })('Engineering', 'Verify', {}, {
+    directory: '/nonexistent-factory-test-workspace',
+    record: (message, evidence) => events.push({ message, evidence })
+  }), error => error.failure.kind === 'provider-policy');
+
+  const diagnostic = events.at(-1).evidence.request;
+  assert.equal(diagnostic.turn, 2);
+  assert.equal(diagnostic.previousPromptTokens, 123);
+  assert.equal(diagnostic.messagesByRole.tool.jsonBytes, Buffer.byteLength(JSON.stringify(sentToolMessage)));
+  assert.equal(diagnostic.lastToolResult.sentOutputBytes, Buffer.byteLength(JSON.parse(sentToolMessage.content).output));
+  assert.doesNotMatch(JSON.stringify(diagnostic), /diagnostic-probe|nonexistent-factory-test-workspace/);
 });
