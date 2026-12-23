@@ -89,7 +89,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       ], signal)).pathname.split('/').at(-1));
       return view(number, { signal });
     },
-    async waitForChecks(number, branch, candidate, { signal, onReviewWait, targetAdvanced, assuranceKey } = {}) {
+    async waitForChecks(number, branch, candidate, { signal, onReviewWait, deferReview, targetAdvanced, assuranceKey } = {}) {
       if (assuranceWorkflow && !assuranceKey) throw new Error('Missing the required assurance key');
       const requiredChecks = assuranceKey && !checks.includes(assuranceCheck) ? [...checks, assuranceCheck] : checks;
       const deadline = Date.now() + waitMs;
@@ -124,6 +124,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
         if (!missing.length && rollup.every(check => successful.has(check.state))) {
           if (!reviewRequired) return rollup;
+          if (deferReview) throw failure('github-review-required', 'GitHub still requires a PR review', { number });
           if (!reportedReviewWait) onReviewWait?.();
           reportedReviewWait = true;
         }

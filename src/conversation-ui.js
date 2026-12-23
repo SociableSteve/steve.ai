@@ -120,7 +120,8 @@
       const ref = missionRefs.get(mission.id);
       if (!ref) continue;
       if (mission.objective && mission.objective !== ref.link.textContent) ref.link.textContent = mission.objective;
-      if (mission.status !== ref.badge.textContent) ref.badge.textContent = mission.status;
+      const label = mission.status === 'awaiting-review' ? 'Awaiting review' : mission.status;
+      if (label !== ref.badge.textContent) ref.badge.textContent = label;
       ref.badge.dataset.status = mission.status;
     }
     if (nearBottom) content.scrollTop = content.scrollHeight;

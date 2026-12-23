@@ -38,6 +38,7 @@ export function missionStore(data, prices = modelPrices()) {
   const get = db.prepare('SELECT body FROM mission WHERE id = ?');
   const eventsAfter = db.prepare('SELECT body FROM mission_event WHERE mission_id = ? AND sequence > ? ORDER BY sequence');
   const all = db.prepare('SELECT body FROM mission ORDER BY rowid DESC');
+  const pendingReviews = db.prepare("SELECT body FROM mission WHERE json_extract(body, '$.status') = 'awaiting-review'");
   const summaries = db.prepare(`
     SELECT body, coalesce((SELECT max(sequence) FROM mission_event WHERE mission_id = mission.id), 0) AS eventCount
     FROM mission WHERE coalesce(json_extract(body, '$.archived'), 0) = ? ORDER BY rowid DESC
@@ -121,6 +122,7 @@ export function missionStore(data, prices = modelPrices()) {
     conversationSummaries: () => conversationSummaries.all().map(parse),
     conversationMissions: id => conversationMissions.all(id).map(parse),
     list: () => all.all().map(row => hydrate(parse(row))),
+    pendingReviews: () => pendingReviews.all().map(parse),
     listSummaries: archived => summaries.all(Number(archived)).map(row => ({ ...parse(row), eventCount: row.eventCount })),
     active: idleStatuses => all.all().map(parse).filter(mission => !idleStatuses.has(mission.status)).map(hydrate),
     read: id => {

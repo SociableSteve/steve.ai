@@ -529,7 +529,8 @@
     }
     renderUsageOverview(view.usage, mission.modelTotals);
     view.status.dataset.status = mission.status;
-    view.status.textContent = [mission.status, deploymentState && deploymentState !== 'not-configured'
+    const statusLabel = mission.status === 'awaiting-review' ? 'Awaiting review' : mission.status;
+    view.status.textContent = [statusLabel, deploymentState && deploymentState !== 'not-configured'
       ? 'Deployment ' + deploymentState : ''].filter(Boolean).join(' · ');
     const events = view.detail?.events ?? [];
     let progress = '';
@@ -543,7 +544,10 @@
       else if (during === 'publication') progress = 'Candidate verified; publication is blocked';
       else if ((mission.candidate || assurance) && !assurance?.passed) progress = 'Candidate prepared; verification is outstanding';
     }
-    if (mission.status === 'ci' && mission.currentActivity === 'Waiting for a required GitHub review') progress = 'Waiting for required review';
+    if (mission.status === 'awaiting-review') progress = mission.currentActivity === 'GitHub review status unavailable'
+      ? 'GitHub review status is unavailable. The factory will retry.'
+      : 'Delivery resumes automatically after GitHub review';
+    else if (mission.status === 'ci' && mission.currentActivity === 'Waiting for a required GitHub review') progress = 'Waiting for required review';
     view.progress.textContent = progress;
     view.progress.hidden = !progress;
     const blocker = mission.blocker?.reason ?? mission.blocker?.failure?.message;
@@ -595,7 +599,8 @@
     view.actions.hidden = !view.archiveControl && view.link.hidden && view.conversation.hidden;
     const replyType = showingArchived ? '' : mission.status === 'clarification' ? 'reply' :
       ['blocked', 'interrupted'].includes(mission.status) && !rejection?.review ? 'resume' :
-      activeStatuses.has(mission.status) && !['merge', 'deployment'].includes(mission.status) ? 'cancel' : '';
+      (mission.status === 'awaiting-review' ||
+        activeStatuses.has(mission.status) && !['merge', 'deployment'].includes(mission.status)) ? 'cancel' : '';
     if (replyType !== view.replyType) {
       view.replyType = replyType;
       view.replies.replaceChildren();
