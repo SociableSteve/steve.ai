@@ -55,6 +55,8 @@ The runtime provides agent execution, tool access, durable state, workspace isol
 
 The shell tool uses a strict provider schema for its command argument. The runtime also validates tool calls before execution and gives agents a chance to repair malformed or truncated responses.
 
+For long tool executions, older large tool outputs can be excerpted in model requests while recent results and tool call IDs stay intact. The persisted run log retains each tool result at its normal capture limit and records when request context was shortened.
+
 The PO and Mission Owner make contextual decisions. Deterministic software enforces operational invariants:
 
 - Configured repository, credential and tool permissions; isolated mission work and independent QA access to the candidate being assessed.
