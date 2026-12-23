@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createAgents } from '../src/agents.js';
+import { createFactory } from '../src/factory.js';
 import { web } from '../src/server.js';
 
 process.env.PLAYWRIGHT_BROWSERS_PATH ??= '0';
@@ -342,6 +343,48 @@ test('each conversation retains its draft across reloads and clears it only afte
     assert.equal(await input.inputValue(), newer);
   }
   await page.getByRole('button', { name: 'New conversation' }).click();
+  assert.equal(await input.inputValue(), '');
+});
+
+test('a lost first-send response can be retried after reload without duplicating the conversation or reply', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-browser-replay-'));
+  let replies = 0;
+  const factory = createFactory({
+    data, repository: 'example/workspace', base: 'main', remote: {},
+    async agent() {
+      replies++;
+      return { action: 'reply', text: 'The report is ready.' };
+    }
+  });
+  const server = web(factory).listen(0, '127.0.0.1');
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    await factory.close();
+    await rm(data, { recursive: true, force: true });
+  });
+  await once(server, 'listening');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const sent = 'What is the report status?';
+  await page.goto(`http://127.0.0.1:${server.address().port}/#conversations`);
+  await page.route('**/api/conversations/*/messages', async route => {
+    const response = await route.fetch();
+    assert.equal(response.status(), 202);
+    await route.abort();
+  }, { times: 1 });
+  const input = page.getByRole('textbox', { name: 'Message the Product Owner' });
+  await input.fill(sent);
+  await input.press('Control+Enter');
+  await page.locator('#conversation-error').getByText('Failed to fetch').waitFor();
+  await page.reload();
+  assert.equal(await input.inputValue(), sent);
+  await input.press('Control+Enter');
+  await page.getByText('The report is ready.', { exact: true }).waitFor();
+  assert.equal(factory.conversation.list().length, 1);
+  const [thread] = factory.conversation.list();
+  assert.equal(factory.conversation.get(thread.id).messages.length, 2);
+  assert.equal(replies, 1);
   assert.equal(await input.inputValue(), '');
 });
 
