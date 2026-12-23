@@ -229,6 +229,7 @@
             article = articles.get(id)?.article;
           }
           if (article) {
+            revealMission(article);
             const details = article.querySelector('details');
             if (details) details.open = true;
             article.scrollIntoView({ block: 'start' });
