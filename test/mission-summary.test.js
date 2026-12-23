@@ -41,7 +41,8 @@ function setup() {
   return { root, render: context.render };
 }
 function viewFrom(article) {
-  const [header, summary, details] = article.children;
+  const [header, summary] = article.children;
+  const details = article.children.find(child => child.tagName === 'details');
   return { status: header.children[1], activity: summary.children[0], progress: summary.children[1], issues: summary.children[2], details };
 }
 function treeText(node) { return node.textContent + (node.children ?? []).map(treeText).join(' '); }
@@ -90,8 +91,12 @@ test('mission summary remains compact and fetches scoped details only on demand'
   await details.listeners.toggle();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(calls, ['/api/missions/mission/details']);
-  assert.match(treeText(details), /specific execution proof/);
   assert.match(treeText(details), /Input tokens/);
+  assert.doesNotMatch(treeText(details), /specific execution proof/);
+  const runLog = details.children.find(child => child.tagName === 'details');
+  runLog.open = true;
+  runLog.listeners.toggle();
+  assert.match(treeText(details), /specific execution proof/);
   context.render({ ...mission, status: 'delivered' });
   assert.equal(root.children.length, 1);
   assert.equal(viewFrom(root.children[0]).progress.textContent, 'Delivery progress: Delivered');
@@ -258,5 +263,8 @@ test('details load errors are surfaced and can be retried by reopening the panel
   await details.listeners.toggle?.();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(count, 2);
+  const runLog = details.children.find(child => child.tagName === 'details');
+  runLog.open = true;
+  runLog.listeners.toggle();
   assert.match(treeText(details), /retry proof/);
 });

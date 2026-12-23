@@ -1,0 +1,265 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm, mkdir, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
+import { test } from 'node:test';
+import { createFactory } from '../src/factory.js';
+import { run } from '../src/process.js';
+import { web } from '../src/server.js';
+
+async function until(read, predicate) {
+  for (let n = 0; n < 250; n++) {
+    const value = await read();
+    if (predicate(value)) return value;
+    await delay(20);
+  }
+  assert.fail('Timed out waiting for the expected state');
+}
+
+const brief = {
+  objective: 'Preserve dashboard filters',
+  requirements: ['Keep active filters when navigating'],
+  acceptance: ['The documented selection survives reopening'],
+  constraints: [], assumptions: []
+};
+
+async function fixture(t, agent) {
+  const root = await mkdtemp(join(tmpdir(), 'steve-conversation-'));
+  const seed = join(root, 'seed');
+  const data = join(root, 'factory');
+  const git = (directory, ...args) => run('git', ['-C', directory, '-c', 'user.name=Test',
+    '-c', 'user.email=test@example.com', '-c', 'commit.gpgSign=false', ...args]);
+  await git(root, 'init', '-b', 'main', seed);
+  await writeFile(join(seed, 'README.md'), 'Filters are preserved on reopen.\n');
+  await git(seed, 'add', 'README.md');
+  await git(seed, 'commit', '-m', 'Baseline');
+  await mkdir(data);
+  const options = {
+    data, repository: 'example/workspace', base: 'main', maxRunMs: 5000, agent,
+    remote: { remote: seed, async publish() { assert.fail('The verified unchanged candidate must not be published'); } }
+  };
+  let factory = createFactory(options);
+  const server = web(factory).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  let serverOpen = true;
+  t.after(async () => {
+    if (serverOpen) await new Promise(resolve => server.close(resolve));
+    factory.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  async function post(path, body) {
+    const response = await fetch(origin + path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    });
+    assert.ok(response.ok, await response.clone().text());
+    return response.json();
+  }
+  const detail = async id => (await fetch(`${origin}/api/conversations/${id}`)).json();
+  return {
+    origin, data, factory, post, detail,
+    create: () => post('/api/conversations', {}),
+    send: (id, text) => post(`/api/conversations/${id}/messages`, { text }),
+    async restart() {
+      if (serverOpen) await new Promise(resolve => server.close(resolve));
+      serverOpen = false;
+      factory.close();
+      factory = createFactory(options);
+      return factory;
+    }
+  };
+}
+
+test('independent PO conversations retain context, and only an explicit commission starts delivery', async t => {
+  let releaseFirst;
+  const firstReply = new Promise(resolve => { releaseFirst = resolve; });
+  const seen = [];
+  const f = await fixture(t, async (role, instructions, input, context) => {
+    const { beforeModel, directory, readOnly, signal, record } = context;
+    beforeModel();
+    if (role === 'Product Owner' && instructions.includes('primary point of contact')) {
+      const message = input.messages.at(-1).text;
+      seen.push({ message, history: input.messages.map(item => item.text) });
+      if (message === 'Do we keep filters?') {
+        if (!directory) return { action: 'inspect' };
+        assert.equal(readOnly, true);
+        await Promise.race([firstReply, delay(4500, null, { signal, ref: false })]);
+        const evidence = await readFile(join(directory, 'README.md'), 'utf8');
+        return { action: 'reply', text: evidence.trim() + ' See README.md.' };
+      }
+      if (message === 'Please verify and deliver the behavior we just discussed.') {
+        record('Model response', { usage: { prompt_tokens: 100, completion_tokens: 20 }, cost: { amountUsd: 0.001 } });
+        return { action: 'commission', text: 'I commissioned a delivery mission.', brief };
+      }
+      return { action: 'reply', text: 'We can discuss the import behavior here.' };
+    }
+    if (role === 'Mission Owner' && !input.previousAction) {
+      return { engineering: 'Check the documented behavior', assurance: 'Read the independent checkout' };
+    }
+    if (role === 'Engineering') return { summary: 'The behavior is present', verification: 'Read the README', gaps: [] };
+    if (role === 'QA') return { passed: true, findings: 'Documented expected behavior', verification: 'Read the candidate', gaps: [] };
+    if (role === 'Mission Owner') return { action: 'ready', summary: 'The existing behavior matches the brief' };
+    assert.equal(role, 'Product Owner');
+    return { accepted: true, reason: 'Verified as requested' };
+  });
+  const first = await f.create();
+  const other = await f.create();
+  await f.send(first.id, 'Do we keep filters?');
+  await f.send(other.id, 'Tell me about import behavior');
+  const otherReply = await until(() => f.detail(other.id), item => item.status === 'ready');
+  assert.equal(otherReply.messages.length, 2);
+  assert.equal((await f.detail(first.id)).status, 'working');
+  assert.deepEqual(f.factory.list(), []);
+  const duplicate = await fetch(`${f.origin}/api/conversations/${first.id}/messages`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: 'Another message' })
+  });
+  assert.equal(duplicate.status, 400);
+  releaseFirst();
+  const firstAnswer = await until(() => f.detail(first.id), item => item.status === 'ready');
+  assert.match(firstAnswer.messages[1].text, /README.md/);
+  assert.deepEqual(firstAnswer.missions, []);
+  await f.send(first.id, 'Please verify and deliver the behavior we just discussed.');
+  const commissioned = await until(() => f.detail(first.id), item => item.missions?.[0]?.status === 'satisfied');
+  const missionId = commissioned.messages.at(-1).missionId;
+  assert.equal(commissioned.missions[0].id, missionId);
+  assert.equal(commissioned.missions[0].objective, brief.objective);
+  assert.deepEqual(seen.find(item => item.message.startsWith('Please verify')).history,
+    ['Do we keep filters?', 'Filters are preserved on reopen. See README.md.', 'Please verify and deliver the behavior we just discussed.']);
+  assert.equal(f.factory.detail(missionId).conversationId, first.id);
+  assert.equal(f.factory.detail(missionId).events[0].role, 'Product Owner');
+  assert.equal(f.factory.detail(missionId).events[0].evidence.cost.amountUsd, 0.001);
+  assert.deepEqual((await f.detail(other.id)).missions, []);
+  const reopened = await f.restart();
+  assert.equal(reopened.conversation.get(first.id).messages.at(-1).missionId, missionId);
+  assert.equal(reopened.conversation.get(other.id).messages.length, 2);
+  assert.equal(reopened.list().length, 1);
+});
+
+test('a PO policy rejection preserves diagnostics, blocks replay, and leaves another conversation available', async t => {
+  let calls = 0;
+  const f = await fixture(t, async (_role, _instructions, input, { beforeModel, record }) => {
+    beforeModel();
+    calls++;
+    if (input.messages.at(-1).text === 'Continue this conversation') {
+      const failure = { kind: 'provider-policy', code: 'invalid_prompt', requestId: 'req_conv_test', httpStatus: 400 };
+      record('Model request rejected', { ...failure, request: { turn: 1, bodyBytes: 800 } });
+      throw Object.assign(new Error('Provider rejected the request'), { failure: { ...failure, turn: 1, bodyBytes: 800 } });
+    }
+    return { action: 'reply', text: 'Here is the product direction.' };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'Continue this conversation');
+  const failed = await until(() => f.detail(thread.id), item => item.status === 'blocked');
+  assert.equal(failed.error.failure.requestId, 'req_conv_test');
+  assert.equal(failed.error.failure.turn, 1);
+  assert.equal(failed.error.failure.bodyBytes, 800);
+  assert.throws(() => f.factory.conversation.submit(thread.id, 'Try again'), /requires review/);
+  assert.equal(calls, 1);
+  const independent = await f.create();
+  await f.send(independent.id, 'What is our product direction?');
+  const answered = await until(() => f.detail(independent.id), item => item.status === 'ready');
+  assert.equal(answered.messages.at(-1).text, 'Here is the product direction.');
+  const reopened = await f.restart();
+  assert.throws(() => reopened.conversation.submit(thread.id, 'Try again'), /requires review/);
+  assert.equal(reopened.list().length, 0);
+});
+
+test('older mission records migrate with all evidence and serve incremental history', async t => {
+  const f = await fixture(t, async () => assert.fail('No model call expected'));
+  await f.restart();
+  const events = [
+    { at: '2026-01-01T00:00:00Z', role: 'QA', message: 'Independent assessment recorded', evidence: { passed: true } },
+    { at: '2026-01-01T00:01:00Z', role: 'Runtime', message: 'GitHub confirmed merge', evidence: { commit: 'fixture' } }
+  ];
+  const row = { id: 'older', status: 'delivered', messages: [{ role: 'Human', text: 'Previous request' }], events };
+  const db = new DatabaseSync(join(f.data, 'missions.sqlite'));
+  db.prepare('INSERT INTO mission VALUES (?, ?)').run(row.id, JSON.stringify(row));
+  db.close();
+  const reopened = await f.restart();
+  assert.deepEqual(reopened.detail(row.id).events, events);
+  assert.deepEqual(reopened.history(row.id, 1).events, events.slice(1));
+  assert.equal(reopened.listSummaries()[0].eventCount, 2);
+  assert.equal(reopened.listSummaries()[0].requestPreview, 'Previous request');
+  assert.equal(reopened.listSummaries()[0].currentActivity, 'GitHub confirmed merge');
+});
+
+test('factory startup resumes a recoverable mission and keeps a recorded policy rejection blocked', async t => {
+  let modelCalls = 0;
+  const f = await fixture(t, async (role, _instructions, input, { beforeModel }) => {
+    beforeModel();
+    modelCalls++;
+    assert.equal(role, 'Product Owner');
+    assert.equal(input.messages[0].text, 'Tell me about this repository');
+    return input.commit ? { answer: 'The repository documents its dashboard filters.' } : { inspect: true };
+  });
+  const interrupted = {
+    id: 'runtime-stop', status: 'briefing', target: { repository: 'example/workspace', base: 'main' },
+    messages: [{ role: 'Human', text: 'Tell me about this repository' }], events: []
+  };
+  const rejected = {
+    ...interrupted, id: 'recorded-rejection',
+    events: [{ at: '2026-01-01T00:00:00Z', role: 'Product Owner', message: 'Model request rejected',
+      evidence: { kind: 'provider-policy', code: 'invalid_prompt', requestId: 'req_preserved' } }]
+  };
+  const db = new DatabaseSync(join(f.data, 'missions.sqlite'));
+  const insert = db.prepare('INSERT INTO mission VALUES (?, ?)');
+  insert.run(interrupted.id, JSON.stringify(interrupted));
+  insert.run(rejected.id, JSON.stringify(rejected));
+  db.close();
+  const reopened = await f.restart();
+  const answered = await until(() => reopened.detail(interrupted.id), item => item.status === 'answered');
+  assert.equal(answered.recoveredOnStartup, true);
+  assert.ok(answered.events.some(event => event.message === 'Resuming preserved mission after restart'));
+  const blocked = reopened.detail(rejected.id);
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(blocked.blocker.failure.requestId, 'req_preserved');
+  assert.throws(() => reopened.resume(rejected.id), /requires review/);
+  assert.equal(modelCalls, 2);
+});
+
+test('a safely interrupted PO reply resumes once without duplicating the user message', async t => {
+  let calls = 0;
+  const f = await fixture(t, async (_role, _instructions, input, { beforeModel, signal }) => {
+    beforeModel();
+    calls++;
+    assert.equal(input.messages.length, 1);
+    if (calls === 1) await delay(10_000, null, { signal, ref: false });
+    return { action: 'reply', text: 'Recovered the Product Owner reply.' };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'What would improve this workflow?');
+  assert.equal((await f.detail(thread.id)).status, 'working');
+  const factory = await f.restart();
+  const recovered = await until(() => factory.conversation.get(thread.id), item => item.status === 'ready');
+  assert.equal(recovered.messages.length, 2);
+  assert.equal(recovered.messages[0].text, 'What would improve this workflow?');
+  assert.equal(recovered.messages[1].text, 'Recovered the Product Owner reply.');
+  assert.equal(calls, 2);
+  assert.deepEqual(factory.conversation.get(thread.id, 1).messages, recovered.messages.slice(1));
+  assert.deepEqual(factory.list(), []);
+});
+
+test('retrying a recoverable reply keeps a single copy of the user message', async t => {
+  let first = true;
+  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel }) => {
+    beforeModel();
+    if (first) {
+      first = false;
+      throw new Error('Temporary failure');
+    }
+    return { action: 'reply', text: 'Recovered reply.' };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'What is the planned behavior?');
+  await until(() => f.detail(thread.id), item => item.status === 'failed');
+  await f.post(`/api/conversations/${thread.id}/retry`, {});
+  const answered = await until(() => f.detail(thread.id), item => item.status === 'ready');
+  assert.deepEqual(answered.messages.map(message => message.role), ['Human', 'Product Owner']);
+  const delta = await (await fetch(`${f.origin}/api/conversations/${thread.id}?after=1`)).json();
+  assert.equal(delta.after, 1);
+  assert.equal(delta.messages.length, 1);
+  assert.equal(delta.messages[0].text, 'Recovered reply.');
+});

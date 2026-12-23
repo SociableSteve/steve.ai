@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createAgents } from '../src/agents.js';
+import { modelPrices } from '../src/models.js';
 
 test('Luna Chat Completions disables reasoning only for tool-enabled requests', async (t) => {
   const requests = [];
@@ -298,4 +299,65 @@ test('unreadable HTTP rejection retains its status and forbids automatic recover
   await assert.rejects(run.run('Product Owner'), error =>
     error.failure.kind === 'provider-request' && error.failure.rejectionUnclassified && error.failure.httpStatus === 400);
   assert.equal(run.modelCalls(), 3);
+});
+
+test('temporary model throttling retries the same turn but policy and exhausted quota do not retry', async t => {
+  const events = [];
+  const requests = [];
+  const makeAgent = () => createAgents({ apiKey: 'test-key', model: 'gpt-6-luna', retryTransient: true });
+  const options = { record: (message, evidence) => events.push({ message, evidence }) };
+  const temporary = t.mock.method(globalThis, 'fetch', async (_url, { body }) => {
+    requests.push(body);
+    return requests.length === 1 ?
+      Response.json({ error: { code: 'rate_limit_exceeded', message: 'Try again later' } },
+        { status: 429, headers: { 'retry-after': '0' } }) :
+      Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
+  });
+  assert.deepEqual(await makeAgent()('Product Owner', 'Discuss the product.', {}, options), { ok: true });
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0], requests[1]);
+  assert.equal(events[0].evidence.retryInMs, 1000);
+  temporary.mock.restore();
+
+  for (const [status, code, kind] of [[400, 'invalid_prompt', 'provider-policy'], [429, 'insufficient_quota', 'provider-quota']]) {
+    const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ error: { code } }, { status }));
+    await assert.rejects(makeAgent()('Product Owner', 'Discuss the product.', {}, options), error => error.failure.kind === kind);
+    assert.equal(fetch.mock.callCount(), 1);
+    fetch.mock.restore();
+  }
+});
+
+
+test('approved escalation changes the requested model and prices cached tokens at the configured rate', async t => {
+  const requests = [];
+  const responses = [];
+  t.mock.method(globalThis, 'fetch', async (_url, { body }) => {
+    const request = JSON.parse(body);
+    requests.push(request);
+    return Response.json({
+      model: request.model + '-version',
+      choices: [{ message: { content: '{"ok":true}' } }],
+      usage: { prompt_tokens: 1_000_000, prompt_tokens_details: { cached_tokens: 100_000 }, completion_tokens: 100_000 }
+    });
+  });
+  const agent = createAgents({
+    apiKey: 'test-key', model: 'gpt-6-luna', escalationModels: ['fixture-approved'],
+    prices: modelPrices('{"fixture-approved":{"input":2,"cachedInput":0.5,"output":8}}')
+  });
+  const record = (message, evidence) => responses.push({ message, evidence });
+  await agent('Engineering', 'Implement the brief.', {}, { directory: '/unused', record });
+  await agent('QA', 'Assess the candidate.', {}, { directory: '/unused', modelOverride: 'fixture-approved', record });
+  assert.equal(requests[0].model, 'gpt-6-luna');
+  assert.equal(requests[0].reasoning_effort, 'none');
+  assert.equal(requests[1].model, 'fixture-approved');
+  assert.equal(requests[1].reasoning_effort, undefined);
+  assert.equal(responses[0].evidence.cost, undefined);
+  assert.deepEqual(responses[1].evidence.cost, {
+    amountUsd: 2.65, pricedModel: 'fixture-approved', usdPerMillionTokens: { input: 2, cachedInput: 0.5, output: 8 }
+  });
+  await assert.rejects(agent('QA', 'Assess the candidate.', {}, { modelOverride: 'unapproved', record }),
+    /not approved/);
+  await assert.rejects(agent('Product Owner', 'Discuss.', {}, { modelOverride: 'fixture-approved', record }),
+    /not approved/);
+  assert.equal(requests.length, 2);
 });

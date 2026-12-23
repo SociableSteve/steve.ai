@@ -19,7 +19,7 @@ async function waitFor(factory, id, statuses) {
   assert.fail(JSON.stringify(factory.list()));
 }
 
-async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false, interruptEngineering = false, recoverAutonomously = false, recoveryTargetNonFastForward = false, recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, maxModelCalls, maxRunMs, slowBriefing = false, lostMergeResponse = false, expectConflict = false, advanceDuringQa = false } = {}) {
+async function fixture(t, { defective = false, repair = false, stale = false, unchanged = false, followUp, failingQaAttempt, browserGap = false, interruptEngineering = false, recoverAutonomously = false, recoveryTargetNonFastForward = false, recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [], qaFollowUpModel, maxModelCalls, maxRunMs, slowBriefing = false, lostMergeResponse = false, loseInitialMergeLookup = false, pendingChecks = false, expectConflict = false, advanceDuringQa = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
   const remote = join(root, 'remote');
@@ -31,18 +31,21 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
   await git(root, 'clone', '--bare', seed, remote);
   const initial = await git(remote, 'rev-parse', 'main');
   const calls = [];
+  const actualModels = [];
   const qaDirectories = [];
   const qaInputs = [];
   const engineeringInputs = [];
   const data = join(root, 'factory');
   const repository = 'owner/test';
   let mergedCandidate;
+  let lostLookup = false;
   let target = initial;
   const options = {
-    data, repository, base: 'main', maxModelCalls, maxRunMs,
-    agent: async (role, instructions, input, { directory, readOnly, record, beforeModel, signal }) => {
+    data, repository, base: 'main', maxModelCalls, maxRunMs, escalationModels,
+    agent: async (role, instructions, input, { directory, readOnly, record, beforeModel, signal, modelOverride }) => {
       beforeModel();
       calls.push(role);
+      if (modelOverride) actualModels.push({ role, model: modelOverride });
       if (slowBriefing) await delay(10_000, undefined, { signal });
       record('Model response', { usage: { total_tokens: 10 } });
       if (role === 'Product Owner' && input.commit) {
@@ -82,7 +85,10 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
           return { action: 'assurance', summary: 'Run independent QA again after the execution failure.' };
         }
         if (qaDirectories.length <= extraAssessments) {
-          return { action: 'assurance', summary: 'Check the next outstanding scenario.' };
+          return {
+            action: 'assurance', summary: 'Check the next outstanding scenario.',
+            ...(qaFollowUpModel && { model: qaFollowUpModel, modelReason: 'Reassess the edge case with deeper independent analysis.' })
+          };
         }
         if (input.previousAction === 'product') {
           assert.match(input.productGuidance, /rounding boundary/);
@@ -208,6 +214,10 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
     remote: {
       remote,
       async lookup() {
+        if (loseInitialMergeLookup && !lostLookup) {
+          lostLookup = true;
+          throw new Error('GitHub lookup temporarily unavailable');
+        }
         return {
           state: mergedCandidate ? 'MERGED' : 'OPEN',
           headRefOid: mergedCandidate?.candidate, headRefName: mergedCandidate?.branch,
@@ -220,8 +230,9 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
         assert.equal(await git(remote, 'rev-parse', branch), candidate);
         return { number: 1, url: 'https://github.com/owner/test/pull/1', branch };
       },
-      async waitForChecks(number, branch, candidate) {
+      async waitForChecks(number, branch, candidate, { signal }) {
         calls.push('CI');
+        if (pendingChecks === true || (pendingChecks === 'first' && calls.filter(role => role === 'CI').length === 1)) await delay(10_000, undefined, { signal });
         const content = await git(remote, 'show', `${branch}:answer.txt`);
         assert.equal(content, '43');
         assert.equal(await git(remote, 'rev-parse', branch), candidate);
@@ -258,6 +269,11 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
     factory = createFactory(options);
     return factory;
   }
+  async function restartAfterShutdown() {
+    await factory.shutdown();
+    factory = createFactory(options);
+    return factory;
+  }
   async function advanceTarget({ conflict = false } = {}) {
     await writeFile(join(seed, 'target.txt'), 'Updated target\n');
     if (conflict) await writeFile(join(seed, 'answer.txt'), '44\n');
@@ -267,7 +283,7 @@ async function fixture(t, { defective = false, repair = false, stale = false, un
     target = await git(remote, 'rev-parse', 'main');
     return target;
   }
-  return { factory, calls, git, remote, initial, url, restart, advanceTarget, qaInputs, engineeringInputs };
+  return { factory, calls, actualModels, git, remote, initial, url, restart, restartAfterShutdown, advanceTarget, qaInputs, engineeringInputs };
 }
 
 async function submit(url, text = 'Please set the answer.') {
@@ -281,7 +297,7 @@ async function submit(url, text = 'Please set the answer.') {
 
 test('web request progresses through independent assurance, CI, and merge', async (t) => {
   const { factory, calls, git, remote, url } = await fixture(t);
-  assert.match(await (await fetch(url)).text(), /Send to Product Owner/);
+  assert.match(await (await fetch(url)).text(), /Message the Product Owner/);
   const id = await submit(url);
   const mission = await waitFor(factory, id, ['delivered', 'blocked']);
   assert.equal(mission.status, 'delivered', JSON.stringify(mission.events));
@@ -539,7 +555,7 @@ test('model call exhaustion blocks safely and resume starts a new budget with fr
 });
 
 test('resume reconciles an already merged PR without publishing or merging again', async (t) => {
-  const { factory, calls, url } = await fixture(t, { lostMergeResponse: true });
+  const { factory, calls, url } = await fixture(t, { lostMergeResponse: true, loseInitialMergeLookup: true });
   const id = await submit(url);
   const blocked = await waitFor(factory, id, ['blocked']);
   assert.match(blocked.blocker.reason, /Lost merge response/);
@@ -549,6 +565,58 @@ test('resume reconciles an already merged PR without publishing or merging again
   assert.equal(mission.mergeCommit, blocked.candidate);
   assert.equal(calls.filter(role => role === 'Publish').length, 1);
   assert.equal(calls.filter(role => role === 'Merge').length, 1);
+});
+
+test('a lost merge response is reconciled automatically from GitHub without repeating the write', async t => {
+  const { factory, calls, url } = await fixture(t, { lostMergeResponse: true });
+  const mission = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
+  assert.equal(mission.status, 'delivered');
+  assert.equal(mission.mergeCommit, mission.candidate);
+  assert.ok(mission.events.some(event => event.message === 'Reconciled the merge with GitHub'));
+  assert.equal(calls.filter(role => role === 'Merge').length, 1);
+});
+
+test('cancel stops an outstanding CI wait before the mission can merge', async t => {
+  const { factory, calls, url } = await fixture(t, { pendingChecks: true });
+  const id = await submit(url);
+  await waitFor(factory, id, ['ci']);
+  const response = await fetch(`${url}/api/missions/${id}/cancel`, { method: 'POST' });
+  assert.equal(response.status, 202);
+  const mission = await waitFor(factory, id, ['cancelled']);
+  assert.equal(mission.blocker.during, 'ci');
+  assert.equal(calls.filter(role => role === 'Merge').length, 0);
+});
+
+test('a slow CI run does not prevent another mission from publishing and merging', async t => {
+  const { factory, calls, url } = await fixture(t, { pendingChecks: 'first' });
+  const waiting = await submit(url, 'Run first');
+  await waitFor(factory, waiting, ['ci']);
+  try {
+    const fast = await submit(url, 'Run independently');
+    const delivered = await waitFor(factory, fast, ['delivered', 'blocked']);
+    assert.equal(delivered.status, 'delivered');
+    assert.equal(factory.detail(waiting).status, 'ci');
+    assert.equal(calls.filter(role => role === 'Publish').length, 2);
+  } finally {
+    factory.cancel(waiting);
+    await waitFor(factory, waiting, ['cancelled']);
+  }
+});
+
+test('startup continues CI on the exact published candidate without repeating Engineering or QA', async t => {
+  const { factory, calls, url, restartAfterShutdown } = await fixture(t, { pendingChecks: 'first' });
+  const id = await submit(url);
+  const waiting = await waitFor(factory, id, ['ci']);
+  const resumed = await restartAfterShutdown();
+  const delivered = await waitFor(resumed, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(delivered.candidate, waiting.candidate);
+  assert.equal(delivered.assurance.candidate, waiting.candidate);
+  assert.equal(delivered.acceptance.candidate, waiting.candidate);
+  assert.equal(calls.filter(role => role === 'Engineering').length, 1);
+  assert.equal(calls.filter(role => role === 'QA').length, 1);
+  assert.equal(calls.filter(role => role === 'Publish').length, 1);
+  assert.equal(calls.filter(role => role === 'CI').length, 2);
 });
 
 test('factory publication reconciles a real same-target conflict, refreshes QA, and accepts intake during active work', async (t) => {
@@ -765,9 +833,24 @@ test('resume checkpoints unfinished work and gives target conflicts to Engineeri
     ['answer.txt']);
 });
 
+test('the Mission Owner can escalate a follow-up to an approved model while Luna stays the default', async t => {
+  const { factory, url, actualModels } = await fixture(t, {
+    extraAssessments: 1, escalationModels: ['fixture-approved'], qaFollowUpModel: 'fixture-approved', unchanged: true
+  });
+  const mission = await waitFor(factory, await submit(url), ['satisfied', 'blocked']);
+  assert.equal(mission.status, 'satisfied');
+  assert.deepEqual(actualModels, [
+    { role: 'Engineering', model: 'gpt-6-luna' },
+    { role: 'QA', model: 'gpt-6-luna' },
+    { role: 'QA', model: 'fixture-approved' }
+  ]);
+  assert.ok(mission.events.some(event => event.message === 'Commissioned independent QA' &&
+    event.evidence.model === 'fixture-approved' && event.evidence.modelReason));
+});
+
 test('a provider policy rejection is recorded and cannot trigger an automatic or manual retry', async (t) => {
   const { factory, calls, url } = await fixture(t, {
-    recoverAutonomously: true, recoveryFailureType: 'policy'
+    recoverAutonomously: true, recoveryFailureType: 'policy', escalationModels: ['fixture-approved']
   });
   const id = await submit(url);
   const mission = await waitFor(factory, id, ['blocked']);
@@ -887,4 +970,16 @@ test('mission listing exposes compact summaries and scoped detail API retains ev
   assert.equal(archivedDetails.status, 200);
   assert.equal((await archivedDetails.json()).id, id);
   assert.equal((await fetch(`${url}/api/missions/${encodeURIComponent(id)}/details`, { method: 'POST' })).status, 405);
+  const log = await fetch(`${url}/api/missions/${encodeURIComponent(id)}/log`);
+  assert.equal(log.status, 200);
+  assert.match(log.headers.get('content-disposition'), /attachment; filename="steve-mission-/);
+  const record = await log.json();
+  assert.equal(record.id, id);
+  assert.equal(record.archived, true);
+  assert.deepEqual(record.events, detail.events, 'download retains the full event sequence after archiving');
+  assert.ok(record.events.some(event => event.message === 'Model response' && event.evidence.usage));
+  const tail = await (await fetch(`${url}/api/missions/${encodeURIComponent(id)}/details?after=2`)).json();
+  assert.equal(tail.after, 2);
+  assert.deepEqual(tail.events, detail.events.slice(2));
+
 });

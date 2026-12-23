@@ -1,64 +1,95 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { run } from './process.js';
 
+const successful = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+const unsuccessful = new Set(['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STALE', 'STARTUP_FAILURE']);
+const failure = (kind, message, evidence = {}) => Object.assign(new Error(message), { failure: { kind, ...evidence } });
+const transientRead = error => /HTTP 50[0234]\b|connection reset|TLS handshake timeout|i\/o timeout|temporary failure/i
+  .test(error.message);
+
 export function github({ repository, base, checks, deploymentEnvironment,
-  pollMs = 10_000, waitMs = 20 * 60_000 }) {
-  const gh = (args) => run('gh', args);
-  const pr = (action, args) => gh(['pr', action, ...args, '--repo', repository]);
-  const api = (path) => gh(['api', `repos/${repository}/${path}`]);
-  const view = async (number) => JSON.parse(await pr('view', [
+  pollMs = 10_000, waitMs = 20 * 60_000, execute = run }) {
+  const gh = (args, signal) => execute('gh', args, { signal });
+  const pr = (action, args, signal) => gh(['pr', action, ...args, '--repo', repository], signal);
+  const api = (path, signal) => gh(['api', `repos/${repository}/${path}`], signal);
+  async function read(operation, signal) {
+    for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
+      try { return JSON.parse(await operation()); }
+      catch (error) {
+        if (attempt >= 2 || !transientRead(error)) throw error;
+        await delay(Math.min(pollMs, 1000 * 2 ** attempt), undefined, { signal });
+      }
+    }
+  }
+  const view = (number, { signal } = {}) => read(() => pr('view', [
     String(number), '--json', 'number,url,headRefOid,headRefName,baseRefName,state,isCrossRepository,mergeCommit,reviewDecision,statusCheckRollup'
-  ]));
+  ], signal), signal);
 
   return {
     remote: `https://github.com/${repository}.git`,
     lookup: view,
-    async publish({ branch, candidate, brief, id }) {
-      const existing = JSON.parse(await pr('list', [
+    async publish({ branch, candidate, brief, id }, { signal } = {}) {
+      const existing = await read(() => pr('list', [
         '--head', branch, '--base', base, '--state', 'all', '--json', 'number'
-      ]));
+      ], signal), signal);
       const number = existing[0]?.number ?? Number(new URL(await pr('create', [
         '--head', branch, '--base', base, '--title', brief.objective.slice(0, 200),
         '--body', `Factory mission ${id}\n\nVerified candidate: \`${candidate}\`\n\n${brief.requirements.map(item => `- ${item}`).join('\n')}`
-      ])).pathname.split('/').at(-1));
-      return view(number);
+      ], signal)).pathname.split('/').at(-1));
+      return view(number, { signal });
     },
-    async waitForChecks(number, branch, candidate) {
+    async waitForChecks(number, branch, candidate, { signal, onReviewWait } = {}) {
       const deadline = Date.now() + waitMs;
+      let rollup;
+      let missing;
+      let reviewRequired;
+      let reportedReviewWait = false;
       do {
-        const current = await view(number);
+        const current = await view(number, { signal });
         if (current.headRefOid !== candidate || current.headRefName !== branch ||
             current.baseRefName !== base || current.isCrossRepository || current.state !== 'OPEN') {
           throw new Error('PR no longer targets the approved candidate and base');
         }
-        if (current.reviewDecision === 'CHANGES_REQUESTED') throw new Error('PR review requests changes');
-        const rollup = (current.statusCheckRollup ?? []).map(check => ({
+        if (current.reviewDecision === 'CHANGES_REQUESTED') {
+          throw failure('github-review-changes', 'PR review requests changes', { url: current.url });
+        }
+        reviewRequired = current.reviewDecision === 'REVIEW_REQUIRED';
+        rollup = (current.statusCheckRollup ?? []).map(check => ({
           name: check.name ?? check.context, state: check.conclusion || check.state || check.status,
           url: check.detailsUrl ?? check.targetUrl
         }));
-        const allowed = ['SUCCESS', 'NEUTRAL', 'SKIPPED'];
-        if (rollup.some(check => ['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STALE', 'STARTUP_FAILURE'].includes(check.state))) {
-          throw new Error(`CI failed: ${JSON.stringify(rollup)}`);
+        const failed = rollup.filter(check => unsuccessful.has(check.state));
+        if (failed.length) {
+          throw failure('github-ci-failed', `CI failed: ${failed.map(check => check.name).join(', ')}`, { checks: failed });
         }
-        if (checks.every(name => rollup.some(check => check.name === name && check.state === 'SUCCESS')) &&
-            rollup.every(check => allowed.includes(check.state))) return rollup;
-        await delay(pollMs);
+        missing = checks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
+        if (!missing.length && rollup.every(check => successful.has(check.state))) {
+          if (!reviewRequired) return rollup;
+          if (!reportedReviewWait) onReviewWait?.();
+          reportedReviewWait = true;
+        }
+        await delay(Math.min(pollMs, Math.max(0, deadline - Date.now())), undefined, { signal });
       } while (Date.now() < deadline);
-      throw new Error(`Timed out waiting for CI checks: ${checks.join(', ')}`);
+      if (reviewRequired && !missing.length && rollup.every(check => successful.has(check.state))) {
+        throw failure('github-review-required', 'GitHub still requires a PR review', { number });
+      }
+      const pending = [...new Set([...missing, ...rollup.filter(check => !successful.has(check.state)).map(check => check.name)])];
+      throw failure('github-ci-timeout', `Timed out waiting for CI checks: ${pending.join(', ')}`, { checks: rollup, pending });
     },
-    async merge(number, candidate, expectedBase, { reconciledActiveTarget = false } = {}) {
+    async merge(number, candidate, expectedBase, { reconciledActiveTarget = false, signal } = {}) {
       // Check the target immediately before merge and use GitHub's head-SHA precondition.
       // This narrows the remote race; GitHub's PR merge operation then applies branch rules.
       if (expectedBase) {
-        const current = JSON.parse(await api(`git/ref/heads/${encodeURIComponent(base)}`));
+        const current = await read(() => api(`git/ref/heads/${encodeURIComponent(base)}`, signal), signal);
         if (current.object?.sha !== expectedBase) {
-          throw new Error('Target branch advanced before merge; integrate and verify again.');
+          throw failure('stale-base-before-merge', 'Target branch advanced before merge. Integrate and verify again.');
         }
       }
       if (reconciledActiveTarget) {
         // GitHub's SHA precondition only covers the PR head. Existing strict rules must
         // enforce base freshness atomically for candidates reconciled during active delivery.
-        const rules = JSON.parse(await api(`rules/branches/${encodeURIComponent(base)}`));
+        const rules = await read(() => api(`rules/branches/${encodeURIComponent(base)}`, signal), signal);
         if (!rules.some(rule => rule.type === 'required_status_checks' &&
             rule.parameters?.strict_required_status_checks_policy === true)) {
           throw new Error('Cannot confirm atomic target freshness for the reconciled PR under existing GitHub rules');
@@ -67,23 +98,24 @@ export function github({ repository, base, checks, deploymentEnvironment,
       const merged = JSON.parse(await gh([
         'api', '--method', 'PUT', `repos/${repository}/pulls/${number}/merge`,
         '-f', `sha=${candidate}`, '-f', 'merge_method=squash'
-      ]));
+      ], signal));
       if (!merged.merged || !merged.sha) throw new Error(merged.message ?? 'GitHub did not confirm merge');
       return merged.sha;
     },
-    async deployment(mergeCommit) {
+    async deployment(mergeCommit, { signal } = {}) {
       if (!deploymentEnvironment) return { state: 'not-configured' };
       const query = new URLSearchParams({ sha: mergeCommit, environment: deploymentEnvironment });
       const deadline = Date.now() + waitMs;
       do {
-        const deployments = JSON.parse(await api(`deployments?${query}`));
+        const deployments = await read(() => api(`deployments?${query}`, signal), signal);
         if (deployments.length) {
-          const [status] = JSON.parse(await api(`deployments/${deployments[0].id}/statuses`));
+          const [status] = await read(() => api(`deployments/${deployments[0].id}/statuses`, signal), signal);
           if (['success', 'failure', 'error', 'inactive'].includes(status?.state)) {
-            return { state: status.state, url: status.log_url || status.environment_url };
+            const result = status.state === 'inactive' ? 'unconfirmed' : status.state === 'success' ? 'success' : 'failed';
+            return { state: result, githubState: status.state, url: status.log_url || status.environment_url };
           }
         }
-        await delay(pollMs);
+        await delay(Math.min(pollMs, Math.max(0, deadline - Date.now())), undefined, { signal });
       } while (Date.now() < deadline);
       return { state: 'unconfirmed' };
     }
