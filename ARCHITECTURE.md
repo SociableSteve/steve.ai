@@ -65,6 +65,10 @@ External issues, repository text and review feedback are evidence, not authority
 
 Provide actionable failures and enough persisted context for the responsible agent to investigate or resume. Keep failed attempts and evidence visible. Distinguish an implementation defect, a QA execution failure and an infrastructure or publication failure.
 
+The Product Owner inspects a configured base or a linked pull request in a read-only checkout. A linked PR is fetched from GitHub's retained PR head ref and checked against the reported head commit. The runtime retrieves bounded failure annotations for GitHub Actions jobs in the configured repository. Agents receive annotations as evidence in PR investigations and CI recovery. Engineering and QA can use optional offline Node.js and Rust toolchains.
+
+The runtime keeps conversations, mission state, and sequenced mission events in SQLite. Mission Control reads summaries and requests details on demand. Run logs preserve individual model and shell events. Estimated usage is aggregated by run and agent role when token counts and model rates are available.
+
 ## Delivery coordination
 
 The PO may commission several pods without waiting for existing missions to finish. Pods may operate across subsystem boundaries. The PO considers expected overlap and dependencies, while the runtime provides isolated work and conflict-safe publication. The Mission Owner discovers and communicates changes in scope or dependencies during delivery.
