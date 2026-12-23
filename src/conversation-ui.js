@@ -52,8 +52,10 @@
     errorBox.replaceChildren();
     if (!message) return;
     add(errorBox, 'p', message);
-    const rejection = providerRejection(failure);
-    if (rejection) renderProviderDetails(errorBox, rejection);
+    if (failure) {
+      const details = providerRejection(failure) ?? { heading: 'Model execution details', failure };
+      renderProviderDetails(errorBox, details);
+    }
     if (canRetry) {
       const id = selectedId;
       const button = add(errorBox, 'button', 'Retry reply');

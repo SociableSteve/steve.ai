@@ -199,4 +199,11 @@ test('Product Owner rejection details are copyable without replaying the prompt'
   assert.match(clipboard, /2026-12-23T20:00:00.000Z/);
   assert.doesNotMatch(clipboard, /Check the current release/);
   assert.equal(await page.getByRole('button', { name: 'Retry reply' }).count(), 0);
+  thread.status = 'failed';
+  thread.error = {
+    message: 'The model returned an invalid response.',
+    failure: { kind: 'model-response', model: 'gpt-6-luna', requestId: 'req_invalid_envelope' }
+  };
+  await page.getByText('req_invalid_envelope', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Retry reply' }).count(), 1);
 });
