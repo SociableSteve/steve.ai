@@ -94,10 +94,10 @@ export function missionStore(data, prices = modelPrices()) {
     WHERE conversation_id = ? AND json_extract(body, '$.replyAttemptId') = ?
     ORDER BY sequence DESC
   `);
-  const providerRetryEvents = db.prepare(`
+  const previousReplyEvents = db.prepare(`
     SELECT body FROM conversation_event
     WHERE conversation_id = ? AND json_extract(body, '$.sourceMessageId') = ?
-      AND json_extract(body, '$.replyAttemptId') IN (SELECT value FROM json_each(?))
+      AND json_extract(body, '$.replyChainId') = ? AND json_extract(body, '$.replyAttemptId') <> ?
       AND json_extract(body, '$.role') = 'Product Owner'
       AND json_extract(body, '$.message') NOT IN ('Model request started', 'Shell command started')
     ORDER BY sequence
@@ -109,7 +109,7 @@ export function missionStore(data, prices = modelPrices()) {
   `);
   const conversationSummaries = db.prepare(`
     SELECT json_remove(body, '$.messages', '$.error', '$.activeReplyAttemptId', '$.deferredReplyEvent', '$.deferredTurnEvents',
-      '$.safeReplyRecovery', '$.providerRetryBudget', '$.providerEvidencePending') AS body
+      '$.safeReplyRecovery', '$.providerRetryBudget', '$.providerEvidencePending', '$.replyChainId', '$.inspectionSelection') AS body
     FROM conversation ORDER BY json_extract(body, '$.updatedAt') DESC, rowid DESC
   `);
   const conversationMissions = db.prepare(`
@@ -369,7 +369,7 @@ export function missionStore(data, prices = modelPrices()) {
     appendConversationEvents,
     appendConversationEvent: (id, event, updatedConversation) => appendConversationEvents(id, [event], updatedConversation),
     conversationEvents: id => eventSnapshot(id, lastConversationEvent, conversationEventBatch),
-    providerRetryEvents: (id, sourceId, attempts) => providerRetryEvents.all(id, sourceId, JSON.stringify(attempts)).map(parse),
+    previousReplyEvents: (id, sourceId, chainId, attemptId) => previousReplyEvents.all(id, sourceId, chainId, attemptId).map(parse),
     readConversation: id => {
       const row = getConversation.get(id);
       return row && parse(row);

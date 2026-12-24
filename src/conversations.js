@@ -6,7 +6,7 @@ import { matchesSavedProviderWait, providerCooldownLimit, providerRetryTime, pro
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const publicThread = ({ activeReplyAttemptId, deferredReplyEvent, deferredTurnEvents, providerRetryBudget,
-  safeReplyRecovery, providerEvidencePending, ...thread }) => thread;
+  safeReplyRecovery, providerEvidencePending, replyChainId, inspectionSelection, ...thread }) => thread;
 const providerWait = 'waiting-provider';
 const stoppedReply = 'The Product Owner reply was stopped.';
 const pendingQuestion = mission => mission.status === 'clarification' && !mission.archived && mission.productQuestion;
@@ -314,6 +314,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   async function respond(conversation, controller, deadline, timer) {
     const signal = controller.signal;
     const replyAttemptId = conversation.activeReplyAttemptId;
+    const replyChainId = conversation.replyChainId;
     const sourceMessageId = conversation.messages.at(-1)?.id;
     let reply;
     let requestPending = false;
@@ -370,11 +371,11 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
         function recordStart(message, evidence) {
           store.appendConversationEvent(conversation.id, {
             eventId: randomUUID(), at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
-            replyAttemptId, sourceMessageId
+            replyAttemptId, sourceMessageId, replyChainId
           }, checkpointBudget() ? conversation : undefined);
         }
         return agent('Product Owner', prompt, { ...input, inspection: inspection && evidence, repositoryGuidance }, {
-          directory, readOnly: true, signal, providerRetryMode: directory ? 'inline' : 'durable',
+          directory, readOnly: true, signal, providerRetryMode: directory ? undefined : 'durable',
           validate: decision => validate(decision, missions, !directory),
           beforeModel() {
             signal.throwIfAborted();
@@ -391,7 +392,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
           },
           record(message, evidence) {
             const event = { eventId: randomUUID(), at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
-              replyAttemptId, sourceMessageId };
+              replyAttemptId, sourceMessageId, replyChainId };
             requestPending = providerRequestPending(event) ?? requestPending;
             turnEvents.push(event);
             const blocked = reviewRequired(evidence);
@@ -437,14 +438,21 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
         }
         await Promise.all([collect('issues', lookupIssue, 3), collect('pulls', lookupPull, 1)]);
       }
-      let decision = await ask(`${decisionPrompt}
+      let decision = conversation.inspectionSelection
+        ? { action: 'inspect', missionId: conversation.inspectionSelection.missionId }
+        : await ask(`${decisionPrompt}
 Return {action:"inspect", missionId} when you need evidence from a linked mission's pull request.
 Omit missionId to inspect the configured base for general repository questions.`);
       signal.throwIfAborted();
-      let issue = validate(decision, missions, true);
+      let issue = conversation.inspectionSelection ? undefined : validate(decision, missions, true);
       if (issue) throw new Error(issue);
       if (decision.action === 'inspect') {
-        const mission = linked.find(item => item.id === decision.missionId);
+        const mission = available.find(item => item.id === decision.missionId && item.pr);
+        if (decision.missionId && !mission) throw new Error('The repository inspection target is no longer available.');
+        if (!conversation.inspectionSelection) {
+          conversation.inspectionSelection = { missionId: decision.missionId };
+          store.saveConversation(conversation);
+        }
         decision = await inspect(signal, mission, (directory, inspection) => ask(`${decisionPrompt}
 You have a read-only checkout at /work at the ref identified in inspection.
 Inspect relevant files before you respond. Cite inspected files with absolute GitHub links under
@@ -460,10 +468,11 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       delete complete.error;
       delete complete.activeReplyAttemptId;
       delete complete.providerRetryBudget;
+      delete complete.replyChainId;
+      delete complete.inspectionSelection;
       function deliveryEvents() {
-        const attempts = conversation.providerRetryBudget?.attemptIds;
-        return attempts?.length
-          ? [...store.providerRetryEvents(conversation.id, sourceMessageId, attempts), ...turnEvents] : turnEvents;
+        const prior = store.previousReplyEvents?.(conversation.id, sourceMessageId, replyChainId, replyAttemptId) ?? [];
+        return [...prior, ...turnEvents];
       }
       if (decision.action === 'commission') commission(complete, reply, decision.brief, deliveryEvents());
       else if (decision.action === 'resume') resumeMission(complete, reply, decision.missionId, deliveryEvents());
@@ -588,6 +597,8 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     }
     const at = new Date().toISOString();
     delete conversation.providerRetryBudget;
+    delete conversation.replyChainId;
+    delete conversation.inspectionSelection;
     conversation.messages.push({ id: requestId, role: 'Human', text: content, at,
       ...(productQuestions?.length && { productQuestions }) });
     delete conversation.recoveredOnStartup;
@@ -642,6 +653,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     conversation.status = 'working';
     conversation.updatedAt = new Date().toISOString();
     conversation.activeReplyAttemptId = randomUUID();
+    conversation.replyChainId ??= randomUUID();
     delete conversation.safeReplyRecovery;
     delete conversation.error;
     delete conversation.providerRetryAt;
@@ -870,6 +882,8 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     }
     flushReplyEvent(conversation);
     delete conversation.providerRetryBudget;
+    delete conversation.replyChainId;
+    delete conversation.inspectionSelection;
     delete conversation.recoveredOnStartup;
     return start(conversation);
   }

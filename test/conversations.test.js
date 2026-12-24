@@ -2199,6 +2199,78 @@ function replyRateLimit(delayMs) {
   } });
 }
 
+test('a longer inspection cooldown resumes at the saved inspection after restart', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-inspection-cooldown-'));
+  const store = missionStore(data);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  let decisions = 0;
+  let inspections = 0;
+  const options = {
+    repository: 'example/workspace', base: 'main', maxRunMs: 1000, maxModelCalls: 3,
+    recoverOnStartup: true, store, listMissions: () => [], canResumeMission: () => false,
+    inspect(_signal, _mission, read) { return read('/fixture', { commit: 'repository-head' }); },
+    async agent(_role, _instructions, _input, { beforeModel, directory }) {
+      beforeModel();
+      if (!directory) {
+        decisions++;
+        return { action: 'inspect' };
+      }
+      if (++inspections === 1) throw replyRateLimit(400);
+      return { action: 'reply', text: 'The report is present in the repository.' };
+    }
+  };
+  const first = conversations(options);
+  let resumed;
+  t.after(async () => {
+    await (resumed ?? first).close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  const { id } = first.create();
+  first.submit(id, 'Check the report.');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(first.get(id).status, 'waiting-provider');
+  assert.equal(first.get(id).inspectionSelection, undefined);
+  await first.close();
+  resumed = conversations(options);
+  t.mock.timers.tick(401);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(resumed.get(id).status, 'ready');
+  assert.equal(decisions, 1);
+  assert.equal(inspections, 2);
+});
+
+test('a commissioned mission keeps model evidence from safe startup recovery', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-recovered-delivery-'));
+  const store = missionStore(data);
+  const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  store.saveConversation({ id, status: 'working', activeReplyAttemptId: 'first-attempt', replyChainId: 'same-reply',
+    messages: [{ id: 'source', role: 'Human', text: 'Build the report.' }] });
+  store.appendConversationEvent(id, {
+    role: 'Product Owner', message: 'Model response', replyAttemptId: 'first-attempt', sourceMessageId: 'source',
+    replyChainId: 'same-reply', evidence: { requestId: 'response-before-restart' }
+  });
+  let deliveredEvents;
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', maxRunMs: 1000, recoverOnStartup: true,
+    store, listMissions: () => [], canResumeMission: () => false,
+    commission(thread, _reply, _brief, events) { deliveredEvents = events; store.saveConversation(thread); },
+    async agent(_role, _instructions, _input, { record }) {
+      record('Model response', { requestId: 'response-after-restart' });
+      return { action: 'commission', text: 'Commissioned the work.', brief };
+    }
+  });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(owner.get(id).status, 'ready');
+  assert.deepEqual(deliveredEvents.map(event => event.evidence.requestId),
+    ['response-before-restart', 'response-after-restart']);
+});
+
 test('a commissioned mission inherits automatic attempts from its own reply only', async t => {
   const data = await mkdtemp(join(tmpdir(), 'steve-conversation-delivery-attempts-'));
   const store = missionStore(data);
