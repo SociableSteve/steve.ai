@@ -74,7 +74,7 @@ export function web(factory) {
         return json(201, factory.conversation.create(id));
       } catch (error) { return json(error.status ?? 400, { error: error.message }); }
     }
-    const conversationMatch = /^\/api\/conversations\/([^/]+)(?:\/(messages|retry|title))?$/.exec(url.pathname);
+    const conversationMatch = /^\/api\/conversations\/([^/]+)(?:\/(messages|retry|title|cancel))?$/.exec(url.pathname);
     if (conversationMatch) {
       const posting = Boolean(conversationMatch[2]);
       if (request.method !== (posting ? 'POST' : 'GET')) return json(405, { error: 'Method not allowed' });
@@ -83,6 +83,7 @@ export function web(factory) {
         if (posting) {
           const { text, title, requestId, productQuestions } = await readJson(request);
           if (conversationMatch[2] === 'title') return json(200, factory.conversation.rename(id, title));
+          if (conversationMatch[2] === 'cancel') return json(202, { id: factory.conversation.cancel(id) });
           const idResult = conversationMatch[2] === 'retry'
             ? factory.conversation.retry(id) : factory.conversation.submit(id, text, requestId, productQuestions);
           return json(202, { id: idResult });
