@@ -36,6 +36,7 @@
   let loadVersion = 0;
   let busy = false;
   const stopping = new Set();
+  const sendErrors = new Map();
 
   const conversationHash = id => `#conversation/${encodeURIComponent(id)}`;
   const draftKey = id => `steve.conversation.draft/${encodeURIComponent(id ?? '')}`;
@@ -182,6 +183,12 @@
     parent.append(text.slice(offset));
   }
 
+  function renderConversationError(thread) {
+    const sendError = thread?.status === 'blocked' ? undefined : sendErrors.get(selectedId);
+    renderError(sendError ?? thread?.error?.message, sendError ? undefined : thread?.error?.failure,
+      ['failed', 'interrupted'].includes(thread?.status));
+  }
+
   function renderConversation(thread) {
     selected = thread;
     title.textContent = thread?.title ?? (selectedId ? 'Loading conversation…' : 'Product Owner');
@@ -194,8 +201,7 @@
     status.textContent = thread?.status === 'working' ?
       (thread.cancelRequested ? 'Stopping the reply…' : 'Product Owner is working…') : '';
     empty.hidden = Boolean(thread?.messages.length);
-    renderError(thread?.error?.message, thread?.error?.failure,
-      ['failed', 'interrupted'].includes(thread?.status));
+    renderConversationError(thread);
     updateControls();
     const nearBottom = content.scrollHeight - content.scrollTop - content.clientHeight < 120;
     if (renderedId !== thread?.id || renderedCount > (thread?.messages.length ?? 0)) {
@@ -401,6 +407,7 @@
     const originId = selectedId;
     const value = input.value;
     busy = true;
+    sendErrors.delete(originId);
     renderError('');
     updateControls();
     try {
@@ -422,7 +429,8 @@
         } else await load();
       }
     } catch (error) {
-      if (selectedId === originId) renderError(error.message);
+      sendErrors.set(originId, error.message);
+      if (selectedId === originId) renderConversationError(selected);
     } finally {
       busy = false;
       updateControls();
