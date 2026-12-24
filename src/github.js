@@ -43,15 +43,20 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     String(number), '--json', 'number,url,headRefOid,headRefName,baseRefName,state,isCrossRepository,mergeCommit,reviewDecision,statusCheckRollup' +
       (includeDescription ? ',title,body' : '')
   ], signal), signal);
-  async function addAnnotations(check, signal) {
-    const url = URL.canParse(check.url) && new URL(check.url);
+  function actionsJobId(checkUrl) {
+    const url = URL.canParse(checkUrl) && new URL(checkUrl);
     const parts = url?.pathname?.split('/');
     if (url?.origin !== 'https://github.com' ||
         parts?.slice(1, 3).join('/').toLowerCase() !== repository.toLowerCase() ||
         parts.slice(3, 5).join('/') !== 'actions/runs' ||
-        parts.length !== 8 || parts[6] !== 'job' || !/^\d+$/.test(parts[7])) return check;
+        parts.length !== 8 || parts[6] !== 'job' || !/^\d+$/.test(parts[7])) return;
+    return parts[7];
+  }
+  async function addAnnotations(check, signal) {
+    const jobId = actionsJobId(check.url);
+    if (!jobId) return check;
     try {
-      const response = await api(`check-runs/${parts[7]}/annotations?per_page=10`, signal);
+      const response = await api(`check-runs/${jobId}/annotations?per_page=10`, signal);
       const annotations = JSON.parse(response).filter(item => item.annotation_level === 'failure' &&
         typeof item.message === 'string').slice(0, 3).map(item => ({
         path: typeof item.path === 'string' ? item.path.slice(0, 200) : undefined,
@@ -62,6 +67,23 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     } catch {
       signal?.throwIfAborted();
       return check;
+    }
+  }
+  async function actionsBillingBlocked(check, signal) {
+    if (!check.annotations?.some(annotation =>
+      annotation.path === '.github' &&
+      /job was not started because recent account payments have failed or your spending limit needs to be increased/i.test(annotation.message))) {
+      return false;
+    }
+    const jobId = actionsJobId(check.url);
+    if (!jobId) return false;
+    try {
+      const job = await read(() => api(`actions/jobs/${jobId}`, signal), signal);
+      return String(job.id) === jobId && job.status === 'completed' && job.conclusion === 'failure' &&
+        Array.isArray(job.steps) && job.steps.length === 0;
+    } catch {
+      signal?.throwIfAborted();
+      return false;
     }
   }
   const failedCheckDetails = (rollup, { signal } = {}) => Promise.all(
@@ -216,6 +238,12 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         const failed = failedChecks(rollup, requiredChecks);
         if (failed.length) {
           const checks = await Promise.all(failed.slice(0, 4).map(check => addAnnotations(check, signal)));
+          const billing = await Promise.all(checks.filter(check => requiredChecks.includes(check.name))
+            .map(check => actionsBillingBlocked(check, signal)));
+          if (billing.some(Boolean)) {
+            throw failure('github-actions-billing', 'GitHub could not start a required check because Actions billing is blocked. Check Billing & plans on GitHub.',
+              { checks, url: current.url });
+          }
           const names = [...new Set(failed.map(check => ['SKIPPED', 'NEUTRAL'].includes(check.state)
             ? `${check.name} (${check.state.toLowerCase()})` : check.name))];
           throw failure('github-ci-failed', `CI failed: ${names.join(', ')}`, { checks });

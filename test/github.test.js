@@ -69,6 +69,32 @@ test('a temporary GitHub read failure retries without restarting the CI wait or 
   assert.ok(calls.every(([, command, action]) => command === 'pr' && action === 'view'));
 });
 
+test('GitHub billing blocks a required hosted job only when it never started', async () => {
+  const jobId = 42;
+  const detailsUrl = `https://github.com/example/workspace/actions/runs/120/job/${jobId}`;
+  const message = 'The job was not started because recent account payments have failed or your spending limit needs to be increased.';
+  for (const started of [false, true]) {
+    const remote = github({
+      repository: 'example/workspace', base: 'main', checks: ['test'],
+      async execute(_file, args) {
+        if (args[0] === 'pr') return JSON.stringify({
+          ...checked, statusCheckRollup: [{ name: 'test', conclusion: 'FAILURE', detailsUrl }]
+        });
+        if (args[1].includes('/annotations')) {
+          return JSON.stringify([{ path: '.github', annotation_level: 'failure', message }]);
+        }
+        assert.equal(args[1], `repos/example/workspace/actions/jobs/${jobId}`);
+        return JSON.stringify({ id: jobId, status: 'completed', conclusion: 'failure', steps: started ? [{ name: 'Build' }] : [] });
+      }
+    });
+    await assert.rejects(remote.waitForChecks(1, branch, candidate), error => {
+      assert.equal(error.failure.kind, started ? 'github-ci-failed' : 'github-actions-billing');
+      assert.equal(error.failure.checks[0].annotations[0].message, message);
+      return true;
+    });
+  }
+});
+
 test('the CI wait reports missing and active check names until they succeed', async () => {
   const progress = [];
   let polls = 0;
