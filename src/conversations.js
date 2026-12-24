@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { marked } from 'marked';
 import { providerRequestPending } from './models.js';
 import { repositoryGuidanceInstructions } from './repository-guidance.js';
@@ -388,6 +389,19 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
         }
         return agent('Product Owner', prompt, { ...input, inspection: inspection && evidence, repositoryGuidance }, {
           directory, readOnly: true, signal, providerRetryMode: directory ? 'inspection' : 'durable',
+          async waitForInspectionRetry(wait) {
+            const remaining = deadline - performance.now();
+            const timeout = () => controller.abort(new Error('The Product Owner response reached the time limit.'));
+            clearTimeout(timer);
+            if (remaining <= 0) {
+              timeout();
+              signal.throwIfAborted();
+            }
+            await delay(wait, undefined, { signal });
+            deadline = performance.now() + remaining;
+            timer = setTimeout(timeout, remaining);
+            timer.unref();
+          },
           validate: decision => validate(decision, missions, !directory),
           beforeModel() {
             signal.throwIfAborted();

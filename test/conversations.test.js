@@ -2199,6 +2199,47 @@ function replyRateLimit(delayMs) {
   } });
 }
 
+test('an inline inspection wait does not consume the reply active-time budget', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-inline-active-time-'));
+  const store = missionStore(data);
+  const entered = Promise.withResolvers();
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', maxRunMs: 150,
+    recoverOnStartup: true, store, listMissions: () => [], canResumeMission: () => false,
+    inspect(_signal, _mission, read) { return read('/fixture', { commit: 'repository-head' }); },
+    async agent(_role, _instructions, _input, { beforeModel, directory, record, requestStarted, waitForInspectionRetry }) {
+      beforeModel();
+      requestStarted({ model: 'fixture' });
+      if (!directory) {
+        record('Model response', { model: 'fixture' });
+        return { action: 'inspect' };
+      }
+      const failure = replyRateLimit(250).failure;
+      record('Model request rejected', { ...failure, retryInMs: 250 });
+      entered.resolve(failure.rateLimitRetryAt);
+      await waitForInspectionRetry(250);
+      beforeModel();
+      requestStarted({ model: 'fixture' });
+      record('Model response', { model: 'fixture' });
+      return { action: 'reply', text: 'The report is present in the repository.' };
+    }
+  });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  const { id } = owner.create();
+  owner.submit(id, 'Check the report.');
+  const retryAt = await Promise.race([entered.promise, delay(1000, undefined, { ref: false })
+    .then(() => assert.fail('The inspection did not reach the provider wait'))]);
+  assert.equal(owner.get(id).status, 'working');
+  assert.equal(owner.get(id).providerRetryAt, retryAt);
+  const reply = await until(() => owner.get(id), thread => thread.status !== 'working');
+  assert.equal(reply.status, 'ready', reply.error?.message);
+  assert.equal(reply.providerRetryAt, undefined);
+});
+
 test('startup honors the saved deadline of a short inspection retry', async t => {
   const data = await mkdtemp(join(tmpdir(), 'steve-conversation-inline-cooldown-'));
   const store = missionStore(data);
