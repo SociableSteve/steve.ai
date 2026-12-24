@@ -63,6 +63,7 @@ test('a rejected model request records actionable details without the API key', 
 test('interrupted Product Owner shell work remains visible in the execution record', async t => {
   const controller = new AbortController();
   const events = [];
+  const started = [];
   t.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: {
     tool_calls: [{ id: 'inspect', function: { name: 'shell', arguments: '{"command":"cat README.md"}' } }]
   } }] }));
@@ -71,11 +72,11 @@ test('interrupted Product Owner shell work remains visible in the execution reco
     async executeShell() { controller.abort(new Error('Inspection timed out')); return ''; }
   });
   await assert.rejects(agent('Product Owner', 'Inspect the repository.', {}, {
-    directory: '/unused', signal: controller.signal, record: (message, evidence) => events.push({ message, evidence })
+    directory: '/unused', signal: controller.signal, record: (message, evidence) => events.push({ message, evidence }),
+    toolStarted: evidence => started.push(evidence)
   }), /Inspection timed out/);
-  assert.deepEqual(events.filter(event => event.message === 'Shell command started'), [
-    { message: 'Shell command started', evidence: { command: 'cat README.md', turn: 1, toolCallId: 'inspect' } }
-  ]);
+  assert.deepEqual(started, [{ command: 'cat README.md', turn: 1, toolCallId: 'inspect' }]);
+  assert.ok(!events.some(event => event.message === 'Shell command started'));
   assert.ok(!events.some(event => event.message === 'Shell command'));
 });
 
@@ -332,6 +333,22 @@ test('a policy refusal takes precedence over tool calls and truncation', async t
     await assert.rejects(run.run(role, '/fixture'), error => error.failure.kind === 'provider-policy');
   }
   assert.equal(run.modelCalls(), 2);
+});
+
+test('a failed ordinary response write cannot hide a known policy refusal', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{
+    finish_reason: 'content_filter', message: { refusal: 'rejected' }
+  }] }));
+  const events = [];
+  const agent = createAgents({ apiKey: 'fixture' });
+  await assert.rejects(agent('Product Owner', 'Check the report.', {}, {
+    record(message, evidence) {
+      events.push({ message, kind: evidence.kind });
+      if (message === 'Model response') throw new Error('Storage is full');
+    }
+  }), error => error.failure.kind === 'provider-policy' && error.cause.message === 'Storage is full');
+  assert.deepEqual(events, [{ message: 'Model output rejected', kind: 'provider-policy' },
+    { message: 'Model response', kind: undefined }]);
 });
 
 test('a valid JSON report with missing fields is corrected using existing verification evidence', async t => {

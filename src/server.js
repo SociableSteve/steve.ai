@@ -58,7 +58,7 @@ async function readJson(request) {
 export function web(factory, { conversationLogToken, exportDrainMs = 5000, exportIdleMs = 30_000 } = {}) {
   const exports = new Map();
   const exportAuthorization = conversationLogToken &&
-    Buffer.from('Basic ' + Buffer.from('operator:' + conversationLogToken).toString('base64'));
+    Buffer.from(Buffer.from('operator:' + conversationLogToken).toString('base64'));
   let shutdownTask;
   const server = createServer(async (request, response) => {
     const address = response.socket.localPort;
@@ -106,7 +106,8 @@ export function web(factory, { conversationLogToken, exportDrainMs = 5000, expor
         const id = decodeURIComponent(conversationMatch[1]);
         if (action === 'log') {
           if (!exportAuthorization) return json(403, { error: 'Conversation exports are disabled until an operator token is configured' });
-          const supplied = Buffer.from(request.headers.authorization ?? '');
+          const credential = /^Basic[ \t]+(\S+)$/i.exec(request.headers.authorization?.trim() ?? '')?.[1];
+          const supplied = Buffer.from(credential ?? '');
           if (supplied.length !== exportAuthorization.length || !timingSafeEqual(supplied, exportAuthorization)) {
             response.setHeader('WWW-Authenticate', 'Basic realm="Steve.ai conversation exports", charset="UTF-8"');
             return json(401, { error: 'Operator authentication is required to download conversation logs' });

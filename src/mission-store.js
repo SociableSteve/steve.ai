@@ -46,9 +46,12 @@ export function missionStore(data, prices = modelPrices()) {
     SELECT sequence, body FROM conversation_event WHERE conversation_id = ? AND sequence > ? AND sequence <= ?
     ORDER BY sequence LIMIT 32
   `);
-  const allConversations = db.prepare("SELECT body FROM conversation WHERE json_extract(body, '$.status') = 'working'");
+  const allConversations = db.prepare(`
+    SELECT body FROM conversation WHERE json_extract(body, '$.status') = 'working'
+      OR json_type(body, '$.deferredReplyEvent') = 'object'
+  `);
   const conversationSummaries = db.prepare(`
-    SELECT json_remove(body, '$.messages', '$.error', '$.activeReplyAttemptId') AS body
+    SELECT json_remove(body, '$.messages', '$.error', '$.activeReplyAttemptId', '$.deferredReplyEvent') AS body
     FROM conversation ORDER BY json_extract(body, '$.updatedAt') DESC, rowid DESC
   `);
   const conversationMissions = db.prepare(`
@@ -80,7 +83,9 @@ export function missionStore(data, prices = modelPrices()) {
       fn();
       db.exec('COMMIT');
     } catch (error) {
-      db.exec('ROLLBACK');
+      if (db.isTransaction) {
+        try { db.exec('ROLLBACK'); } catch { /* Preserve the write error. */ }
+      }
       throw error;
     }
   }

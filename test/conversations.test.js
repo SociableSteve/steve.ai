@@ -122,6 +122,7 @@ test('a factory data directory readable by other local users is rejected before 
 
 test('a persistent log write failure isolates the reply and exposes a recoverable error', async t => {
   const rows = new Map();
+  const persistedEvents = [];
   let failWrites = false;
   let modelCalls = 0;
   const consoleError = t.mock.method(console, 'error', () => {});
@@ -136,8 +137,10 @@ test('a persistent log write failure isolates the reply and exposes a recoverabl
         if (failWrites) throw new Error('Database is full');
         rows.set(thread.id, structuredClone(thread));
       },
-      appendConversationEvent() {
-        throw new Error('Database is full');
+      appendConversationEvent(_id, event, thread) {
+        if (failWrites) throw new Error('Database is full');
+        persistedEvents.push(event);
+        if (thread) rows.set(thread.id, structuredClone(thread));
       }
     },
     async agent(_role, _instructions, _input, { record }) {
@@ -156,10 +159,49 @@ test('a persistent log write failure isolates the reply and exposes a recoverabl
   assert.equal(failed.messages.length, 1);
   assert.equal(owner.list()[0].status, 'failed');
   assert.equal(consoleError.mock.callCount(), 1);
+  assert.throws(() => owner.retry(thread.id), /save the previous reply evidence/);
   failWrites = false;
   owner.retry(thread.id);
   const reply = await until(() => owner.get(thread.id), item => item.status === 'ready');
   assert.equal(reply.messages.at(-1).text, 'The stored reply succeeded.');
+  assert.equal(persistedEvents[0].message, 'Product Owner reply failed');
+  assert.equal(persistedEvents[0].evidence.message, 'Database is full');
+  assert.ok(persistedEvents[0].replyAttemptId);
+});
+
+test('a startup event write failure retains the interrupted attempt without automatically replaying it', async t => {
+  const first = { id: 'first', status: 'working', activeReplyAttemptId: 'interrupted-attempt',
+    messages: [{ id: 'source', role: 'Human', text: 'Check report notes.' }] };
+  const rows = new Map([[first.id, first]]);
+  const evidence = [];
+  let unavailable = true;
+  let modelCalls = 0;
+  t.mock.method(console, 'error', () => {});
+  const store = {
+    pendingConversations: () => [structuredClone(first)],
+    readConversation: id => rows.has(id) ? structuredClone(rows.get(id)) : undefined,
+    saveConversation(thread) { rows.set(thread.id, structuredClone(thread)); },
+    appendConversationEvent(_id, event, thread) {
+      if (unavailable) throw new Error('Storage is temporarily unavailable');
+      evidence.push(event);
+      if (thread) rows.set(thread.id, structuredClone(thread));
+    }
+  };
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', recoverOnStartup: true, maxRunMs: 1000,
+    store, listMissions: () => [], canResumeMission: () => false,
+    async agent() { modelCalls++; return { action: 'reply', text: 'Report notes checked.' }; }
+  });
+  t.after(() => owner.close());
+  assert.equal(owner.get(first.id).status, 'interrupted');
+  assert.equal(owner.get(first.id).deferredReplyEvent, undefined);
+  assert.equal(rows.get(first.id).deferredReplyEvent.replyAttemptId, first.activeReplyAttemptId);
+  assert.equal(modelCalls, 0);
+  unavailable = false;
+  owner.retry(first.id);
+  await until(() => owner.get(first.id), item => item.status === 'ready');
+  assert.equal(evidence[0].replyAttemptId, first.activeReplyAttemptId);
+  assert.equal(modelCalls, 1);
 });
 
 async function fixture(t, agent, setupRemote) {
@@ -388,6 +430,9 @@ test('exploratory conversation events are downloadable before and after the repl
   const unauthenticated = await fetch(url);
   assert.equal(unauthenticated.status, 401);
   assert.match(unauthenticated.headers.get('www-authenticate'), /^Basic /);
+  const alternateScheme = await fetch(url, { headers: { Authorization: logHeaders.Authorization.replace('Basic ', 'basic  ') } });
+  assert.equal(alternateScheme.status, 200);
+  await alternateScheme.body.cancel();
   assert.equal(inProgress.status, 'working');
   assert.equal(inProgress.activeReplyAttemptId, undefined);
   assert.equal(inProgress.events[0].evidence.usage.total_tokens, 7);

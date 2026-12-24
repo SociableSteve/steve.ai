@@ -3,7 +3,7 @@ import { marked } from 'marked';
 import { repositoryGuidanceInstructions } from './repository-guidance.js';
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
-const publicThread = ({ activeReplyAttemptId, ...thread }) => thread;
+const publicThread = ({ activeReplyAttemptId, deferredReplyEvent, ...thread }) => thread;
 const pendingQuestion = mission => mission.status === 'clarification' && !mission.archived && mission.productQuestion;
 const uuid = value => typeof value === 'string' &&
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
@@ -117,25 +117,32 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   }
 
   for (const conversation of store.pendingConversations()) {
+    if (conversation.deferredReplyEvent) {
+      saveReplyEvent(conversation, conversation.deferredReplyEvent);
+      continue;
+    }
     const blocked = reviewRequired(conversation.error?.failure);
     const source = conversation.messages.at(-1);
     const shouldRecover = !blocked && matchesTarget(conversation) && recoverOnStartup && !conversation.recoveredOnStartup &&
       source?.role === 'Human';
-    if (shouldRecover) {
-      interrupted.push(conversation);
-    } else {
+    if (!shouldRecover) {
       conversation.status = blocked ? 'blocked' : 'interrupted';
       conversation.error ??= { message: 'The factory restarted before the Product Owner replied.' };
     }
     const replyAttemptId = conversation.activeReplyAttemptId;
     delete conversation.activeReplyAttemptId;
     if (replyAttemptId) {
-      store.appendConversationEvent(conversation.id, {
+      const saved = saveReplyEvent(conversation, {
         at: new Date().toISOString(), role: 'Runtime', message: 'Product Owner reply interrupted',
         evidence: { message: 'The factory restarted before this reply attempt completed.' },
         replyAttemptId, sourceMessageId: source?.id
-      }, conversation);
-    } else if (!shouldRecover) store.saveConversation(conversation);
+      });
+      if (!saved) continue;
+    } else if (!shouldRecover) {
+      try { store.saveConversation(conversation); }
+      catch (error) { reportPersistenceFailure(conversation, error); }
+    }
+    if (shouldRecover) interrupted.push(conversation);
   }
 
   function create(id = randomUUID()) {
@@ -219,6 +226,12 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
       const executionId = randomUUID();
       const { repositoryGuidance, ...evidence } = inspection ?? {};
       const prompt = repositoryGuidance ? `${instructions}\n${repositoryGuidanceInstructions}` : instructions;
+      function recordStart(message, evidence) {
+        store.appendConversationEvent(conversation.id, {
+          at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
+          replyAttemptId, sourceMessageId
+        });
+      }
       return agent('Product Owner', prompt, { ...input, inspection: inspection && evidence, repositoryGuidance }, {
         directory, readOnly: true, signal,
         validate: decision => validate(decision, missions, !directory),
@@ -228,10 +241,10 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
           calls++;
         },
         requestStarted(evidence) {
-          store.appendConversationEvent(conversation.id, {
-            at: new Date().toISOString(), role: 'Product Owner', message: 'Model request started', evidence, executionId,
-            replyAttemptId, sourceMessageId
-          });
+          recordStart('Model request started', evidence);
+        },
+        toolStarted(evidence) {
+          recordStart('Shell command started', evidence);
         },
         record(message, evidence) {
           const event = { at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
@@ -305,21 +318,21 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       if (reply && store.readConversation(conversation.id)?.messages.at(-1)?.id === reply.id) return;
       delete conversation.activeReplyAttemptId;
       if (closed && !requiresReview) {
-        store.appendConversationEvent(conversation.id, {
+        saveReplyEvent(conversation, {
           at: new Date().toISOString(), role: 'Runtime', message: 'Product Owner reply interrupted',
           evidence: { message: error.name === 'AbortError' && signal.aborted ? signal.reason.message : error.message, failure },
           replyAttemptId, sourceMessageId
-        }, conversation);
+        });
         return;
       }
       conversation.status = requiresReview ? 'blocked' : 'failed';
       conversation.updatedAt = new Date().toISOString();
       conversation.error = { message: requiresReview ? (conversation.error?.message ?? error.message) :
         signal.aborted ? signal.reason.message : error.message, failure };
-      store.appendConversationEvent(conversation.id, {
+      saveReplyEvent(conversation, {
         at: conversation.updatedAt, role: 'Runtime', message: 'Product Owner reply failed',
         evidence: conversation.error, replyAttemptId, sourceMessageId
-      }, conversation);
+      });
     }
   }
 
@@ -345,6 +358,7 @@ Inspect relevant files before you respond, and cite their paths and relevant che
     }
     if (pending.has(id)) throw new Error('The Product Owner is still replying in this conversation');
     if (conversation.status === 'blocked') throw new Error('The provider rejection in this conversation requires review');
+    flushReplyEvent(conversation);
     if (!conversation.messages.length && !conversation.customTitle) {
       const title = content.split(/[\r\n]/, 1)[0];
       conversation.title = title.length > 64 ? title.slice(0, 63).toWellFormed().trimEnd() + '…' : title;
@@ -379,13 +393,34 @@ Inspect relevant files before you respond, and cite their paths and relevant che
 
   function reportPersistenceFailure(conversation, error) {
     const failure = conversation.error?.failure;
-    conversation.status = reviewRequired(failure) ? 'blocked' : 'failed';
+    conversation.status = reviewRequired(failure) ? 'blocked' :
+      conversation.deferredReplyEvent?.message === 'Product Owner reply interrupted' ? 'interrupted' : 'failed';
     conversation.updatedAt = new Date().toISOString();
     conversation.error = { message: 'The factory could not save the Product Owner reply.', failure };
     delete conversation.activeReplyAttemptId;
     console.error(`Conversation ${conversation.id} could not persist its reply: ${error.message}`);
     try { store.saveConversation(conversation); }
     catch { unsaved.set(conversation.id, conversation); }
+  }
+
+  function saveReplyEvent(conversation, event) {
+    const { deferredReplyEvent, ...snapshot } = conversation;
+    try {
+      store.appendConversationEvent(conversation.id, event, snapshot);
+      delete conversation.deferredReplyEvent;
+      unsaved.delete(conversation.id);
+      return true;
+    } catch (error) {
+      conversation.deferredReplyEvent = event;
+      reportPersistenceFailure(conversation, error);
+      return false;
+    }
+  }
+
+  function flushReplyEvent(conversation) {
+    if (conversation.deferredReplyEvent && !saveReplyEvent(conversation, conversation.deferredReplyEvent)) {
+      throw new Error('The factory must save the previous reply evidence before starting another reply');
+    }
   }
 
   function retry(id) {
@@ -398,6 +433,7 @@ Inspect relevant files before you respond, and cite their paths and relevant che
         conversation.messages.at(-1)?.role !== 'Human') {
       throw new Error('This conversation has no interrupted reply to retry');
     }
+    flushReplyEvent(conversation);
     delete conversation.recoveredOnStartup;
     return start(conversation);
   }
