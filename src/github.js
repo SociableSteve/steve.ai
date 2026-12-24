@@ -237,12 +237,18 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         pending = [...new Set([...missing, ...rollup.filter(check => !successful.has(check.state)).map(check => check.name)])];
         const failed = failedChecks(rollup, requiredChecks);
         if (failed.length) {
-          const checks = await Promise.all(failed.slice(0, 4).map(check => addAnnotations(check, signal)));
-          const billing = await Promise.all(checks.filter(check => requiredChecks.includes(check.name))
-            .map(check => actionsBillingBlocked(check, signal)));
-          if (billing.some(Boolean)) {
+          const displayed = failed.slice(0, 4);
+          const requiredFailures = failed.filter(check => requiredChecks.includes(check.name));
+          const annotated = new Map([...new Set([...displayed, ...requiredFailures])]
+            .map(check => [check, addAnnotations(check, signal)]));
+          const checks = await Promise.all(displayed.map(check => annotated.get(check)));
+          const billing = (await Promise.all(requiredFailures.map(async check => {
+            const detail = await annotated.get(check);
+            if (await actionsBillingBlocked(detail, signal)) return detail;
+          }))).filter(Boolean);
+          if (billing.length) {
             throw failure('github-actions-billing', 'GitHub could not start a required check because Actions billing is blocked. Check Billing & plans on GitHub.',
-              { checks, url: current.url });
+              { checks: [...new Set([...billing, ...checks])].slice(0, 4), url: current.url });
           }
           const names = [...new Set(failed.map(check => ['SKIPPED', 'NEUTRAL'].includes(check.state)
             ? `${check.name} (${check.state.toLowerCase()})` : check.name))];

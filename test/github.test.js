@@ -73,12 +73,15 @@ test('GitHub billing blocks a required hosted job only when it never started', a
   const jobId = 42;
   const detailsUrl = `https://github.com/example/workspace/actions/runs/120/job/${jobId}`;
   const message = 'The job was not started because recent account payments have failed or your spending limit needs to be increased.';
-  for (const started of [false, true]) {
+  for (const { started, earlier } of [{ started: false }, { started: true }, { started: false, earlier: true }]) {
     const remote = github({
       repository: 'example/workspace', base: 'main', checks: ['test'],
       async execute(_file, args) {
         if (args[0] === 'pr') return JSON.stringify({
-          ...checked, statusCheckRollup: [{ name: 'test', conclusion: 'FAILURE', detailsUrl }]
+          ...checked, statusCheckRollup: [
+            ...Array.from({ length: earlier ? 4 : 0 }, (_, i) => ({ name: `optional-${i}`, conclusion: 'FAILURE' })),
+            { name: 'test', conclusion: 'FAILURE', detailsUrl }
+          ]
         });
         if (args[1].includes('/annotations')) {
           return JSON.stringify([{ path: '.github', annotation_level: 'failure', message }]);
@@ -90,6 +93,7 @@ test('GitHub billing blocks a required hosted job only when it never started', a
     await assert.rejects(remote.waitForChecks(1, branch, candidate), error => {
       assert.equal(error.failure.kind, started ? 'github-ci-failed' : 'github-actions-billing');
       assert.equal(error.failure.checks[0].annotations[0].message, message);
+      assert.equal(error.failure.checks[0].url, detailsUrl);
       return true;
     });
   }
