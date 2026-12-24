@@ -7,7 +7,8 @@
   const list = byId('conversation-list');
   const search = byId('conversation-search');
   const listEmpty = byId('conversation-list-empty');
-  const archiveToggle = byId('conversation-archive-toggle');
+  const activeTab = byId('active-conversations-tab');
+  const archivedTab = byId('archived-conversations-tab');
   const archiveAction = byId('archive-conversation');
   const createButton = byId('new-conversation');
   const title = byId('thread-title');
@@ -39,7 +40,8 @@
   let listKey;
   let threads = [];
   let showingArchived = false;
-  archiveToggle.setAttribute('aria-pressed', 'false');
+  activeTab.setAttribute('aria-selected', 'true');
+  archivedTab.setAttribute('aria-selected', 'false');
   let loadVersion = 0;
   let busy = false;
   const stopping = new Set();
@@ -204,7 +206,7 @@
     if (!log.hidden) log.href = `/api/conversations/${encodeURIComponent(thread.id)}/log`;
     else log.removeAttribute('href');
   }
-  const nearLatestMessage = () => content.scrollHeight - content.scrollTop - content.clientHeight < 120;
+  const nearLatestMessage = () => content.scrollHeight - content.scrollTop - content.clientHeight <= 1;
   function showLatestMessage() {
     content.scrollTop = content.scrollHeight;
     newReplyAction.hidden = true;
@@ -345,14 +347,16 @@
     setRefreshStatus(refreshStatus, message);
   }
 
-  archiveToggle.addEventListener('click', async () => {
-    showingArchived = !showingArchived;
-    archiveToggle.setAttribute('aria-pressed', String(showingArchived));
+  async function setArchiveView(archived) {
+    showingArchived = archived;
+    activeTab.setAttribute('aria-selected', String(!showingArchived));
+    archivedTab.setAttribute('aria-selected', String(showingArchived));
     listEmpty.textContent = showingArchived ? 'No archived conversations.' : 'No conversations yet.';
-    archiveToggle.textContent = showingArchived ? 'Show active conversations' : 'Show archived conversations';
     listKey = undefined;
     await load();
-  });
+  }
+  activeTab.addEventListener('click', () => setArchiveView(false));
+  archivedTab.addEventListener('click', () => setArchiveView(true));
   archiveAction.addEventListener('click', async () => {
     if (!selectedId || !selected) return;
     const id = selectedId;

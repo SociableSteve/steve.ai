@@ -35,7 +35,7 @@ function boot() {
   }));
   for (const [id, element] of markup) {
     if (id === 'conversation-rename' || id === 'conversation-form') element.querySelector = () => new Element('button');
-    if (id === 'conversation-archive-toggle') element.textContent = 'Show archived conversations';
+
     if (id === 'archive-conversation') element.textContent = 'Archive conversation';
     if (id === 'conversation-workspace') element.hidden = false;
     if (id === 'mission-workspace') element.hidden = true;
@@ -76,22 +76,23 @@ function boot() {
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-test('archive controls expose names and pressed state; archiving and restoring keep actions discoverable', async () => {
+test('archive tabs expose selected state; archiving and restoring keep actions discoverable', async () => {
   const ui = boot();
   await tick();
-  const toggle = ui.elements.get('conversation-archive-toggle');
+  const activeTab = ui.elements.get('active-conversations-tab');
+  const archivedTab = ui.elements.get('archived-conversations-tab');
   const action = ui.elements.get('archive-conversation');
-  assert.equal(toggle.textContent, 'Show archived conversations');
-  assert.equal(toggle.getAttribute('aria-pressed'), 'false');
+  assert.equal(activeTab.getAttribute('aria-selected'), 'true');
+  assert.equal(archivedTab.getAttribute('aria-selected'), 'false');
   assert.equal(action.textContent, 'Archive conversation');
   assert.equal(action.hidden, false);
 
-  await toggle.listeners.click(); await tick();
+  await archivedTab.listeners.click(); await tick();
   ui.archived = true;
   ui.context.location.hash = '#conversation/thread-1';
   await ui.windowListeners.hashchange(); await tick();
-  assert.equal(toggle.textContent, 'Show active conversations');
-  assert.equal(toggle.getAttribute('aria-pressed'), 'true');
+  assert.equal(activeTab.getAttribute('aria-selected'), 'false');
+  assert.equal(archivedTab.getAttribute('aria-selected'), 'true');
   assert.equal(action.hidden, false);
   assert.ok(ui.requests.some(([url]) => url === '/api/conversations?archived=true'));
   assert.equal(ui.elements.get('conversation-list-empty').getAttribute('role'), 'status');
