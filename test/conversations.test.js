@@ -715,6 +715,30 @@ test('a provider rejection observed as a reply is stopped still requires review'
   assert.throws(() => reopened.conversation.retry(thread.id), /requires review/);
 });
 
+test('startup does not replay a reply with a persisted stop request', async t => {
+  let calls = 0;
+  const f = await fixture(t, async () => {
+    calls++;
+    return { action: 'reply', text: 'Recovered when explicitly requested.' };
+  });
+  const thread = await f.create();
+  const message = { id: 'source', role: 'Human', text: 'Check the report.' };
+  const store = missionStore(f.data);
+  store.saveConversation({ ...thread, status: 'working', cancelRequested: true, messages: [message] });
+  store.close();
+  const reopened = await f.restart();
+  await new Promise(resolve => setImmediate(resolve));
+  const stopped = reopened.conversation.get(thread.id);
+  assert.equal(stopped.status, 'interrupted');
+  assert.equal(stopped.cancelRequested, undefined);
+  assert.deepEqual(stopped.messages, [message]);
+  assert.equal(calls, 0);
+  reopened.conversation.retry(thread.id);
+  const answered = await until(() => reopened.conversation.get(thread.id), item => item.status === 'ready');
+  assert.deepEqual(answered.messages[0], message);
+  assert.equal(calls, 1);
+});
+
 test('a provider rejection received during shutdown remains blocked after restart', async t => {
   let calls = 0;
   let entered;
