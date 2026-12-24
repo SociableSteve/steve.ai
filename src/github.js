@@ -226,19 +226,24 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         }
         reviewRequired = current.reviewDecision === 'REVIEW_REQUIRED';
         rollup = describeChecks(current.statusCheckRollup);
+        const assuranceFailures = assuranceKey ? failedChecks(rollup, requiredChecks)
+          .filter(check => check.name === assuranceCheck) : [];
         // The rollup has no external_id. Read the actual check run before
         // accepting the assurance status for this particular approval.
         if (assuranceKey) {
           rollup = rollup.filter(check => check.name !== assuranceCheck);
           const run = await assuranceRun(candidate, assuranceKey, signal);
-          if (run) rollup.push({ name: assuranceCheck, state: 'SUCCESS', url: run.details_url });
+          if (run) {
+            rollup.push({ name: assuranceCheck, state: 'SUCCESS', url: run.details_url });
+            assuranceFailures.length = 0;
+          }
         }
         missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
         pending = [...new Set([...missing, ...rollup.filter(check => !successful.has(check.state)).map(check => check.name)])];
         const failed = failedChecks(rollup, requiredChecks);
-        if (failed.length) {
+        if (failed.length || assuranceFailures.length) {
           const displayed = failed.slice(0, 4);
-          const requiredFailures = failed.filter(check => requiredChecks.includes(check.name));
+          const requiredFailures = [...failed.filter(check => requiredChecks.includes(check.name)), ...assuranceFailures];
           const annotated = new Map(await Promise.all([...new Set([...displayed, ...requiredFailures])]
             .map(async check => [check, await addAnnotations(check, signal)])));
           const checks = displayed.map(check => annotated.get(check));
@@ -250,9 +255,11 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
             throw failure('github-actions-billing', 'GitHub could not start a required check because Actions billing is blocked. Check Billing & plans on GitHub.',
               { checks: [...new Set([...billing, ...checks])].slice(0, 4), url: current.url });
           }
-          const names = [...new Set(failed.map(check => ['SKIPPED', 'NEUTRAL'].includes(check.state)
-            ? `${check.name} (${check.state.toLowerCase()})` : check.name))];
-          throw failure('github-ci-failed', `CI failed: ${names.join(', ')}`, { checks });
+          if (failed.length) {
+            const names = [...new Set(failed.map(check => ['SKIPPED', 'NEUTRAL'].includes(check.state)
+              ? `${check.name} (${check.state.toLowerCase()})` : check.name))];
+            throw failure('github-ci-failed', `CI failed: ${names.join(', ')}`, { checks });
+          }
         }
         onCheckProgress?.({ pendingCount: pending.length, pending: pending.sort() });
         if (!missing.length && rollup.every(check => successful.has(check.state))) {
