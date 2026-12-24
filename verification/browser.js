@@ -274,7 +274,7 @@ test('conversation search narrows the list without changing the open transcript'
       list: () => threads,
       get: (id, after) => {
         const thread = threads.find(item => item.id === id);
-        return { ...thread, messages: thread.messages.slice(after) };
+        return { ...thread, after, messages: thread.messages.slice(after) };
       }
     }
   }).listen(0, '127.0.0.1');
@@ -298,6 +298,13 @@ test('conversation search narrows the list without changing the open transcript'
   await search.fill('');
   assert.equal(await links.count(), 3);
   assert.equal(await page.getByRole('link', { name: 'Operations', exact: true }).getAttribute('aria-current'), 'page');
+  await search.fill('dashboard');
+  const release = links.filter({ hasText: 'Release plan' });
+  await release.focus();
+  threads[1].status = 'working';
+  await release.getByText('Product Owner is working').waitFor();
+  assert.equal(await page.evaluate(() => document.activeElement.getAttribute('href')), '#conversation/release');
+  assert.equal(await transcript.count(), 1);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 });
 
