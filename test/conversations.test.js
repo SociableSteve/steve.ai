@@ -177,9 +177,10 @@ test('a configured-repo PR link supplies review evidence without a mission or ch
     assert.equal(pull.url, current);
     assert.equal(pull.title, 'Check the report data');
     assert.equal(pull.state, 'MERGED');
+    assert.equal(pull.candidate, 'fixture-head');
+    assert.equal(pull.mergeCommit, 'fixture-merge');
     assert.equal(pull.description.length, 3000);
     assert.equal(pull.descriptionTruncated, true);
-    assert.equal(pull.revision, 'fixture-head');
     assert.deepEqual(pull.reviews, reviews);
     return { action: 'reply', text: `The [linked pull request](${current}) was approved and merged.` };
   }, async remote => {
@@ -189,7 +190,7 @@ test('a configured-repo PR link supplies review evidence without a mission or ch
       assert.equal(includeDescription, true);
       pulls.push(number);
       return { number, url: current, state: 'MERGED', title: 'Check the report data', body: 'x'.repeat(4000),
-        headRefOid: 'fixture-head', statusCheckRollup: [] };
+        headRefOid: 'fixture-head', mergeCommit: { oid: 'fixture-merge' }, statusCheckRollup: [] };
     };
     remote.reviewDetails = async () => reviews;
   });
