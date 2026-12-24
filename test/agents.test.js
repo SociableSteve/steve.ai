@@ -80,6 +80,8 @@ test('interrupted Product Owner shell work remains visible in the execution reco
   assert.deepEqual(started, [{ command: 'cat README.md', turn: 1, toolCallId: 'inspect' }]);
   assert.ok(!events.some(event => event.message === 'Shell command started'));
   assert.ok(!events.some(event => event.message === 'Shell command'));
+  assert.deepEqual(events.find(event => event.message === 'Shell command interrupted')?.evidence,
+    { command: 'cat README.md', kind: 'cancelled', turn: 1, toolCallId: 'inspect' });
 });
 
 test('an opted-in request start records the model, turn and client identifier before fetch', async t => {

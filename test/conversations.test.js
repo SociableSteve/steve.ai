@@ -756,6 +756,7 @@ test('only a decoded response failure or confirmed pre-connection failure closes
     ['Model response could not be decoded', {}, false],
     ['Model transport failed', { stage: 'request', code: 'ECONNREFUSED' }, false],
     ['Model transport failed', { stage: 'request', code: 'EAI_AGAIN' }, false],
+    ['Model transport failed', { stage: 'request', code: 'ERR_TLS_CERT_ALTNAME_INVALID' }, false],
     ['Model transport failed', { stage: 'request', code: 'ECONNRESET' }, true],
     ['Model transport failed', { stage: 'response-body', code: 'ECONNREFUSED', rejectionUnclassified: true }, true]
   ];
@@ -1792,6 +1793,40 @@ test('a provider evidence read error holds that reply for review without blockin
   assert.equal(owner.get(id).status, 'blocked');
   assert.match(owner.get(id).error.message, /provider request outcome was not saved/);
   assert.equal(owner.create().status, 'ready');
+});
+
+test('a temporary provider evidence read error preserves the attempt until the saved reply can be verified', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-delayed-provider-evidence-'));
+  const store = missionStore(data);
+  t.mock.method(console, 'error', () => {});
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  const replyAttemptId = 'interrupted-attempt';
+  store.saveConversation({ id, status: 'working', activeReplyAttemptId: replyAttemptId,
+    messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }] });
+  store.appendConversationEvent(id, { replyAttemptId, message: 'Model response' });
+  let readable = false;
+  let calls = 0;
+  const owner = conversations({ store: { ...store, providerReplyPending(...args) {
+    if (!readable) throw new Error('Temporary SQLite read failure');
+    return store.providerReplyPending(...args);
+  } }, repository: 'example/workspace', base: 'main', recoverOnStartup: true,
+  listMissions: () => [], canResumeMission: () => false, maxRunMs: 1000,
+  async agent() { calls++; return { action: 'reply', text: 'The report is ready.' }; } });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { recursive: true, force: true });
+  });
+  assert.equal(owner.get(id).status, 'blocked');
+  assert.equal(store.readConversation(id).activeReplyAttemptId, replyAttemptId);
+  assert.equal(calls, 0);
+  readable = true;
+  t.mock.timers.tick(5001);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(owner.get(id).status, 'ready');
+  assert.equal(calls, 1);
+  assert.equal(store.readConversation(id).providerEvidencePending, undefined);
 });
 
 test('startup closes an abruptly interrupted reply attempt before starting a new one', async t => {

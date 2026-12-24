@@ -85,10 +85,11 @@ export function missionStore(data, prices = modelPrices()) {
   const allConversations = db.prepare(`
     SELECT body FROM conversation WHERE json_extract(body, '$.status') = 'working'
       OR json_type(body, '$.deferredReplyEvent') = 'object'
+      OR json_extract(body, '$.providerEvidencePending') = 1
   `);
   const conversationSummaries = db.prepare(`
     SELECT json_remove(body, '$.messages', '$.error', '$.activeReplyAttemptId', '$.deferredReplyEvent', '$.deferredTurnEvents',
-      '$.safeReplyRecovery') AS body
+      '$.safeReplyRecovery', '$.providerEvidencePending') AS body
     FROM conversation ORDER BY json_extract(body, '$.updatedAt') DESC, rowid DESC
   `);
   const conversationMissions = db.prepare(`
