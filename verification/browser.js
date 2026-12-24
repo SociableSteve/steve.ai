@@ -1066,7 +1066,9 @@ test('Product Owner rejection details are copyable without replaying the prompt'
       failure: {
         kind: 'provider-policy', code: 'invalid_prompt', requestId: 'req_test_copy', httpStatus: 400,
         clientRequestId: '33742a79-448e-4fc8-8c41-63c9095c14fa',
-        model: 'gpt-6-luna', parameter: 'messages', policySignal: 'error-code', receivedAt: '2026-12-23T20:00:00.000Z'
+        model: 'gpt-6-luna', parameter: 'messages', policySignal: 'error-code', receivedAt: '2026-12-23T20:00:00.000Z',
+        requestShape: { responseFormat: 'json_object', maxCompletionTokens: 4000, toolCount: 0,
+          unexpected: 'Do not copy arbitrary fields' }
       }
     }
   };
@@ -1079,6 +1081,8 @@ test('Product Owner rejection details are copyable without replaying the prompt'
   t.after(() => browser.close());
   const page = await browser.newPage({ permissions: ['clipboard-read', 'clipboard-write'] });
   await page.goto(`http://127.0.0.1:${server.address().port}/#conversation/rejected`);
+  await page.getByText('Request settings', { exact: true }).click({ timeout: 3000 });
+  await page.getByText('Response format JSON object', { exact: true }).waitFor();
   await page.getByRole('button', { name: 'Copy diagnostic details' }).click();
   await page.getByText('Copied.').waitFor();
   const clipboard = await page.evaluate(() => navigator.clipboard.readText());
@@ -1087,7 +1091,9 @@ test('Product Owner rejection details are copyable without replaying the prompt'
   assert.match(clipboard, /req_test_copy/);
   assert.match(clipboard, /Client request ID 33742a79-448e-4fc8-8c41-63c9095c14fa/);
   assert.match(clipboard, /2026-12-23T20:00:00.000Z/);
-  assert.doesNotMatch(clipboard, /Check the current release/);
+  assert.match(clipboard, /Completion limit 4000 tokens/);
+  assert.match(clipboard, /Tools 0/);
+  assert.doesNotMatch(clipboard, /Check the current release|Do not copy arbitrary fields/);
   assert.equal(await page.getByRole('button', { name: 'Retry reply' }).count(), 0);
   thread.status = 'failed';
   thread.error = {

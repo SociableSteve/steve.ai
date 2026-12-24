@@ -107,6 +107,8 @@ The runtime reads the committed root `AGENTS.md` from the mission's current base
 
 Engineering uses focused test-driven development where practical and favours existing patterns, simple responsibilities and proportionate verification. It follows SOLID, DRY, clean code, YAGNI and relevant Twelve-Factor practices. Independent QA runs before publication, while the runtime enforces required GitHub checks and reviews after publication.
 
+When a mission changes documented behavior, the Mission Owner identifies the affected specifications or operating guides. Engineering updates them with the implementation and independent QA checks them against the behavior it verifies.
+
 ## Design principles
 
 - Specify outcomes, responsibilities and genuine boundaries, not every permitted sequence of actions.

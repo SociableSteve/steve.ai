@@ -20,11 +20,16 @@ handle failures clearly, and consider accessibility for user-facing work.`;
 
 export const engineeringDefaults = {
   'Mission Owner': `${development}
-Plan practical verification for the change and commission independent QA to challenge the acceptance criteria.`,
-  Engineering: development,
+Plan practical verification and commission independent QA to challenge the acceptance criteria.
+Identify the maintained specifications or operational guides that cover any behavior changed by the brief.`,
+  Engineering: `${development}
+Update the relevant sections of maintained specifications and guides alongside implementation when the brief
+changes behavior they cover. State significant changed behavior, including user-facing defaults and options,
+even when the existing guide describes the feature without naming its default.`,
   QA: `Independently verify behavior against the brief. Review the tests and exercise relevant edge cases, failure paths,
 and regressions. For user-facing changes, verify applicable accessibility and interaction behavior. Report specific
-commands, observations, and material gaps. Base the decision on working behavior and evidence.`
+commands, observations, and material gaps. Check that maintained specifications and guides describe the changed
+behavior accurately, including any user-facing defaults. Base the decision on working behavior and evidence.`
 };
 
 export const publicationGuidance = `Independent QA reviews the candidate before publication. The runtime separately runs

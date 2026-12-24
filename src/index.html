@@ -597,6 +597,22 @@
       'finish-reason': 'Content filter finish reason', refusal: 'Model refusal' };
     if (signalLabels[failure.policySignal]) add(parent, 'p', signalLabels[failure.policySignal]);
     if (advice) add(parent, 'p', advice);
+    const shape = failure.requestShape ?? failure.request ?? event?.evidence?.request;
+    const settings = [
+      shape?.responseFormat === 'json_object' && 'Response format JSON object',
+      Number.isSafeInteger(shape?.maxCompletionTokens) && shape.maxCompletionTokens > 0 &&
+        `Completion limit ${shape.maxCompletionTokens} tokens`,
+      Number.isSafeInteger(shape?.toolCount) && shape.toolCount >= 0 && `Tools ${shape.toolCount}`,
+      shape?.toolCount > 0 && shape.parallelToolCalls === false && 'Tool calls run sequentially',
+      ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'].includes(shape?.reasoningEffort) &&
+        `Reasoning effort ${shape.reasoningEffort}`
+    ].filter(Boolean);
+    if (settings.length) {
+      const context = add(parent, 'details');
+      add(context, 'summary', 'Request settings');
+      const entries = add(context, 'ul');
+      for (const setting of settings) add(entries, 'li', setting);
+    }
     if ((metadata.length || failure.requestId || failure.clientRequestId || signalLabels[failure.policySignal]) &&
         globalThis.navigator?.clipboard) {
       const copy = add(parent, 'button', 'Copy diagnostic details');
@@ -605,7 +621,7 @@
       copy.addEventListener('click', async () => {
         const detail = [heading, metadata.join(' · '), failure.requestId && `Request ID ${failure.requestId}`,
           failure.clientRequestId && `Client request ID ${failure.clientRequestId}`,
-          recordedAt && `Observed at ${recordedAt}`, signalLabels[failure.policySignal]].filter(Boolean).join('\n');
+          recordedAt && `Observed at ${recordedAt}`, signalLabels[failure.policySignal], ...settings].filter(Boolean).join('\n');
         try {
           await navigator.clipboard.writeText(detail);
           status.textContent = ' Copied.';
