@@ -1383,6 +1383,55 @@ test('shutdown keeps an unconfirmed provider outcome blocked after restart', asy
     ['Model request started', 'Model request interrupted', 'Product Owner reply failed']);
 });
 
+test('a live connection reset keeps an unconfirmed Product Owner request blocked', async t => {
+  const f = await fixture(t, async (_role, _instructions, _input, { requestStarted, record }) => {
+    const failure = { kind: 'model-transport', code: 'ECONNRESET', stage: 'request' };
+    requestStarted({ model: 'fixture', turn: 1 });
+    record('Model transport failed', failure);
+    throw Object.assign(new Error('Connection reset'), { failure });
+  });
+  const { id } = await f.create();
+  await f.send(id, 'Check the report.');
+  const blocked = await until(() => f.detail(id), thread => thread.status === 'blocked');
+  assert.equal(blocked.error.failure.code, 'ECONNRESET');
+  assert.match(blocked.error.message, /provider request outcome was not saved/);
+  const reopened = await f.restart();
+  assert.throws(() => reopened.conversation.retry(id), /requires review/);
+});
+
+test('a stop request that could not be saved leaves the provider outcome protected', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-unsaved-stop-'));
+  const store = missionStore(data);
+  const entered = Promise.withResolvers();
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', maxRunMs: 1000, listMissions: () => [], canResumeMission: () => false,
+    store: {
+      ...store,
+      saveConversation(thread) {
+        if (thread.cancelRequested) throw new Error('The stop request could not be stored');
+        store.saveConversation(thread);
+      }
+    },
+    async agent(_role, _instructions, _input, { requestStarted, signal }) {
+      requestStarted({ model: 'fixture', turn: 1 });
+      entered.resolve();
+      await delay(10_000, null, { signal, ref: false });
+    }
+  });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  const { id } = owner.create();
+  owner.submit(id, 'Check the report.');
+  await entered.promise;
+  assert.throws(() => owner.cancel(id), /stop request could not be stored/);
+  assert.equal(owner.get(id).cancelRequested, undefined);
+  await owner.close();
+  assert.equal(store.readConversation(id).status, 'blocked');
+});
+
 test('shutdown saves a deferred provider response before allowing startup recovery', async t => {
   const data = await mkdtemp(join(tmpdir(), 'steve-conversation-response-before-shutdown-'));
   const store = missionStore(data);

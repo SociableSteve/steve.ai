@@ -387,7 +387,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         ? diagnostics(error.failure, observed?.at ?? storedFailure?.receivedAt) : storedFailure;
       const requiresReview = reviewRequired(failure);
       const cancelled = conversation.cancelRequested === true;
-      const requestUnconfirmed = closed && !cancelled && !requiresReview && requestPending;
+      const requestUnconfirmed = !cancelled && !requiresReview && requestPending;
       const blocked = requiresReview || requestUnconfirmed;
       delete conversation.activeReplyAttemptId;
       const interrupted = !blocked && (closed || cancelled);
@@ -616,8 +616,8 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     const running = pending.get(id);
     if (!running) throw new Error('This conversation has no active reply to stop');
     if (!running.conversation.cancelRequested) {
+      store.saveConversation({ ...running.conversation, cancelRequested: true });
       running.conversation.cancelRequested = true;
-      store.saveConversation(running.conversation);
       running.controller.abort(new Error(stoppedReply));
     }
     return id;
