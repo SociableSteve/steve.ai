@@ -140,9 +140,9 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   function get(id, after = 0) {
     const conversation = store.readConversation(id);
     if (!conversation) return;
-    const missions = listMissions(id).map(({ id, status, brief, blocker, productQuestion }) =>
+    const missions = listMissions(id).map(({ id, status, brief, blocker, productQuestion, productQuestionId }) =>
       ({ id, status, objective: brief?.objective, blocker: blocker?.reason,
-        productQuestion: status === 'clarification' ? productQuestion : undefined }));
+        ...(status === 'clarification' && productQuestion && { productQuestion, productQuestionId }) }));
     return { ...conversation, target: conversation.target ?? target, messages: conversation.messages.slice(after), missions };
   }
 
@@ -165,6 +165,8 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     timer.unref();
     const signal = controller.signal;
     let calls = 0;
+    const source = conversation.messages.at(-1);
+    const displayedQuestions = source.productQuestions ?? [];
     const messages = conversation.messages.slice(-24).map(({ role, text, missionId }) => ({ role, text, missionId }));
     const available = listMissions(conversation.id);
     const request = messages.at(-1).text.toLowerCase();
@@ -246,8 +248,15 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       else if (decision.action === 'resume') resumeMission(complete, reply, decision.missionId, turnEvents);
       else if (decision.action === 'answer') {
         const question = linked.find(mission => mission.id === decision.missionId);
-        const context = messages.slice(-7, -1).map(({ role, text }) => ({ role, text: text.slice(0, 1200).toWellFormed() }));
-        answerMission(complete, reply, question, { direction: decision.direction.trim(), context }, turnEvents);
+        if (displayedQuestions.some(({ missionId, questionId }) =>
+          missionId === question.id && questionId === question.productQuestionId)) {
+          const context = messages.slice(-7, -1).map(({ role, text }) => ({ role, text: text.slice(0, 1200).toWellFormed() }));
+          answerMission(complete, reply, question, { direction: decision.direction.trim(), context }, turnEvents);
+        } else {
+          reply.missionId = question.id;
+          reply.text = 'Please review the current delivery question shown below and confirm your answer.';
+          store.saveConversation(complete);
+        }
       } else store.saveConversation(complete);
     } catch (error) {
       const observed = turnEvents.findLast(event => event.evidence?.kind === error.failure?.kind &&
@@ -271,10 +280,14 @@ Inspect relevant files before you respond, and cite their paths and relevant che
     }
   }
 
-  function submit(id, request, requestId = randomUUID()) {
+  function submit(id, request, requestId = randomUUID(), productQuestions) {
     if (!text(request) || request.length > 20_000) throw new Error('Enter a message of up to 20,000 characters');
     if (!uuid(requestId)) {
       throw new Error('Enter a valid message request ID');
+    }
+    if (productQuestions !== undefined && (!Array.isArray(productQuestions) || productQuestions.length > 100 ||
+        productQuestions.some(item => !uuid(item?.missionId) || !uuid(item?.questionId)))) {
+      throw new Error('Enter valid displayed product question IDs');
     }
     const conversation = store.readConversation(id);
     if (!conversation) throw new Error('Conversation not found');
@@ -294,7 +307,8 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       conversation.title = title.length > 64 ? title.slice(0, 63).toWellFormed().trimEnd() + '…' : title;
     }
     const at = new Date().toISOString();
-    conversation.messages.push({ id: requestId, role: 'Human', text: content, at });
+    conversation.messages.push({ id: requestId, role: 'Human', text: content, at,
+      ...(productQuestions?.length && { productQuestions }) });
     delete conversation.recoveredOnStartup;
     return start(conversation);
   }

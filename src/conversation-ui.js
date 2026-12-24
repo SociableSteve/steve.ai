@@ -56,8 +56,11 @@
     let pending;
     try { pending = JSON.parse(tabValue(key) || 'null'); } catch { /* A corrupt attempt can be replaced. */ }
     if (pending?.value === value) return pending;
-    if (!globalThis.crypto?.randomUUID) return { id };
-    const attempt = { value, id: id ?? globalThis.crypto.randomUUID(), requestId: globalThis.crypto.randomUUID() };
+    const productQuestions = (selected?.missions ?? [])
+      .filter(mission => mission.productQuestionId && missionRefs.has(mission.id)).slice(0, 100)
+      .map(mission => ({ missionId: mission.id, questionId: mission.productQuestionId }));
+    if (!globalThis.crypto?.randomUUID) return { id, productQuestions };
+    const attempt = { value, id: id ?? globalThis.crypto.randomUUID(), requestId: globalThis.crypto.randomUUID(), productQuestions };
     saveTabValue(key, JSON.stringify(attempt));
     return attempt;
   }
@@ -327,8 +330,8 @@
     try {
       const attempt = sendAttempt(originId, value);
       const id = originId ?? (await api('/api/conversations', { id: attempt.id })).id;
-      const { requestId } = attempt;
-      await api(`/api/conversations/${encodeURIComponent(id)}/messages`, { text: value, requestId });
+      const { requestId, productQuestions } = attempt;
+      await api(`/api/conversations/${encodeURIComponent(id)}/messages`, { text: value, requestId, productQuestions });
       saveTabValue(attemptKey(originId), '');
       if (draft(originId) === value) saveDraft(originId, '');
       if (selectedId === originId) {

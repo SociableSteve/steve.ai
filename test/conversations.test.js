@@ -468,13 +468,16 @@ test('successive product questions retain short answers, recommendations and ear
   assert.ok(original);
   const summaries = async () => (await fetch(`${f.origin}/api/missions`)).json();
   const firstQuestionId = (await summaries()).find(item => item.id === mission.id).productQuestionId;
-  assert.ok(firstQuestionId);
+  assert.equal(mission.productQuestionId, firstQuestionId);
+  const answerAt = (text, questionId) => f.post(`/api/conversations/${thread.id}/messages`, {
+    text, productQuestions: [{ missionId: mission.id, questionId }]
+  });
   const store = missionStore(f.data);
   for (let n = 0; n < 13; n++) {
     store.save({ id: `completed-${n}`, conversationId: thread.id, target: thread.target, status: 'satisfied', brief });
   }
   store.close();
-  await f.send(thread.id, answer);
+  await answerAt(answer, firstQuestionId);
   await until(() => f.detail(thread.id), item => item.status === 'ready' &&
     item.missions.find(item => item.id === mission.id)?.productQuestion === followUp);
   const nextQuestionId = (await summaries()).find(item => item.id === mission.id).productQuestionId;
@@ -488,7 +491,12 @@ test('successive product questions retain short answers, recommendations and ear
   assert.equal(f.factory.detail(mission.id).productQuestion, followUp);
   await f.send(thread.id, 'What do you recommend for sorting?');
   await until(() => f.detail(thread.id), item => item.status === 'ready' && item.messages.at(-1).text === recommendation);
-  await f.send(thread.id, laterAnswer);
+  await answerAt(laterAnswer, firstQuestionId);
+  const staleConversation = await until(() => f.detail(thread.id), item => item.status === 'ready' &&
+    item.messages.at(-1).text.includes('confirm your answer'));
+  assert.equal(staleConversation.missions.find(item => item.id === mission.id).productQuestionId, nextQuestionId);
+  assert.equal(f.factory.detail(mission.id).events.filter(event => event.message === 'Recorded product guidance').length, 1);
+  await answerAt(laterAnswer, nextQuestionId);
   const needsDirectAnswer = await until(() => f.detail(thread.id), item => item.status === 'ready' &&
     item.missions.find(item => item.id === mission.id)?.productQuestion === directQuestion);
   assert.equal(needsDirectAnswer.messages.at(-1).missionId, mission.id);
