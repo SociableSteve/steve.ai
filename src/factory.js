@@ -103,7 +103,7 @@ An API policy or unclassified rejection always requires review and is never a re
     projected.deploymentState = mission.deployment?.state;
     projected.targetCheckBlocked = mission.targetCheckBlocked;
     if (mission.status === 'ci' && mission.checkProgress?.candidate === mission.candidate) {
-      projected.checkProgress = mission.checkProgress;
+      projected.checkProgress = { ...mission.checkProgress, pending: mission.checkProgress.pending.slice(0, 3) };
     }
     projected.merged = Boolean(mission.mergeCommit);
     return projected;

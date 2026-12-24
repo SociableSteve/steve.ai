@@ -43,6 +43,24 @@ test('the CI wait reports missing and active check names until they succeed', as
   ]);
 });
 
+test('progress retains changes outside the first three pending names', async () => {
+  const progress = [];
+  const results = [['a', 'b', 'c', 'd'], ['a', 'b', 'c', 'e'], []];
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: [], pollMs: 1, waitMs: 500,
+    execute() {
+      return JSON.stringify({ ...checked, statusCheckRollup:
+        results.shift().map(name => ({ name, status: 'IN_PROGRESS' })) });
+    }
+  });
+  await remote.waitForChecks(1, branch, candidate, { onCheckProgress: update => progress.push(update) });
+  assert.deepEqual(progress, [
+    { pendingCount: 4, pending: ['a', 'b', 'c', 'd'] },
+    { pendingCount: 4, pending: ['a', 'b', 'c', 'e'] },
+    { pendingCount: 0, pending: [] }
+  ]);
+});
+
 test('issue reads are scoped to the configured repo and return bounded context', async () => {
   const issue = { number: 34, title: 'Verification', state: 'CLOSED',
     url: 'https://github.com/example/workspace/issues/34', body: 'a'.repeat(7999) + '🙂 tail' };

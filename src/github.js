@@ -180,7 +180,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         }
         missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
         pending = [...new Set([...missing, ...rollup.filter(check => !successful.has(check.state)).map(check => check.name)])];
-        onCheckProgress?.({ pendingCount: pending.length, pending: pending.slice(0, 3) });
+        onCheckProgress?.({ pendingCount: pending.length, pending: pending.sort() });
         const failed = failedChecks(rollup);
         if (failed.length) {
           const checks = await Promise.all(failed.slice(0, 4).map(check => addAnnotations(check, signal)));
