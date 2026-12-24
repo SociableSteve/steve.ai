@@ -479,9 +479,9 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
         const references = messages.filter(message => message.role === 'Human').reverse()
           .map(message => repositoryReferences(message.text, repository));
         const latestMessage = messages.at(-1).text;
-        const explicitIssueRequest = /\b(?:work on|implement|address|fix|take on)\s+(?:(?:the|issue)\s+)?(?:issue\s+)?#?\d+\b/i.test(latestMessage)
-          || /\b(?:work on|implement|address|fix|take on)\s+(?:(?:the|issue)\s+)?\d+\b/i.test(latestMessage)
-          || /\b(?:work on|implement|address|fix|take on)\b/i.test(latestMessage)
+        const explicitIssueRequest = /\b(?:work on|implement|address|fix|take on|start on|deliver)\s+(?:(?:the|issue)\s+)?(?:issue\s+)?#?\d+\b/i.test(latestMessage)
+          || /\b(?:work on|implement|address|fix|take on|start on|deliver)\s+(?:(?:the|issue)\s+)?\d+\b/i.test(latestMessage)
+          || /\b(?:work on|implement|address|fix|take on|start on|deliver)\b/i.test(latestMessage)
             && /https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+\b/i.test(latestMessage);
         const issueUrlOnly = /^(?:https?:\/\/)?github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+\/?(?:[?#].*)?$/i.test(latestMessage.trim());
         if (issueUrlOnly && !references[0]?.issues.length) {
@@ -489,7 +489,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
           if (urlIssue) references[0] = { ...references[0], issues: [Number(urlIssue)] };
         }
         if (explicitIssueRequest && !references[0]?.issues.length) {
-          const number = /\bissue\s+#?(\d+)\b/i.exec(latestMessage)?.[1];
+          const number = /\bissue\s+#?(\d+)\b/i.exec(latestMessage)?.[1] ?? /\b(?:work on|implement|address|fix|take on|start on|deliver)\s+(?:the\s+)?#?(\d+)\b/i.exec(latestMessage)?.[1];
           if (number) references[0] = { ...references[0], issues: [Number(number)] };
         }
         if (explicitIssueRequest || issueUrlOnly) explicitlyRequestedIssue = references[0]?.issues[0];

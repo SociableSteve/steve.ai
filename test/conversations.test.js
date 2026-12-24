@@ -1089,6 +1089,24 @@ test('an explicit implementation request with a bare issue number resolves evide
   assert.match(mission.brief.constraints.join(' '), /#123/);
 });
 
+test('clear action requests beyond the fixed verb list resolve issue evidence into the delivery brief', async t => {
+  for (const request of ['Let’s start on 123', 'Please deliver 123']) {
+    let observed;
+    const issue = { number: 123, title: 'Improve filter persistence', body: 'Keep selected filters after reopening.', url: 'https://github.com/example/workspace/issues/123' };
+    const f = await fixture(t, async (_role, _instructions, input, { beforeModel }) => {
+      beforeModel(); observed = input;
+      return { action: 'commission', text: 'I will deliver the issue.', issueNumber: 123,
+        brief: { ...brief, objective: 'Keep selected filters after reopening', constraints: ['Originating issue: #123'] } };
+    }, async remote => { remote.issue = async number => number === 123 ? issue : undefined; });
+    const thread = await f.create();
+    await f.send(thread.id, request);
+    const conversation = await until(() => f.detail(thread.id), item => item.status !== 'working');
+    assert.equal(conversation.status, 'ready', request);
+    assert.deepEqual(observed.issues, [issue], request);
+    assert.equal(f.factory.list()[0].originatingIssue, 123, request);
+  }
+});
+
 test('a bare issue number in an explicit implementation request resolves configured-repo evidence', async t => {
   const issue = { number: 128, title: 'Improve filter persistence', body: 'Keep selected filters after reopening.', url: 'https://github.com/example/workspace/issues/128' };
   const f = await fixture(t, async (_role, _instructions, input, { beforeModel }) => {
@@ -1099,8 +1117,9 @@ test('a bare issue number in an explicit implementation request resolves configu
   }, async remote => { remote.issue = async number => number === 128 ? issue : undefined; });
   const thread = await f.create();
   await f.send(thread.id, 'Let’s implement 128');
-  await until(() => f.detail(thread.id), item => item.status !== 'working');
-  assert.deepEqual(f.factory.list(), []);
+  const conversation = await until(() => f.detail(thread.id), item => item.status !== 'working');
+  assert.equal(conversation.status, 'ready');
+  assert.equal(f.factory.list()[0].originatingIssue, 128);
 });
 
 test('an unresolved explicit issue cannot be attached to a commission', async t => {
