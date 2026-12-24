@@ -214,7 +214,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         const rules = await read(() => api(`rules/branches/${encodeURIComponent(base)}`, signal), signal);
         if (!rules.some(rule => rule.type === 'required_status_checks' &&
             rule.parameters?.strict_required_status_checks_policy === true)) {
-          throw new Error('Cannot confirm atomic target freshness for the reconciled PR under existing GitHub rules');
+          throw failure('github-target-protection-required',
+            'The verified PR is open. The target branch must enforce up-to-date required checks before automatic merge.',
+            { number, base });
         }
       }
       if (assuranceWorkflow && (!assuranceKey || !await assuranceRun(candidate, assuranceKey, signal))) {

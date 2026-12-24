@@ -30,7 +30,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Required GitHub review | The mission displays an awaiting-review state after CI passes. The factory observes review completion across a restart and continues delivery on an unchanged verified candidate. The operator can cancel during the wait. |
 | Pending GitHub checks | While CI is running, the mission card names the checks that still need to report success and counts any additional checks. The full run log records progress changes. |
 | Mission revised or candidate changed | Prior evidence remains historical; the final decision relates to the actual revised brief and candidate. |
-| Parallel missions | Independent pods can progress concurrently; overlapping changes are detected or reconciled without lost work or unsafe publication. |
+| Parallel missions | Independent pods can progress concurrently. A reconciled candidate receives fresh verification and remains open if its target branch does not enforce up-to-date required checks. Once GitHub confirms that rule, an operator can resume the same verified candidate at CI. |
 | Configured concurrency limit | Additional missions wait in order without consuming run time or model calls. Accepted work survives a restart, and a queued mission can be cancelled before implementation. |
 | Conversation independence | Independent histories can progress concurrently. A conversation can commission multiple linked missions, and the PO can inspect their pull requests without starting another mission. |
 | Find a conversation | Search filters the conversation list by title, repository or branch while the open transcript remains available. Clearing the search restores all conversations. |
