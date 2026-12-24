@@ -546,11 +546,12 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
       }
       async function reconcileMerge() {
         if (!mission.pr?.number || !remote.lookup) return false;
-        const existing = await remote.lookup(mission.pr.number, { signal });
+        const existing = await lookupMissionPull(mission, signal);
         if (existing.state !== 'MERGED') {
           delete mission.mergePending;
           save(mission);
-          return false;
+          return existing.state === 'OPEN' && existing.headRefOid === mission.candidate &&
+            existing.reviewDecision === 'CHANGES_REQUESTED' ? 'review-changed' : false;
         }
         if (existing.headRefOid !== mission.candidate || existing.headRefName !== mission.branch ||
             existing.baseRefName !== base || existing.isCrossRepository || !existing.mergeCommit?.oid) {
@@ -563,7 +564,9 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
       }
       if (resumed && (mission.mergeCommit || mission.mergePending || previousBlocker?.during === 'merge')) {
         requireEvidence();
-        if (mission.mergeCommit || await reconcileMerge()) {
+        const outcome = mission.mergeCommit || await reconcileMerge();
+        if (outcome === 'review-changed') return await recheckReview(mission.candidate);
+        if (outcome) {
           await finishDelivery();
           return;
         }
@@ -1137,10 +1140,16 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           try {
             const snapshot = await remote.refreshReviewFeedback(mission.pr.number, mission.branch, published,
               { signal, timeoutMs: 20_000, metadataOnly: true });
-            if (!snapshot.feedbackUnavailable && !snapshot.metadataIncomplete) return snapshot;
+            if (!snapshot.feedbackUnavailable && !snapshot.metadataIncomplete) {
+              return await requireCurrentBase() ? snapshot : { targetChanged: true };
+            }
           } catch (error) {
             checkTime();
             if (error.failure?.kind !== 'github-review-recheck-timeout') throw error;
+          }
+          const pull = await lookupMissionPull(mission, AbortSignal.any([signal, AbortSignal.timeout(4000)]));
+          if (pull.state === 'OPEN' && pull.headRefOid === published && pull.reviewDecision !== 'CHANGES_REQUESTED') {
+            return { changed: true };
           }
           if (attempt === 0) {
             releasePublication();
@@ -1253,6 +1262,9 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           });
         } catch (error) {
           if (error.failure?.kind === 'stale-base-during-ci') return await continueWithAssurance(error.message);
+          if (error.failure?.kind === 'github-ci-failed') {
+            retainAddressedReview(mission, mission.candidate, error.failure.addressedReviewRevisions);
+          }
           if (error.failure?.kind === 'github-ci-pending' && remote.lookup) {
             const remainingMs = Math.floor(deadline - performance.now());
             if (remainingMs <= 0) throw error;
@@ -1308,6 +1320,11 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             terminalDecision = true;
             record(mission, 'Runtime', 'Could not confirm the merge state', { reason: lookupError.message });
             throw error;
+          }
+          if (merged === 'review-changed') {
+            releasePublication();
+            releasePublication = undefined;
+            return await recheckReview(mission.candidate);
           }
           if (!merged) throw error;
         }
@@ -1566,7 +1583,8 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
           }
           return;
         }
-        if (!['github-ci-failed', 'github-review-required', 'github-review-changes'].includes(failure?.kind)) {
+        if (!['github-ci-failed', 'github-review-required', 'github-review-changes',
+          'github-review-feedback-unavailable'].includes(failure?.kind)) {
           flagReviewLookup(snapshot, error.message);
           return;
         }

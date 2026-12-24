@@ -497,7 +497,8 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           const names = [...new Set(failed.map(check => ['SKIPPED', 'NEUTRAL'].includes(check.state)
             ? `${check.name} (${check.state.toLowerCase()})` : check.name))];
           throw failure('github-ci-failed', `CI failed: ${names.join(', ')}`, {
-            checks, ...(feedback && !feedback.changed && { review: { url: current.url, ...feedback } })
+            checks, ...(reviewAddressed && { addressedReviewRevisions }),
+            ...(feedback && !feedback.changed && { review: { url: current.url, ...feedback } })
           });
         }
         if (feedback && !reviewAddressed) {
