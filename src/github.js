@@ -11,7 +11,9 @@ const describeChecks = rollup => (rollup ?? []).map(check => ({
   name: check.name ?? check.context, state: check.conclusion || check.state || check.status,
   url: check.detailsUrl ?? check.targetUrl
 }));
-const failedChecks = rollup => rollup.filter(check => unsuccessful.has(check.state));
+const failedChecks = (rollup, required = []) => rollup.filter(check => unsuccessful.has(check.state) ||
+  (required.includes(check.name) && ['SKIPPED', 'NEUTRAL'].includes(check.state) &&
+    rollup.every(other => other.name !== check.name || ['SKIPPED', 'NEUTRAL'].includes(other.state))));
 const reviewQuery = `query($owner:String!,$repo:String!,$number:Int!){
   repository(owner:$owner,name:$repo){pullRequest(number:$number){
     headRefOid reviewDecision
@@ -63,7 +65,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     }
   }
   const failedCheckDetails = (rollup, { signal } = {}) => Promise.all(
-    describeChecks(rollup).filter(check => unsuccessful.has(check.state)).slice(0, 4).map(check => addAnnotations(check, signal))
+    failedChecks(describeChecks(rollup), checks).slice(0, 4).map(check => addAnnotations(check, signal))
   );
 
   async function assuranceRun(candidate, key, signal) {
@@ -137,7 +139,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       }
     },
     hasFailedChecks(current, { assuranceKey } = {}) {
-      return failedChecks(describeChecks(current.statusCheckRollup)).some(check => !assuranceKey || check.name !== assuranceCheck);
+      return failedChecks(describeChecks(current.statusCheckRollup), checks).some(check => !assuranceKey || check.name !== assuranceCheck);
     },
     async publish({ branch, candidate, brief, id }, { signal } = {}) {
       const existing = await read(() => pr('list', [
@@ -181,12 +183,14 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         }
         missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
         pending = [...new Set([...missing, ...rollup.filter(check => !successful.has(check.state)).map(check => check.name)])];
-        onCheckProgress?.({ pendingCount: pending.length, pending: pending.sort() });
-        const failed = failedChecks(rollup);
+        const failed = failedChecks(rollup, requiredChecks);
         if (failed.length) {
           const checks = await Promise.all(failed.slice(0, 4).map(check => addAnnotations(check, signal)));
-          throw failure('github-ci-failed', `CI failed: ${failed.map(check => check.name).join(', ')}`, { checks });
+          const names = [...new Set(failed.map(check => ['SKIPPED', 'NEUTRAL'].includes(check.state)
+            ? `${check.name} (${check.state.toLowerCase()})` : check.name))];
+          throw failure('github-ci-failed', `CI failed: ${names.join(', ')}`, { checks });
         }
+        onCheckProgress?.({ pendingCount: pending.length, pending: pending.sort() });
         if (!missing.length && rollup.every(check => successful.has(check.state))) {
           if (!reviewRequired) return rollup;
           if (deferReview) throw failure('github-review-required', 'GitHub still requires a PR review', { number });

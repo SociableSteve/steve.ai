@@ -514,6 +514,7 @@
       });
     }
   }
+  const logPageSize = 100;
   function render(mission, force = false) {
     const existing = articles.get(mission.id);
     if (existing && existing.archived !== (mission.archived === true)) {
@@ -589,14 +590,30 @@
       view.logCount.className = 'log-count';
       view.logCount.setAttribute('role', 'status');
       view.events = add(runLog, 'ol');
+      view.logMore = add(runLog, 'button', 'Show older events');
+      view.logMore.hidden = true;
       view.runLog = runLog;
-      view.matchedEvents = 0;
+      view.matchedEvents = [];
+      view.eventNodes = new Map();
+      view.logLimit = logPageSize;
       const applyFilters = () => {
-        view.events.replaceChildren();
         view.eventsShown = 0;
-        view.matchedEvents = 0;
+        view.matchedEvents = [];
+        view.logLimit = logPageSize;
         renderHistory(view, view.detail?.events ?? []);
       };
+      view.logMore.addEventListener('click', () => {
+        const previouslyShown = view.events.children.length;
+        view.logLimit += logPageSize;
+        renderHistory(view, view.detail?.events ?? []);
+        if (view.logMore.hidden) {
+          const firstOlder = view.events.children[previouslyShown];
+          if (firstOlder) {
+            firstOlder.tabIndex = -1;
+            firstOlder.focus();
+          }
+        }
+      });
       search.addEventListener('input', applyFilters);
       role.addEventListener('change', applyFilters);
       runLog.addEventListener('toggle', () => {
@@ -795,25 +812,51 @@
   function renderHistory(view, events) {
     const text = (view.logQuery.value || '').trim().toLowerCase();
     const role = view.logRole.value;
+    if (events.length < view.eventsShown) {
+      view.eventsShown = 0;
+      view.matchedEvents = [];
+    }
     for (const event of events.slice(view.eventsShown)) {
       if (role && event.role !== role) continue;
       if (text && !`${event.message} ${JSON.stringify(event.evidence) ?? ''}`.toLowerCase().includes(text)) continue;
-      view.matchedEvents++;
-      const item = document.createElement('li');
-      view.events.prepend(item);
-      const time = add(item, 'time', new Date(event.at).toLocaleString() + ' ');
-      time.dateTime = event.at;
-      item.append(event.role + ' · ' + event.message);
-      if (event.evidence !== undefined) {
-        const details = add(item, 'details');
-        add(details, 'summary', 'Evidence');
-        add(details, 'pre', JSON.stringify(event.evidence, null, 2));
-      }
+      view.matchedEvents.push(event);
     }
     view.eventsShown = events.length;
-    const count = view.matchedEvents;
+    const visible = view.matchedEvents.slice(-view.logLimit);
+    const visibleSet = new Set(visible);
+    for (const [event, node] of view.eventNodes) {
+      if (visibleSet.has(event)) continue;
+      node.remove();
+      view.eventNodes.delete(event);
+    }
+    let later = null;
+    for (const event of visible) {
+      let item = view.eventNodes.get(event);
+      if (!item) {
+        item = document.createElement('li');
+        const time = add(item, 'time', new Date(event.at).toLocaleString() + ' ');
+        time.dateTime = event.at;
+        item.append(event.role + ' · ' + event.message);
+        if (event.evidence !== undefined) {
+          const details = add(item, 'details');
+          add(details, 'summary', 'Evidence');
+          function expandEvidence() {
+            if (!details.open) return;
+            add(details, 'pre', JSON.stringify(event.evidence, null, 2));
+            details.removeEventListener('toggle', expandEvidence);
+          }
+          details.addEventListener('toggle', expandEvidence);
+        }
+        view.eventNodes.set(event, item);
+      }
+      if (item.parentNode !== view.events || item.nextSibling !== later) view.events.insertBefore(item, later);
+      later = item;
+    }
+    const count = view.matchedEvents.length;
+    view.logMore.hidden = visible.length === count;
     const label = !view.detailLoaded && !events.length ? (view.detailError ? 'Log unavailable' : 'Loading log…') :
       !count && (text || role) ? 'No matching events' :
+      visible.length < count ? `Showing ${visible.length} of ${count} ${text || role ? 'matching ' : ''}events` :
       text || role ? `${count} of ${events.length} events` :
       `${events.length} ${events.length === 1 ? 'event' : 'events'}`;
     if (view.logCount.textContent !== label) view.logCount.textContent = label;
