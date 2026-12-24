@@ -987,7 +987,8 @@ test('startup does not replay a reply with a persisted stop request', async t =>
   const thread = await f.create();
   const message = { id: 'source', role: 'Human', text: 'Check the report.' };
   const store = missionStore(f.data);
-  store.saveConversation({ ...thread, status: 'working', cancelRequested: true, messages: [message] });
+  store.saveConversation({ ...thread, status: 'working', cancelRequested: true,
+    activeReplyAttemptId: 'stopped-attempt', messages: [message] });
   store.close();
   const reopened = await f.restart();
   await new Promise(resolve => setImmediate(resolve));
@@ -996,6 +997,11 @@ test('startup does not replay a reply with a persisted stop request', async t =>
   assert.equal(stopped.cancelRequested, undefined);
   assert.deepEqual(stopped.messages, [message]);
   assert.equal(calls, 0);
+  const [record] = [...reopened.conversation.log(thread.id).events];
+  assert.equal(record.message, 'Product Owner reply interrupted');
+  assert.equal(record.evidence.message, 'The Product Owner reply was stopped.');
+  assert.equal(record.replyAttemptId, 'stopped-attempt');
+  assert.equal(record.sourceMessageId, message.id);
   reopened.conversation.retry(thread.id);
   const answered = await until(() => reopened.conversation.get(thread.id), item => item.status === 'ready');
   assert.deepEqual(answered.messages[0], message);
