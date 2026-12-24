@@ -357,8 +357,8 @@ async function fixture(t, {
       },
       async deployment() { return { state: 'not-configured' }; },
       get deploymentEnvironment() { return observeDeployment ? deploymentEnvironment : undefined; },
+      get deploymentWaitMs() { return deploymentWaitMs; },
       ...(observeDeployment && {
-        get deploymentWaitMs() { return deploymentWaitMs; },
         async lookupDeployment(commit, { signal } = {}) {
           deploymentLookups.add(commit);
           if (holdFirstDeployment && deploymentLookups.size === 1) await delay(10_000, undefined, { signal });
@@ -506,10 +506,11 @@ test('a stalled deployment lookup does not consume another deployment deadline',
   const f = await fixture(t, { observeDeployment: true, deploymentWaitMs: 3000, reviewPollMs: 30_000 });
   f.holdFirstDeployment();
   const first = await submit(f.url);
-  await waitFor(f.factory, first, ['delivered'], mission => f.deploymentLookups.has(mission.mergeCommit));
+  const stalled = await waitFor(f.factory, first, ['delivered'], mission => f.deploymentLookups.has(mission.mergeCommit));
   f.setDeploymentWait(500);
   const second = await submit(f.url);
   const merged = await waitFor(f.factory, second, ['delivered']);
+  assert.ok(Date.parse(merged.deployment.until) < Date.parse(stalled.deployment.until));
   f.confirmDeployment(merged.mergeCommit);
   await waitFor(f.factory, second, ['delivered'], mission => mission.deployment.state === 'success');
   assert.equal(f.factory.detail(first).deployment.state, 'pending');
