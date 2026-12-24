@@ -562,7 +562,8 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
         record(mission, 'Runtime', 'Reconciled the merge with GitHub', { commit: mission.mergeCommit });
         return true;
       }
-      if (resumed && (mission.mergeCommit || mission.mergePending || previousBlocker?.during === 'merge')) {
+      if (resumed && (mission.mergeCommit || mission.mergePending ||
+          !recheckSavedReview && previousBlocker?.during === 'merge')) {
         requireEvidence();
         const outcome = mission.mergeCommit || await reconcileMerge();
         if (outcome === 'review-changed') return await recheckReview(mission.candidate);
@@ -1209,7 +1210,10 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           checkTime();
           phase(mission, 'publication', 'Runtime', 'Publishing the independently verified candidate');
           await git(engineering, 'push', '--', remote.remote, `${mission.candidate}:refs/heads/${mission.branch}`);
-          delete mission.retiredReview;
+          if (mission.retiredReview) {
+            mission.retiredReview = { number: mission.pr.number, candidate: mission.candidate };
+            save(mission);
+          }
           if (mission.reviewRemediation) {
             mission.reviewRemediation.publishedCandidate = mission.candidate;
             save(mission);
@@ -1256,6 +1260,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             signal, assuranceKey, deferReview: Boolean(remote.lookup), deferPending: Boolean(remote.lookup),
             addressedReviewRevisions: mission.addressedReview?.candidate === mission.candidate
               ? mission.addressedReview.revisions : undefined,
+            onAddressedReviewRevisions: revisions => retainAddressedReview(mission, mission.candidate, revisions),
             onCheckProgress: progress => recordCheckProgress(mission, progress),
             targetAdvanced: () => mission.targetAdvance?.state === 'pending',
             onReviewWait: () => record(mission, 'Runtime', 'Waiting for a required GitHub review', { url: mission.pr.url })
@@ -1264,6 +1269,9 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           if (error.failure?.kind === 'stale-base-during-ci') return await continueWithAssurance(error.message);
           if (error.failure?.kind === 'github-ci-failed') {
             retainAddressedReview(mission, mission.candidate, error.failure.addressedReviewRevisions);
+            if (!error.failure.review && !mission.reviewRemediation && remote.lookup) {
+              mission.retiredReview = { candidate: mission.candidate, number: mission.pr.number };
+            }
           }
           if (error.failure?.kind === 'github-ci-pending' && remote.lookup) {
             const remainingMs = Math.floor(deadline - performance.now());
@@ -1565,6 +1573,10 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         await remote.waitForChecks(wait.number, mission.branch, wait.candidate, {
           signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]), assuranceKey: wait.assuranceKey,
           deferReview: true, deferPending: true, addressedReviewRevisions,
+          onAddressedReviewRevisions(revisions) {
+            const current = waitingMission(snapshot);
+            if (current) retainAddressedReview(current, wait.candidate, revisions);
+          },
           onCheckProgress(progress) {
             const current = waitingMission(snapshot);
             if (current) recordCheckProgress(current, progress);

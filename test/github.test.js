@@ -404,6 +404,7 @@ test('addressed review cannot bypass CI and a CI failure carries current review 
 
 test('a thread reopening after an observed resolution requires a new review assessment', async () => {
   let metadataPolls = 0;
+  const confirmed = [];
   const pullRequest = {
     ...checked, reviewDecision: 'CHANGES_REQUESTED',
     statusCheckRollup: [{ name: 'test', status: 'IN_PROGRESS' }],
@@ -424,8 +425,10 @@ test('a thread reopening after an observed resolution requires a new review asse
     }
   });
   await assert.rejects(remote.waitForChecks(1, branch, candidate, {
-    deferReview: true, addressedReviewRevisions: ['comment:', 'review:']
+    deferReview: true, addressedReviewRevisions: ['comment:', 'review:'],
+    onAddressedReviewRevisions: revisions => confirmed.push(revisions)
   }), error => error.failure?.kind === 'github-review-changes' && error.failure.revisions.includes('comment:'));
+  assert.deepEqual(confirmed, [['review:']]);
 });
 
 test('a paginated metadata scan retries if an earlier thread gains a comment between pages', async () => {

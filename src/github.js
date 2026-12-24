@@ -397,7 +397,8 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       return view(number, { signal });
     },
     async waitForChecks(number, branch, candidate, {
-      signal, onReviewWait, onCheckProgress, deferReview, deferPending, targetAdvanced, assuranceKey, addressedReviewRevisions
+      signal, onReviewWait, onCheckProgress, deferReview, deferPending, targetAdvanced, assuranceKey, addressedReviewRevisions,
+      onAddressedReviewRevisions
     } = {}) {
       if (assuranceWorkflow && !assuranceKey) throw new Error('Missing the required assurance key');
       const requiredChecks = assuranceKey && !checks.includes(assuranceCheck) ? [...checks, assuranceCheck] : checks;
@@ -486,7 +487,10 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           }
           if (addressedReviewRevisions) {
             reviewAddressed = matchesReviewRevisions(addressedReviewRevisions, feedback);
-            if (reviewAddressed) addressedReviewRevisions = feedback.revisions;
+            if (reviewAddressed && feedback.revisions.length < addressedReviewRevisions.length) {
+              addressedReviewRevisions = feedback.revisions;
+              onAddressedReviewRevisions?.(addressedReviewRevisions);
+            }
           }
           reviewWasAddressed ||= reviewAddressed;
           reviewRequired ||= reviewAddressed;
