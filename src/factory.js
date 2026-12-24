@@ -20,7 +20,7 @@ const recordedProductDecisions = mission => mission.events.filter(event => event
   event.message === 'Recorded product guidance').map(event => event.evidence);
 const requiresReview = failure => failure?.kind === 'provider-policy' || failure?.rejectionUnclassified === true;
 const stopRecovery = failure => requiresReview(failure) || failure?.retryDeferred ||
-  ['provider-request', 'provider-quota', 'github-review-required', 'github-git-authentication',
+  ['provider-request', 'provider-quota', 'github-review-required', 'github-git-authentication', 'github-target-protection-required',
     'assurance-no-progress'].includes(failure?.kind);
 async function cloneBranch(runGit, signal, directory, workspace, remote, base) {
   const args = ['clone', '--no-tags', '--single-branch', '--branch', base, '--', remote, workspace];
@@ -585,7 +585,8 @@ For an engineering or assurance action, you may optionally include {model, model
             baseBeforeIntegration === currentBase() && targetTip === currentBase() && evidenceApplies();
           reusePublishedCandidate = exactVerifiedCandidate && Boolean(mission.pr?.number) &&
             ((parkedReview?.candidate === candidate && parkedReview?.number === mission.pr.number) ||
-              (mission.recoveredOnStartup === true && previousBlocker?.during === 'ci'));
+              (mission.recoveredOnStartup === true && previousBlocker?.during === 'ci') ||
+              previousBlocker?.failure?.kind === 'github-target-protection-required');
           reuseVerifiedCandidate = exactVerifiedCandidate && !mission.pr?.number &&
             ['queued', 'evaluation', 'publication'].includes(previousBlocker?.during) &&
             previousBlocker?.failure?.kind === 'github-git-authentication';
@@ -923,6 +924,10 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           if (error.failure?.kind === 'stale-base-before-merge') {
             delete mission.mergePending;
             return await recoverTarget(error.message);
+          }
+          if (error.failure?.kind === 'github-target-protection-required') {
+            delete mission.mergePending;
+            throw error;
           }
           record(mission, 'Runtime', 'Merge response could not confirm delivery', { reason: error.message });
           let merged;
