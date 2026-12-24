@@ -22,7 +22,7 @@ const recordedProductDecisions = mission => mission.events.filter(event => event
 const requiresReview = failure => failure?.kind === 'provider-policy' || failure?.rejectionUnclassified === true;
 const reviewNotes = ({ reviews, comments, feedbackTruncated, feedbackOmitted, revisions, metadataIncomplete }) =>
   ({ reviews, comments, feedbackTruncated, feedbackOmitted, revisions, metadataIncomplete });
-const hasReviewText = feedback => [...(feedback.reviews ?? []), ...(feedback.comments ?? [])].some(note => nonempty(note.body));
+const hasReviewText = feedback => [...(feedback?.reviews ?? []), ...(feedback?.comments ?? [])].some(note => nonempty(note.body));
 const stopRecovery = failure => requiresReview(failure) || failure?.retryDeferred ||
   ['provider-request', 'provider-quota', 'github-review-required', 'github-review-recheck-timeout',
     'github-git-authentication', 'github-target-protection-required', 'github-review-feedback-unavailable', 'github-review-remediation-no-progress', 'assurance-no-progress'].includes(failure?.kind);
@@ -279,13 +279,13 @@ An API policy or unclassified rejection always requires review and is never a re
         }
       }
       if (!feedback.changed) {
+        const subset = matchesReviewRevisions(known, feedback);
         if (feedback.feedbackUnavailable || feedback.metadataIncomplete || feedback.feedbackOmitted ||
-            !feedback.revisions?.length || !hasReviewText(feedback)) {
+            !feedback.revisions?.length || (!subset && !hasReviewText(feedback))) {
           throw Object.assign(new Error('Could not verify the remaining GitHub review feedback'), {
             failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
           });
         }
-        const subset = matchesReviewRevisions(known, feedback);
         if (feedback.feedbackTruncated && !matchesReviewRevisions(review.sufficientReviewRevisions ?? [], feedback)) {
           const judgment = await ask('Mission Owner', `Decide if the current blocking review can be assessed from these excerpts.
 Use the original mission objective and the available source links. Return {sufficient, reason} with a boolean and a reason.
@@ -320,6 +320,9 @@ Set sufficient false if omitted context could change the required work.`, {
           'Preserved local work and refreshed the newly active GitHub review feedback', { candidate: mission.candidate });
         return subset;
       }
+      const pull = await confirmPublishedHead();
+      if (pull.reviewDecision === 'CHANGES_REQUESTED') return refreshRemediation();
+      mission.retiredReview = { number: mission.pr.number, candidate: pull.headRefOid };
       delete mission.reviewRemediation;
       delete mission.addressedReview;
       currentReview = undefined;
@@ -339,6 +342,8 @@ Set sufficient false if omitted context could change the required work.`, {
       if (pull.reviewDecision === 'CHANGES_REQUESTED') {
         mission.reviewRemediation ??= { originalCandidate: pending.candidate, feedback: { revisions: [] } };
         await refreshRemediation();
+      } else {
+        mission.retiredReview = pending;
       }
       delete mission.pendingReview;
       save(mission);
@@ -769,7 +774,7 @@ For an engineering or assurance action, you may optionally include {model, model
               const { candidate, number } = recheckSavedReview ? savedReviewIdentity : parkedReview;
               mission.pendingReview ??= { candidate, number };
             }
-            if (!autonomousRecovery) await attachPendingReview();
+            if (!ciOnlyRecovery) await attachPendingReview();
             outcome = autonomousRecovery && mission.recovery
               ? { ...mission.recovery, action: mission.recovery.action === 'retry' ? 'engineering' : mission.recovery.action,
                   summary: mission.recovery.guidance }
@@ -840,7 +845,7 @@ For an engineering or assurance action, you may optionally include {model, model
             outcome = { action: 'assurance', summary: 'Independently verify the preserved candidate for renewed delivery.' };
           } else {
             if (!reusePublishedCandidate && !ciOnlyRecovery && mission.assurance?.passed &&
-                mission.reviewRemediation && !mission.assurance.reviewAddressed) {
+                hasReviewText(mission.reviewRemediation?.feedback) && !mission.assurance.reviewAddressed) {
               await refreshRemediation();
               const outstanding = mission.reviewRemediation;
               if (outstanding) {
@@ -983,7 +988,8 @@ This consultation does not revise the brief or accept the candidate.`, {
           const reviewCurrent = ciOnlyRecovery || await refreshRemediation();
           const focus = !reviewCurrent ? 'Verify the preserved candidate against the original brief.' :
             attempt === 1 ? plan.assurance : guidance;
-          const reviewFeedback = ciOnlyRecovery ? undefined : mission.reviewRemediation?.feedback;
+          const activeFeedback = mission.reviewRemediation?.feedback;
+          const reviewFeedback = !ciOnlyRecovery && hasReviewText(activeFeedback) ? activeFeedback : undefined;
           const evidence = {
             implementation,
             priorAssurance,
@@ -1049,7 +1055,7 @@ the candidate addresses the applicable review notes.`, {
       }
       function assuranceCoversReview() {
         const review = mission.reviewRemediation;
-        return !review || mission.assurance?.reviewAddressed &&
+        return !hasReviewText(review?.feedback) || mission.assurance?.reviewAddressed &&
           matchesReviewRevisions(mission.assurance.reviewRevisions ?? [], review.feedback);
       }
       async function obtainAcceptance() {
@@ -1075,7 +1081,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
       }
       if (mission.reviewRemediation && !reusePublishedCandidate) {
         const { originalCandidate, feedback } = mission.reviewRemediation;
-        if (mission.candidate === originalCandidate || !mission.assurance.reviewAddressed) {
+        if (hasReviewText(feedback) && (mission.candidate === originalCandidate || !mission.assurance.reviewAddressed)) {
           if (mission.candidate === originalCandidate && !await refreshReview(originalCandidate, feedback)) {
             return await recheckReview(originalCandidate);
           }
@@ -1139,10 +1145,24 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
                 digest(snapshot.revisions ?? []) !== digest(review.feedback.revisions)) {
               return await continueWithAssurance('Recheck GitHub review feedback before publishing the verified candidate.');
             }
+          } else if (mission.retiredReview) {
+            const retired = mission.retiredReview;
+            const pull = await lookupMissionPull(mission, AbortSignal.any([signal, AbortSignal.timeout(4000)]));
+            if (pull.state !== 'OPEN' || (pull.number !== undefined && pull.number !== retired.number) ||
+                (pull.headRefOid !== retired.candidate && pull.headRefOid !== mission.candidate)) {
+              throw Object.assign(new Error('The previously reviewed pull request no longer matches the expected open head'), {
+                failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
+              });
+            }
+            if (pull.reviewDecision === 'CHANGES_REQUESTED') {
+              mission.pendingReview = { number: retired.number, candidate: pull.headRefOid };
+              return await continueWithAssurance('Assess newly active GitHub feedback before publishing the candidate.');
+            }
           }
           checkTime();
           phase(mission, 'publication', 'Runtime', 'Publishing the independently verified candidate');
           await git(engineering, 'push', '--', remote.remote, `${mission.candidate}:refs/heads/${mission.branch}`);
+          delete mission.retiredReview;
           if (mission.reviewRemediation) {
             mission.reviewRemediation.publishedCandidate = mission.candidate;
             save(mission);

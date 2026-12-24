@@ -75,6 +75,7 @@ async function fixture(t, {
     feedback.comments = [];
     feedback.revisions = ['review:'];
   }
+  if (requestedChanges === 'blank-after-thread-resolved') feedback.reviews[0].body = ' ';
   const activeFeedback = () => {
     if (newThreadAdded) return { ...feedback, feedbackTruncated: requestedChanges === 'excerpt-during-qa',
       revisions: ['review:', 'comment:', 'new:'],
@@ -126,7 +127,13 @@ async function fixture(t, {
       if (role === 'Product Owner' && input.guidance) {
         return { guidance: 'Keep the same brief and verify the rounding boundary independently.' };
       }
-      if (role === 'Product Owner') return { accepted: true, reason: 'Pod evidence supports the brief.' };
+      if (role === 'Product Owner') {
+        if (requestedChanges === 'new-review-during-acceptance' && engineeringInputs.length > 1 && !newThreadAdded) {
+          newThreadAdded = true;
+          reviewDecision = 'CHANGES_REQUESTED';
+        }
+        return { accepted: true, reason: 'Pod evidence supports the brief.' };
+      }
       if (role === 'Mission Owner' && instructions.includes('Decide if the current blocking review')) {
         return { sufficient: false, reason: 'The new excerpt omits a consequential part of the request.' };
       }
@@ -196,14 +203,16 @@ async function fixture(t, {
         assert.equal(Object.hasOwn(input, 'assessmentFailure'), false);
         assert.ok(!readOnly);
         if (input.reviewFeedback) {
-          assert.ok(['fix', 'no-op', 'withdraw-after-edit', 'subset-after-edit', 'subset-during-qa', 'repair-follow-up', 'new-during-qa', 'excerpt-during-qa', 'ci-only'].includes(requestedChanges));
+          assert.ok(['fix', 'no-op', 'withdraw-after-edit', 'blank-after-thread-resolved', 'new-review-during-acceptance',
+            'subset-after-edit', 'subset-during-qa', 'repair-follow-up', 'new-during-qa', 'excerpt-during-qa', 'ci-only'].includes(requestedChanges));
           assert.deepEqual(input.reviewFeedback, feedback);
           if (requestedChanges !== 'no-op') await writeFile(join(directory, 'rounding.txt'), 'Documented rounding boundary.\n');
           if (requestedChanges === 'withdraw-after-edit') {
             reviewDecision = 'APPROVED';
             reviewReadUnavailable = true;
           }
-          if (requestedChanges === 'subset-after-edit') oneThreadResolved = true;
+          if (requestedChanges === 'new-review-during-acceptance') reviewDecision = 'APPROVED';
+          if (['subset-after-edit', 'blank-after-thread-resolved'].includes(requestedChanges)) oneThreadResolved = true;
           if (requestedChanges === 'repair-follow-up' && engineeringInputs.length === 3) {
             await writeFile(join(directory, 'rounding.txt'), 'Documented rounding boundary and verification.\n');
           }
@@ -308,7 +317,8 @@ async function fixture(t, {
       }
       if (requestedChanges === 'subset-during-qa' && input.reviewFeedback?.comments.length) oneThreadResolved = true;
       if (['new-during-qa', 'excerpt-during-qa'].includes(requestedChanges) && input.reviewFeedback) newThreadAdded = true;
-      const reviewed = ['fix', 'subset-after-edit', 'new-during-qa', 'excerpt-during-qa', 'ci-only'].includes(requestedChanges) ||
+      const reviewed = ['fix', 'subset-after-edit', 'new-during-qa', 'excerpt-during-qa', 'ci-only',
+        'new-review-during-acceptance'].includes(requestedChanges) ||
         requestedChanges === 'subset-during-qa' && !input.reviewFeedback?.comments.length ||
         requestedChanges === 'repair-follow-up' && engineeringInputs.length === 3;
       return { passed: answer === (unchanged ? '42' : '43'), findings: `Saw ${answer}`, verification: 'Read answer.txt',
@@ -966,6 +976,31 @@ test('a blocking review without actionable text cannot start Engineering remedia
   assert.equal(blocked.blocker.failure.kind, 'github-review-changes');
   assert.equal(blocked.blocker.investigationFailure.failure.kind, 'github-review-feedback-unavailable');
   assert.equal(engineeringInputs.length, 1);
+  assert.equal(calls.includes('Merge'), false);
+});
+
+test('resolving the last actionable thread leaves the GitHub approval gate in place', async t => {
+  const { factory, url, qaInputs, passRepairedChecks, approveReview, calls } =
+    await fixture(t, { requestedChanges: 'blank-after-thread-resolved' });
+  passRepairedChecks();
+  const id = await submit(url);
+  const waiting = await waitFor(factory, id, ['awaiting-review', 'blocked']);
+  assert.equal(waiting.status, 'awaiting-review', JSON.stringify(waiting.blocker));
+  assert.notEqual(qaInputs[0].candidate, qaInputs.at(-1).candidate);
+  assert.equal(qaInputs.at(-1).reviewFeedback, undefined);
+  assert.equal(calls.includes('Merge'), false);
+  approveReview();
+  assert.equal((await waitFor(factory, id, ['delivered', 'blocked'])).status, 'delivered');
+});
+
+test('new feedback during final acceptance is independently assessed before publishing the repaired candidate', async t => {
+  const { factory, url, qaInputs, passRepairedChecks, calls } =
+    await fixture(t, { requestedChanges: 'new-review-during-acceptance' });
+  passRepairedChecks();
+  const waiting = await waitFor(factory, await submit(url), ['awaiting-review', 'blocked']);
+  assert.equal(waiting.status, 'awaiting-review', JSON.stringify(waiting.blocker));
+  assert.equal(qaInputs.at(-1).reviewFeedback?.revisions.includes('new:'), true);
+  assert.equal(calls.filter(role => role === 'Publish').length, 2);
   assert.equal(calls.includes('Merge'), false);
 });
 
