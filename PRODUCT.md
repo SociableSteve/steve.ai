@@ -18,7 +18,7 @@ The human is a requestor and source of product direction, not a delivery coordin
 
 Product Owner replies link to cited sources, including plain HTTP and HTTPS URLs. A blocked mission surfaces the failed GitHub check and any concise annotations alongside its blocker, with the full evidence available in its run log.
 
-Mission Control can search the visible mission list and filter it by delivery status. Links from conversations and shared mission URLs open the referenced mission even when it was filtered out.
+Mission Control can search the visible mission list and filter it by delivery status. Links from conversations and shared mission URLs open archived or active missions even when filtered out. A temporarily unavailable list retries the link, and a missing mission leaves the current list visible.
 
 Mission retrospectives can search event messages and evidence or filter by agent role. The downloadable log contains every recorded event.
 

@@ -276,6 +276,7 @@
     </div>
     <p id="workspace-status" class="workspace-status">Loading missions…</p>
     <p id="mission-refresh-status" class="refresh-status" role="status"></p>
+    <p id="mission-link-status" class="refresh-status" role="status"></p>
     <p id="mission-empty" class="empty" hidden></p>
     <div id="missions"></div>
   </section>
@@ -287,14 +288,16 @@
   const archiveToggle = document.querySelector('#archive-toggle');
   const workspaceStatus = document.querySelector('#workspace-status');
   const missionRefreshStatus = document.querySelector('#mission-refresh-status');
+  const missionLinkStatus = document.querySelector('#mission-link-status');
   const missionEmpty = document.querySelector('#mission-empty');
   const missionSearch = document.querySelector('#mission-search');
   const missionFilter = document.querySelector('#mission-filter');
   let showingArchived = false;
   let refreshVersion = 0;
+  let linkedMission;
   const activeStatuses = new Set(['queued', 'briefing', 'inspection', 'planning', 'engineering',
     'implementation', 'evaluation', 'assurance', 'publication', 'ci', 'merge', 'deployment', 'recovering']);
-  async function showArchive(archived) {
+  function setArchiveView(archived) {
     if (archived !== showingArchived) {
       showingArchived = archived;
       archiveToggle.textContent = showingArchived ? 'View active missions' : 'View archived missions';
@@ -303,10 +306,11 @@
       missions.replaceChildren();
       if (missionEmpty) missionEmpty.hidden = true;
     }
-    return refresh();
   }
   archiveToggle.addEventListener('click', async () => {
-    try { await showArchive(!showingArchived); }
+    setMissionLink('');
+    setArchiveView(!showingArchived);
+    try { await refresh(); }
     catch (failure) { error.textContent = failure.message; }
   });
   const articles = new Map();
@@ -351,6 +355,13 @@
     missionSearch.value = '';
     missionFilter.value = '';
     applyMissionFilters();
+  }
+  function setMissionLink(hash) {
+    linkedMission = undefined;
+    setRefreshStatus(missionLinkStatus, '');
+    if (!hash.startsWith('#mission-')) return;
+    try { linkedMission = { hash, id: decodeURIComponent(hash.slice('#mission-'.length)) }; }
+    catch { setRefreshStatus(missionLinkStatus, 'This mission link is invalid.'); }
   }
   function add(parent, tag, text) {
     const node = document.createElement(tag);
@@ -993,20 +1004,34 @@
     }
     if (!estimate.reported) add(section, 'p', 'The factory needs model rates and reported token counts to estimate cost.');
   }
+  async function fetchMissions(archived) {
+    const response = await fetch('/api/missions' + (archived ? '?archived=true' : ''), { signal: requestSignal() });
+    if (!response.ok) throw new Error('Could not load missions');
+    return response.json();
+  }
   async function refresh() {
     const version = ++refreshVersion;
-    const archived = showingArchived;
+    const link = linkedMission;
+    const isCurrent = () => version === refreshVersion && (!link || location.hash === link.hash);
+    let archived = showingArchived;
     let result;
     try {
-      const response = await fetch('/api/missions' + (archived ? '?archived=true' : ''), { signal: requestSignal() });
-      if (!response.ok) throw new Error('Could not load missions');
-      result = await response.json();
+      result = await fetchMissions(archived);
+      if (!isCurrent()) return;
+      if (link && !result.some(mission => mission.id === link.id)) {
+        const other = await fetchMissions(!archived);
+        if (!isCurrent()) return;
+        if (other.some(mission => mission.id === link.id)) {
+          archived = !archived;
+          result = other;
+        }
+      }
     } catch {
-      if (version === refreshVersion) setRefreshStatus(missionRefreshStatus, 'Live mission updates are unavailable. Retrying…');
+      if (isCurrent()) setRefreshStatus(missionRefreshStatus, 'Live mission updates are unavailable. Retrying…');
       return false;
     }
-    if (version !== refreshVersion) return;
     setRefreshStatus(missionRefreshStatus, '');
+    setArchiveView(archived);
     const state = result.filter(mission => (mission.archived === true) === archived);
     const visible = new Set(state.map(mission => mission.id));
     for (const [id, view] of articles) {
@@ -1017,6 +1042,15 @@
     }
     state.reverse().forEach(mission => render(mission));
     applyMissionFilters();
+    if (link) {
+      linkedMission = undefined;
+      const view = articles.get(link.id);
+      if (view) {
+        revealMission(view.article);
+        view.details.open = true;
+        view.article.scrollIntoView({ block: 'start' });
+      } else setRefreshStatus(missionLinkStatus, 'This mission could not be found.');
+    }
   }
   async function poll() {
     try {

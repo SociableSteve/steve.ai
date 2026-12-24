@@ -345,6 +345,34 @@ test('mission filters narrow the list and direct links reveal a filtered mission
   assert.equal(await page.locator('#mission-building > details').evaluate(details => details.open), true);
 });
 
+test('a missing mission link preserves the current list and a temporary outage retries an archived link', async t => {
+  const current = { id: 'current', status: 'implementation', brief: { objective: 'Current delivery' } };
+  const archived = { id: 'past', archived: true, status: 'delivered', brief: { objective: 'Past delivery' } };
+  const server = web({
+    listSummaries: archive => [archive ? archived : current],
+    history: id => ({ id, events: [] })
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
+  await page.getByRole('heading', { name: 'Current delivery' }).waitFor();
+
+  await page.evaluate(() => { location.hash = '#mission-unknown'; });
+  await page.getByText('This mission could not be found.', { exact: true }).waitFor({ timeout: 3000 });
+  assert.equal(await page.getByRole('heading', { name: 'Current delivery' }).isVisible(), true);
+  assert.equal(await page.getByRole('button', { name: 'View archived missions' }).getAttribute('aria-pressed'), 'false');
+
+  await page.route('**/api/missions', route => route.abort(), { times: 1 });
+  await page.evaluate(() => { location.hash = '#mission-past'; });
+  await page.getByText('Live mission updates are unavailable. Retrying…').waitFor();
+  await page.locator('#mission-past > details[open]').waitFor();
+  assert.equal(await page.getByRole('button', { name: 'View active missions' }).getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.getByText('This mission could not be found.', { exact: true }).isVisible(), false);
+});
+
 test('temporary workspace refresh failures keep the transcript, diagnostics and mission cards visible', async t => {
   const thread = {
     id: 'release', title: 'Release thread', status: 'blocked',
