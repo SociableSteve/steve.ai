@@ -70,6 +70,7 @@ async function fixture(t, {
   const deploymentResults = new Map();
   const deploymentLookups = new Set();
   let heldLookup;
+  let holdFirstDeployment = false;
   let deploymentEnvironment = 'staging';
   let target = initial;
   const options = {
@@ -357,9 +358,10 @@ async function fixture(t, {
       async deployment() { return { state: 'not-configured' }; },
       get deploymentEnvironment() { return observeDeployment ? deploymentEnvironment : undefined; },
       ...(observeDeployment && {
-        deploymentWaitMs,
-        async lookupDeployment(commit) {
+        get deploymentWaitMs() { return deploymentWaitMs; },
+        async lookupDeployment(commit, { signal } = {}) {
           deploymentLookups.add(commit);
+          if (holdFirstDeployment && deploymentLookups.size === 1) await delay(10_000, undefined, { signal });
           return deploymentResults.get(commit);
         }
       })
@@ -405,6 +407,8 @@ async function fixture(t, {
     passChecks() { checksReleased = true; },
     setCheckLookupUnavailable(unavailable) { checkLookupUnavailable = unavailable; },
     confirmDeployment(commit, state = 'success') { deploymentResults.set(commit, { state }); },
+    setDeploymentWait(ms) { deploymentWaitMs = ms; },
+    holdFirstDeployment() { holdFirstDeployment = true; },
     holdNextLookup() {
       const entered = Promise.withResolvers();
       const release = Promise.withResolvers();
@@ -496,6 +500,19 @@ test('deployment observation proceeds while another delivery is waiting for a Gi
     f.confirmDeployment(merged.mergeCommit);
     await waitFor(f.factory, second, ['delivered'], mission => mission.deployment.state === 'success');
   } finally { held.release(); }
+});
+
+test('a stalled deployment lookup does not consume another deployment deadline', async t => {
+  const f = await fixture(t, { observeDeployment: true, deploymentWaitMs: 3000, reviewPollMs: 30_000 });
+  f.holdFirstDeployment();
+  const first = await submit(f.url);
+  await waitFor(f.factory, first, ['delivered'], mission => f.deploymentLookups.has(mission.mergeCommit));
+  f.setDeploymentWait(500);
+  const second = await submit(f.url);
+  const merged = await waitFor(f.factory, second, ['delivered']);
+  f.confirmDeployment(merged.mergeCommit);
+  await waitFor(f.factory, second, ['delivered'], mission => mission.deployment.state === 'success');
+  assert.equal(f.factory.detail(first).deployment.state, 'pending');
 });
 
 test('a deployment wait expires or ends when the configured environment changes', async t => {

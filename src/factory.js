@@ -374,7 +374,7 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
             until: new Date(Date.now() + (remote.deploymentWaitMs ?? maxRunMs)).toISOString()
           };
           phase(mission, 'delivered', 'Runtime', 'Waiting for GitHub deployment', { commit: mission.mergeCommit, ...mission.deployment });
-          scheduleDeploymentPoll(true);
+          scheduleDeploymentPoll(mission);
           return;
         }
         try {
@@ -1071,10 +1071,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
   let reviewTimer;
   let reviewTask;
   let reviewObserver;
-  let deploymentPollTimer;
-  let deploymentPollRequested = false;
-  let deploymentPollTask;
-  let deploymentPollController;
+  const deploymentWatches = new Map();
   function pendingReviews() {
     return store.pendingGitHubWaits().filter(mission => (mission.reviewWait ?? mission.checkWait) &&
       mission.target?.repository === repository && mission.target?.base === base);
@@ -1218,17 +1215,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       delete waiting.lookupUnavailable;
       record(mission, 'Runtime', 'Waiting for GitHub deployment', { commit: mission.mergeCommit, ...waiting });
     }
-  }
-  async function reconcileDeployments(signal) {
-    const snapshots = pendingDeployments();
-    for (let index = 0; index < snapshots.length && !signal.aborted; index += 3) {
-      const results = await Promise.allSettled(snapshots.slice(index, index + 3).map(mission => reconcileDeployment(mission, signal)));
-      for (const result of results) {
-        if (!signal.aborted && result.status === 'rejected') {
-          console.error(`Could not reconcile a GitHub deployment: ${result.reason.message}`);
-        }
-      }
-    }
+    if (!outcome) return mission;
   }
   function scheduleReviewPoll() {
     if (closing || !remote.lookup || reviewTimer || reviewTask || !pendingReviews().length) return;
@@ -1245,32 +1232,27 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     }, reviewPollMs);
     reviewTimer.unref();
   }
-  function scheduleDeploymentPoll(deploymentStarted = false) {
-    deploymentPollRequested ||= deploymentStarted;
-    if (closing || deploymentPollTask || (deploymentPollTimer && !deploymentStarted)) return;
-    const deployments = pendingDeployments();
-    if (!deployments.length) return;
-    if (deploymentPollTimer) clearTimeout(deploymentPollTimer);
-    const now = Date.now();
-    const deploymentPollMs = Math.max(1, Math.floor((remote.deploymentWaitMs ?? maxRunMs) / 4));
-    const delayMs = deploymentPollRequested ? 0 : deployments.reduce((next, mission) => {
-      const deadline = Date.parse(mission.deployment.until);
-      return Math.min(next, Number.isFinite(deadline) ? Math.max(0, deadline - now) : 0);
-    }, Math.min(reviewPollMs, deploymentPollMs));
-    deploymentPollTimer = setTimeout(() => {
-      deploymentPollTimer = undefined;
-      deploymentPollRequested = false;
-      deploymentPollController = new AbortController();
-      const { signal } = deploymentPollController;
-      deploymentPollTask = reconcileDeployments(signal).catch(error => {
-        if (!signal.aborted) console.error(`Could not reconcile GitHub deployments: ${error.message}`);
-      }).finally(() => {
-        deploymentPollController = undefined;
-        deploymentPollTask = undefined;
-        scheduleDeploymentPoll();
+  function scheduleDeploymentPoll(mission, delayMs = 0) {
+    if (closing || deploymentWatches.has(mission.id)) return;
+    const watch = {};
+    watch.timer = setTimeout(() => {
+      watch.controller = new AbortController();
+      const { signal } = watch.controller;
+      watch.task = reconcileDeployment(mission, signal).then(current => {
+        deploymentWatches.delete(mission.id);
+        if (!current) return;
+        const remainingMs = Date.parse(current.deployment.until) - Date.now();
+        const interval = Math.max(1, Math.floor((remote.deploymentWaitMs ?? maxRunMs) / 4));
+        scheduleDeploymentPoll(current, Math.max(0, Math.min(reviewPollMs, interval, remainingMs)));
+      }, error => {
+        deploymentWatches.delete(mission.id);
+        if (signal.aborted) return;
+        console.error(`Could not reconcile GitHub deployment for ${mission.id}: ${error.message}`);
+        scheduleDeploymentPoll(mission, reviewPollMs);
       });
     }, delayMs);
-    deploymentPollTimer.unref();
+    deploymentWatches.set(mission.id, watch);
+    watch.timer.unref();
   }
   const waitingMissions = new Map();
   let queueTimer;
@@ -1598,7 +1580,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     for (const mission of queuedAtStartup.sort((left, right) => queuedOrder(left) - queuedOrder(right))) start(mission);
   });
   scheduleReviewPoll();
-  scheduleDeploymentPoll(true);
+  for (const mission of pendingDeployments()) scheduleDeploymentPoll(mission);
   let shutdownTask;
   function shutdown() {
     if (shutdownTask) return shutdownTask;
@@ -1606,12 +1588,16 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     const conversationsStopped = conversation.close();
     stopTargetPoll();
     clearTimeout(reviewTimer);
-    clearTimeout(deploymentPollTimer);
     clearTimeout(queueTimer);
     reviewObserver?.abort(stopping);
-    deploymentPollController?.abort(stopping);
+    const deployments = [...deploymentWatches.values()];
+    for (const watch of deployments) {
+      clearTimeout(watch.timer);
+      watch.controller?.abort(stopping);
+    }
     for (const controller of active.values()) controller.abort(stopping);
-    shutdownTask = Promise.allSettled([conversationsStopped, reviewTask, deploymentPollTask, ...runners.values()]).then(() => store.close());
+    shutdownTask = Promise.allSettled([conversationsStopped, reviewTask, ...deployments.map(watch => watch.task),
+      ...runners.values()]).then(() => store.close());
     return shutdownTask;
   }
   return { list, listVisible, listSummaries, detail, history: store.history, archive, submit, resume, cancel, conversation,

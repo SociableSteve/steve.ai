@@ -95,7 +95,7 @@ A mission waiting for GitHub checks releases its active slot after recording its
 
 Once required checks pass, a mission waiting on GitHub review releases its active run and keeps the published candidate and approval evidence. The runtime polls the PR after a restart and resumes GitHub verification when the review state changes or CI fails. Changed candidates or bases still require fresh verification.
 
-After GitHub confirms the merge, the mission releases its slot and stores the merge commit, deployment environment and observation deadline. The runtime observes that deployment separately and continues after a restart. A deployment timeout or a change to the configured GitHub target or environment records an unconfirmed deployment outcome.
+After GitHub confirms the merge, the mission releases its slot and stores the merge commit, deployment environment and observation deadline. Each deployment is observed independently of other deployments and GitHub review polling. Observation continues after a restart. A deployment timeout or a change to the configured GitHub target or environment records an unconfirmed deployment outcome.
 
 A credential challenge on a read of the configured GitHub repository can retry once with the same credentials before recording a blocker. If GitHub authentication prevented publication, a manual resume can continue with the existing unpublished candidate after a successful target fetch. The runtime reuses approval and independent QA only when the workspace, candidate, brief and target match that evidence, then applies the normal publication gates.
 
