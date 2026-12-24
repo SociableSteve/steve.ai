@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { accumulateAgentTotals, accumulateModelTotals, estimateModelCost, modelPrices } from './models.js';
 
-const quietEvents = new Set(['Model response', 'Reported delivery outcome', 'Recorded product guidance']);
+const quietEvents = new Set(['Model response', 'Reported delivery outcome', 'Recorded product guidance', 'GitHub check progress changed']);
 
 export function isActivity(message) { return !quietEvents.has(message); }
 

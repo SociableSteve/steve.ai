@@ -20,9 +20,12 @@ async function waitFor(factory, id, statuses) {
 }
 
 function providerThrottle(cooldownMs) {
+  const elapsed = cooldownMs < 0;
+  const receivedAt = Date.now() - (elapsed ? 2000 : 0);
   return Object.assign(new Error('Model API returned HTTP 429'), { failure: {
     kind: 'transient', code: 'rate_limit_exceeded', httpStatus: 429, retryDeferred: true,
-    rateLimitRetryAt: new Date(Date.now() + cooldownMs).toISOString()
+    receivedAt: new Date(receivedAt).toISOString(),
+    rateLimitRetryAt: new Date(receivedAt + Math.abs(cooldownMs)).toISOString()
   } });
 }
 
@@ -32,7 +35,7 @@ async function fixture(t, {
   recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [],
   qaFollowUpModel, maxModelCalls, maxRunMs, maxConcurrentMissions, slowBriefing = false, lostMergeResponse = false,
   loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
-  repositoryGuidance, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false, needsTargetProtection = false
+  repositoryGuidance, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false, checkProgressUpdates, needsTargetProtection = false
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
@@ -286,8 +289,11 @@ async function fixture(t, {
         publishedCandidate = { branch, candidate };
         return { number: 1, url: 'https://github.com/owner/test/pull/1', branch };
       },
-      async waitForChecks(number, branch, candidate, { signal, deferReview }) {
+      async waitForChecks(number, branch, candidate, { signal, deferReview, onCheckProgress }) {
         calls.push('CI');
+        for (const pending of checkProgressUpdates ?? []) {
+          onCheckProgress({ pendingCount: pending.length, pending });
+        }
         if (failingReviewChecks) {
           throw Object.assign(new Error('CI failed while review was pending'), { failure: { kind: 'github-ci-failed' } });
         }
@@ -685,6 +691,22 @@ test('a lost merge response is reconciled automatically from GitHub without repe
   assert.equal(mission.mergeCommit, mission.candidate);
   assert.ok(mission.events.some(event => event.message === 'Reconciled the merge with GitHub'));
   assert.equal(calls.filter(role => role === 'Merge').length, 1);
+});
+
+test('check progress persists complete distinct sets while the mission summary stays compact', async t => {
+  const first = ['a', 'b', 'c', 'd'];
+  const second = ['a', 'b', 'c', 'e'];
+  const { factory, url } = await fixture(t, { pendingChecks: true, checkProgressUpdates: [first, first, second] });
+  const id = await submit(url);
+  await waitFor(factory, id, ['ci']);
+  const [summary] = await (await fetch(`${url}/api/missions`)).json();
+  assert.deepEqual(summary.checkProgress, { pendingCount: 4, pending: ['a', 'b', 'c'] });
+  const details = await (await fetch(`${url}/api/missions/${id}/details`)).json();
+  const events = details.events.filter(event => event.message === 'GitHub check progress changed');
+  assert.deepEqual(events.map(event => event.evidence.pending), [first, second]);
+  assert.ok(events.every(event => event.evidence.candidate === factory.detail(id).candidate));
+  assert.equal(factory.cancel(id), id);
+  await waitFor(factory, id, ['cancelled']);
 });
 
 test('cancel stops an outstanding CI wait before the mission can merge', async t => {
@@ -1135,6 +1157,19 @@ test('cooldown recovery preserves model-call limits and does not retry endlessly
   assert.equal(blocked.providerCooldowns, 2);
   assert.equal(blocked.providerRetryAt, undefined);
   assert.deepEqual(limited.calls, ['Product Owner', 'Product Owner', 'Product Owner']);
+});
+
+test('an elapsed provider rate limit immediately returns an eligible mission to the queue', async t => {
+  const { factory, url, calls } = await fixture(t, { throttledBriefings: 1, cooldownMs: -1000 });
+  const id = await submit(url, 'Please verify the answer after throttling.');
+  const delivered = await waitFor(factory, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(delivered.providerCooldowns, 1);
+  const scheduled = delivered.events.find(event => event.message === 'Waiting for the provider rate limit to reset');
+  const resumed = delivered.events.find(event => event.message === 'Resuming after the provider rate limit reset');
+  assert.ok(Date.parse(scheduled.evidence.retryAt) < Date.parse(scheduled.at));
+  assert.ok(Date.parse(resumed.at) >= Date.parse(scheduled.at));
+  assert.equal(calls.filter(role => role === 'Engineering').length, 1);
 });
 
 test('a restarted cooldown retains the active-time budget and excludes time spent waiting', async t => {

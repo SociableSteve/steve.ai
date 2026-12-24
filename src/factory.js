@@ -102,6 +102,9 @@ An API policy or unclassified rejection always requires review and is never a re
     };
     projected.deploymentState = mission.deployment?.state;
     projected.targetCheckBlocked = mission.targetCheckBlocked;
+    if (mission.status === 'ci' && mission.checkProgress?.candidate === mission.candidate) {
+      projected.checkProgress = mission.checkProgress;
+    }
     projected.merged = Boolean(mission.mergeCommit);
     return projected;
   };
@@ -191,11 +194,13 @@ An API policy or unclassified rejection always requires review and is never a re
     }
     function parkForProvider(failure) {
       const retryAt = Date.parse(failure?.rateLimitRetryAt);
+      const receivedAt = Date.parse(failure?.receivedAt);
+      const providerDelay = retryAt - receivedAt;
       const remainingMs = Math.floor(deadline - performance.now());
       const delays = mission.providerCooldowns ?? 0;
       if (!signal.aborted && !terminalDecision && failure?.kind === 'transient' && failure.httpStatus === 429 &&
-          failure.code === 'rate_limit_exceeded' && !requiresReview(failure) &&
-          Number.isFinite(retryAt) && retryAt > Date.now() && retryAt <= Date.now() + 60 * 60_000 &&
+          failure.code === 'rate_limit_exceeded' && failure.retryDeferred && !requiresReview(failure) &&
+          receivedAt <= Date.now() && providerDelay > 0 && providerDelay <= 60 * 60_000 &&
           delays < providerCooldownLimit && remainingMs > 0 &&
           (maxModelCalls === undefined || resources.modelCalls < maxModelCalls)) {
         mission.providerCooldowns = delays + 1;
@@ -891,6 +896,12 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         try {
           checks = await remote.waitForChecks(mission.pr.number, mission.branch, mission.candidate, {
             signal, assuranceKey, deferReview: Boolean(remote.lookup),
+            onCheckProgress(progress) {
+              const checkProgress = { ...progress, candidate: mission.candidate };
+              if (mission.checkProgress && digest(mission.checkProgress) === digest(checkProgress)) return;
+              mission.checkProgress = checkProgress;
+              record(mission, 'Runtime', 'GitHub check progress changed', checkProgress);
+            },
             targetAdvanced: () => mission.targetAdvance?.state === 'pending',
             onReviewWait: () => record(mission, 'Runtime', 'Waiting for a required GitHub review', { url: mission.pr.url })
           });
