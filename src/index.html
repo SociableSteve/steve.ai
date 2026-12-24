@@ -283,7 +283,6 @@
 <script>
   const missions = document.querySelector('#missions');
   const error = document.querySelector('#error');
-  const missionWorkspace = document.querySelector('#mission-workspace');
   const archiveToggle = document.querySelector('#archive-toggle');
   const workspaceStatus = document.querySelector('#workspace-status');
   const missionRefreshStatus = document.querySelector('#mission-refresh-status');
@@ -731,6 +730,9 @@
       progress = 'Waiting for ' + pending.join(', ') + (remaining > 0 ? ` (+${remaining} more)` : '');
     }
     else if (mission.status === 'awaiting-checks') progress = 'Waiting for GitHub checks';
+    else if (deploymentState === 'pending' && mission.currentActivity === 'GitHub deployment status unavailable') {
+      progress = 'GitHub deployment status is unavailable. The factory will retry.';
+    }
     view.progress.textContent = progress;
     view.progress.hidden = !progress;
     const blocker = mission.blocker?.reason ?? mission.blocker?.failure?.message;
@@ -745,7 +747,7 @@
     view.issues.textContent = 'Outstanding issues: ' + (openIssue ? issue : 'None reported');
     view.issues.hidden = !openIssue || mission.status === 'clarification';
     const ciFailure = mission.blocker?.failure;
-    renderFailedChecks(view.failedChecks, mission.status === 'blocked' && ciFailure?.kind === 'github-ci-failed'
+    renderFailedChecks(view.failedChecks, mission.status === 'blocked' && ['github-ci-failed', 'github-actions-billing'].includes(ciFailure?.kind)
       ? ciFailure.checks : undefined);
     const outcomeEvent = events.findLast(event => event.message === 'Reported delivery outcome');
     const deliveryEvent = events.findLast(event => event.message === 'Delivery merged. Deployment outcome recorded separately.');
@@ -1020,17 +1022,38 @@
     state.reverse().forEach(mission => render(mission));
     applyMissionFilters();
   }
-  async function poll() {
-    try {
-      if (!missionWorkspace?.hidden) await refresh();
-    } catch (failure) {
-      console.error('Could not display refreshed missions', failure);
-      setRefreshStatus(missionRefreshStatus, 'Live mission updates are unavailable. Retrying…');
-    } finally {
-      setTimeout(poll, 1500);
+  function pollVisibleWorkspace(workspace, refreshWorkspace, status, failureMessage) {
+    const visible = () => !document.hidden && !workspace.hidden;
+    let timer;
+    let refreshing = false;
+    let refreshOnReturn = false;
+    function schedule() {
+      clearTimeout(timer);
+      if (visible() && !refreshing) timer = setTimeout(poll, 1500);
     }
+    async function poll() {
+      if (!visible() || refreshing) return;
+      refreshing = true;
+      refreshOnReturn = false;
+      try { await refreshWorkspace(); }
+      catch (failure) {
+        console.error(failureMessage, failure);
+        setRefreshStatus(status, failureMessage);
+      } finally {
+        refreshing = false;
+        if (refreshOnReturn && visible()) void poll();
+        else schedule();
+      }
+    }
+    document.addEventListener('visibilitychange', () => {
+      clearTimeout(timer);
+      if (!visible()) return;
+      if (refreshing) refreshOnReturn = true;
+      else void poll();
+    });
+    window.addEventListener('hashchange', schedule);
+    schedule();
   }
-  poll();
 </script>
 <script src="/conversation-ui.js" defer></script>
 </html>
