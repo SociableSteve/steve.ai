@@ -164,8 +164,8 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
       scheduleProviderRetry(conversation);
       continue;
     }
-    const requestUnconfirmed = !conversation.cancelRequested && conversation.activeReplyAttemptId &&
-      providerOutcomeUnconfirmed(conversation.id, conversation.activeReplyAttemptId);
+    const requestUnconfirmed = !conversation.cancelRequested && (!conversation.safeReplyRecovery &&
+      (!conversation.activeReplyAttemptId || providerOutcomeUnconfirmed(conversation.id, conversation.activeReplyAttemptId)));
     const blocked = reviewRequired(conversation.error?.failure) || requestUnconfirmed;
     const source = conversation.messages.at(-1);
     const shouldRecover = conversation.status === 'working' && !blocked && !conversation.cancelRequested &&
@@ -174,12 +174,17 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
       conversation.status = blocked ? 'blocked' : 'interrupted';
       conversation.error ??= { message: requestUnconfirmed ?
         unconfirmedReply :
-        conversation.cancelRequested ? stoppedReply : 'The factory restarted before the Product Owner replied.' };
+        conversation.cancelRequested ? stoppedReply : 'The factory restarted before the Product Owner replied.',
+        ...(requestUnconfirmed?.evidence && { failure: diagnostics({
+          kind: 'model-transport', ...requestUnconfirmed.evidence
+        }, requestUnconfirmed.at) }) };
       delete conversation.providerRetryAt;
       delete conversation.cancelRequested;
     }
     const replyAttemptId = conversation.activeReplyAttemptId;
     delete conversation.activeReplyAttemptId;
+    if (shouldRecover) conversation.safeReplyRecovery = true;
+    else delete conversation.safeReplyRecovery;
     if (replyAttemptId) {
       const saved = saveReplyEvent(conversation, {
         at: new Date().toISOString(), role: 'Runtime', message: 'Product Owner reply interrupted',
@@ -402,8 +407,10 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       const observed = turnEvents.findLast(event => event.evidence?.kind === error.failure?.kind &&
         event.evidence?.requestId === error.failure?.requestId);
       const storedFailure = conversation.error?.failure;
+      const interruption = requestPending && turnEvents.findLast(event => event.message === 'Model request interrupted');
       const failure = reviewRequired(error.failure) || (!storedFailure && error.failure)
-        ? diagnostics(error.failure, observed?.at ?? storedFailure?.receivedAt) : storedFailure;
+        ? diagnostics(error.failure, observed?.at ?? storedFailure?.receivedAt) : storedFailure ??
+          (interruption && diagnostics({ ...interruption.evidence, kind: 'model-transport' }, interruption.at) || undefined);
       const requiresReview = reviewRequired(failure);
       const cancelled = conversation.cancelRequested === true;
       const requestUnconfirmed = !cancelled && !requiresReview && requestPending;
@@ -426,6 +433,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         });
         return;
       }
+      if (closed && !blocked && !cancelled) conversation.safeReplyRecovery = true;
       const interrupted = !blocked && (closed || cancelled);
       if (closed && interrupted && !cancelled && conversation.providerRetryBudget) {
         conversation.providerRetryBudget = { ...conversation.providerRetryBudget, calls, remainingMs: Math.max(0, remainingMs) };
@@ -520,6 +528,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     conversation.status = 'working';
     conversation.updatedAt = new Date().toISOString();
     conversation.activeReplyAttemptId = randomUUID();
+    delete conversation.safeReplyRecovery;
     delete conversation.error;
     delete conversation.providerRetryAt;
     store.saveConversation(conversation);

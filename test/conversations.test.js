@@ -634,7 +634,10 @@ test('an incomplete outcome journal leaves the active attempt intact and the tra
   const saved = { id, activeReplyAttemptId, status: 'working', messages: [message] };
   store.saveConversation(saved);
   const journalPath = join(data, `conversation-outcome-${id}.json`);
-  const incomplete = JSON.stringify({ event: { replyAttemptId: activeReplyAttemptId } });
+  const incomplete = JSON.stringify({
+    status: 'failed', event: { replyAttemptId: activeReplyAttemptId, message: 'Product Owner reply failed',
+      at: new Date().toISOString(), evidence: { message: 'Could not record reply' } }, deferredTurnEvents: [null]
+  });
   await writeFile(journalPath, incomplete, { mode: 0o600 });
   const owner = conversations({ store, repository: 'example/workspace', base: 'main',
     recoverOnStartup: true, listMissions: () => [] });
@@ -668,7 +671,7 @@ test('only a decoded response failure or confirmed pre-connection failure closes
     store.appendConversationEvents('conversation', [
       { replyAttemptId, message: 'Model request started' }, { replyAttemptId, message, evidence }
     ]);
-    assert.equal(store.providerReplyPending('conversation', replyAttemptId), pending, JSON.stringify(evidence));
+    assert.equal(Boolean(store.providerReplyPending('conversation', replyAttemptId)), pending, JSON.stringify(evidence));
   }
 });
 
@@ -1357,6 +1360,32 @@ test('a safely interrupted PO reply resumes once without duplicating the user me
   assert.deepEqual(factory.list(), []);
 });
 
+test('startup holds a legacy or started reply and preserves its request ID in diagnostics and export', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-unconfirmed-startup-'));
+  t.after(() => rm(data, { recursive: true, force: true }));
+  const store = missionStore(data);
+  t.after(() => store.close());
+  const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  const legacy = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54e';
+  const replyAttemptId = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54f';
+  const clientRequestId = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc550';
+  const messages = [{ id: 'source', role: 'Human', text: 'Check the report.' }];
+  store.saveConversation({ id, status: 'working', messages, activeReplyAttemptId: replyAttemptId });
+  store.saveConversation({ id: legacy, status: 'working', messages });
+  store.appendConversationEvent(id, { at: new Date().toISOString(), role: 'Product Owner',
+    message: 'Model request started', replyAttemptId, evidence: { clientRequestId } });
+  let calls = 0;
+  const owner = conversations({ store, repository: 'example/workspace', base: 'main', recoverOnStartup: true,
+    listMissions: () => [], agent() { calls++; throw new Error('Unexpected replay'); } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 0);
+  assert.equal(owner.get(legacy).status, 'blocked');
+  assert.equal(owner.get(id).status, 'blocked');
+  assert.equal(owner.get(id).error.failure.clientRequestId, clientRequestId);
+  assert.equal([...owner.log(id).events][0].evidence.clientRequestId, clientRequestId);
+  await owner.close();
+});
+
 test('shutdown keeps an unconfirmed provider outcome blocked after restart', async t => {
   let calls = 0;
   const entered = Promise.withResolvers();
@@ -1366,7 +1395,7 @@ test('shutdown keeps an unconfirmed provider outcome blocked after restart', asy
     entered.resolve();
     try { await delay(10_000, null, { signal, ref: false }); }
     catch (error) {
-      record('Model request interrupted', { kind: 'cancelled', stage: 'response-body' });
+      record('Model request interrupted', { kind: 'cancelled', stage: 'response-body', clientRequestId: 'fixture-client-id' });
       throw error;
     }
   });
@@ -1378,6 +1407,7 @@ test('shutdown keeps an unconfirmed provider outcome blocked after restart', asy
   assert.equal(blocked.status, 'blocked');
   assert.match(blocked.error.message, /provider request outcome was not saved/);
   assert.equal(calls, 1);
+  assert.equal(blocked.error.failure.clientRequestId, 'fixture-client-id');
   assert.throws(() => reopened.conversation.retry(thread.id), /requires review/);
   assert.deepEqual([...reopened.conversation.log(thread.id).events].map(event => event.message),
     ['Model request started', 'Model request interrupted', 'Product Owner reply failed']);
