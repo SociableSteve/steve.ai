@@ -8,6 +8,8 @@ Use Node.js 26 or newer on Linux, with Git, GitHub CLI and Bubblewrap (`bwrap`).
 
 Pick a GitHub repository with an existing PR workflow and squash merges enabled. Give the runtime identity permission to clone, push mission branches, open PRs and merge through the repository's usual protections. Authenticate `gh` with that identity. Use a repository identity subject to the rules you want enforced, including checks and reviews.
 
+When `GH_TOKEN` or `GITHUB_TOKEN` is configured, the runtime passes it to Git through a process environment setting scoped to the configured GitHub repository. Without a token environment variable, Git uses the authenticated GitHub CLI credential helper.
+
 ```sh
 export FACTORY_REPOSITORY=owner/test-repo
 export FACTORY_CHECKS=test
