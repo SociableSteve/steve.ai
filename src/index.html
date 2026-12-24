@@ -1015,6 +1015,7 @@
     const isCurrent = () => version === refreshVersion && (!link || location.hash === link.hash);
     let archived = showingArchived;
     let result;
+    let retryLink = false;
     try {
       result = await fetchMissions(archived);
       if (!isCurrent()) return;
@@ -1024,13 +1025,19 @@
         if (other.some(mission => mission.id === link.id)) {
           archived = !archived;
           result = other;
+        } else if (archived) {
+          // The mission may have moved from active to archived between reads.
+          result = await fetchMissions(true);
+          if (!isCurrent()) return;
         }
       }
     } catch {
-      if (isCurrent()) setRefreshStatus(missionRefreshStatus, 'Live mission updates are unavailable. Retrying…');
-      return false;
+      if (!isCurrent()) return;
+      setRefreshStatus(missionRefreshStatus, 'Live mission updates are unavailable. Retrying…');
+      if (!result) return false;
+      retryLink = true;
     }
-    setRefreshStatus(missionRefreshStatus, '');
+    if (!retryLink) setRefreshStatus(missionRefreshStatus, '');
     setArchiveView(archived);
     const state = result.filter(mission => (mission.archived === true) === archived);
     const visible = new Set(state.map(mission => mission.id));
@@ -1042,7 +1049,7 @@
     }
     state.reverse().forEach(mission => render(mission));
     applyMissionFilters();
-    if (link) {
+    if (link && !retryLink) {
       linkedMission = undefined;
       const view = articles.get(link.id);
       if (view) {

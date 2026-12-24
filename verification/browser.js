@@ -365,9 +365,12 @@ test('a missing mission link preserves the current list and a temporary outage r
   assert.equal(await page.getByRole('heading', { name: 'Current delivery' }).isVisible(), true);
   assert.equal(await page.getByRole('button', { name: 'View archived missions' }).getAttribute('aria-pressed'), 'false');
 
-  await page.route('**/api/missions', route => route.abort(), { times: 1 });
+  const failArchive = route => route.abort();
+  await page.route('**/api/missions?archived=true', failArchive);
   await page.evaluate(() => { location.hash = '#mission-past'; });
   await page.getByText('Live mission updates are unavailable. Retrying…').waitFor();
+  assert.equal(await page.getByRole('heading', { name: 'Current delivery' }).isVisible(), true);
+  await page.unroute('**/api/missions?archived=true', failArchive);
   await page.locator('#mission-past > details[open]').waitFor();
   assert.equal(await page.getByRole('button', { name: 'View active missions' }).getAttribute('aria-pressed'), 'true');
   assert.equal(await page.getByText('This mission could not be found.', { exact: true }).isVisible(), false);
