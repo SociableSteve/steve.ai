@@ -169,6 +169,7 @@
   .thread-composer { border-top: 1px solid var(--line); padding: .9rem 1.2rem 1rem; }
   .thread-composer textarea { min-height: 4.5rem; margin-top: .25rem; }
   .thread-state { color: var(--muted); font-size: .84rem; margin-top: .75rem; }
+  .composer-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
   #conversation-error:empty { display: none; }
   .conversation-sidebar .empty { padding: .6rem; font-size: .85rem; margin-top: .35rem; }
   @media (max-width: 48rem) {
@@ -237,7 +238,10 @@
         <textarea id="conversation-input" rows="2" maxlength="20000" required placeholder="Ask a question or describe an outcome…"></textarea>
         <div class="composer-footer">
           <span class="hint">Ctrl or ⌘ + Enter to send</span>
-          <button id="conversation-send" class="primary" type="submit">Send message</button>
+          <div class="composer-actions">
+            <button id="stop-conversation-reply" type="button" hidden>Stop reply</button>
+            <button id="conversation-send" class="primary" type="submit">Send message</button>
+          </div>
         </div>
       </form>
     </section>

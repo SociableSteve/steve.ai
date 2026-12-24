@@ -505,6 +505,50 @@ test('retrying a recoverable reply keeps a single copy of the user message', asy
   assert.equal(delta.messages[0].text, 'Recovered reply.');
 });
 
+test('stopping a Product Owner reply survives restart and allows an explicit retry', async t => {
+  let calls = 0;
+  const f = await fixture(t, async (_role, _instructions, _input, { signal }) => {
+    if (++calls === 1) await delay(10_000, undefined, { signal, ref: false });
+    return { action: 'reply', text: 'The restarted reply is ready.' };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'Check the current plan.');
+  await until(() => f.detail(thread.id), item => item.status === 'working' && calls === 1);
+  assert.deepEqual(await f.post(`/api/conversations/${thread.id}/cancel`, {}), { id: thread.id });
+  const cancelled = await until(() => f.detail(thread.id), item => item.status === 'interrupted');
+  assert.equal(cancelled.messages.length, 1);
+  assert.match(cancelled.error.message, /was stopped/);
+  const restarted = await f.restart();
+  assert.equal(restarted.conversation.get(thread.id).status, 'interrupted');
+  restarted.conversation.retry(thread.id);
+  const complete = await until(() => restarted.conversation.get(thread.id), item => item.status === 'ready');
+  assert.equal(complete.messages.length, 2);
+  assert.equal(complete.messages[1].text, 'The restarted reply is ready.');
+  assert.equal(calls, 2);
+});
+
+test('a provider rejection observed as a reply is stopped still requires review', async t => {
+  const entered = Promise.withResolvers();
+  const f = await fixture(t, async (_role, _instructions, _input, { record, signal }) => {
+    await new Promise(resolve => {
+      signal.addEventListener('abort', resolve, { once: true });
+      entered.resolve();
+    });
+    const failure = { kind: 'provider-policy', requestId: 'req_stopped_policy' };
+    record('Model request rejected', failure);
+    throw Object.assign(new Error('The provider requires review'), { failure });
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'Review current product plans.');
+  await entered.promise;
+  await f.post(`/api/conversations/${thread.id}/cancel`, {});
+  const stopped = await until(() => f.detail(thread.id), item => item.status !== 'working');
+  assert.equal(stopped.status, 'blocked');
+  assert.equal(stopped.error.failure.requestId, 'req_stopped_policy');
+  const reopened = await f.restart();
+  assert.throws(() => reopened.conversation.retry(thread.id), /requires review/);
+});
+
 test('a provider rejection received during shutdown remains blocked after restart', async t => {
   let calls = 0;
   let entered;

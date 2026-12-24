@@ -22,6 +22,7 @@
   const form = byId('conversation-form');
   const input = byId('conversation-input');
   const sendButton = byId('conversation-send');
+  const stopButton = byId('stop-conversation-reply');
   const drafts = new Map();
   let selectedId;
   let selected = null;
@@ -31,6 +32,7 @@
   let listKey;
   let loadVersion = 0;
   let busy = false;
+  const stopping = new Set();
 
   const conversationHash = id => `#conversation/${encodeURIComponent(id)}`;
   const draftKey = id => `steve.conversation.draft/${encodeURIComponent(id ?? '')}`;
@@ -61,6 +63,8 @@
 
   function updateControls() {
     const blocked = selected?.status === 'blocked';
+    stopButton.hidden = selected?.status !== 'working';
+    stopButton.disabled = stopping.has(selectedId) || selected?.cancelRequested === true;
     input.disabled = blocked;
     sendButton.disabled = busy || blocked || Boolean(selectedId && !selected) || selected?.status === 'working';
   }
@@ -128,7 +132,8 @@
     renameButton.hidden = !thread || !renameForm.hidden;
     target.hidden = !thread?.target?.repository;
     target.textContent = thread?.target ? `${thread.target.repository} · ${thread.target.base}` : '';
-    status.textContent = thread?.status === 'working' ? 'Product Owner is working…' : '';
+    status.textContent = thread?.status === 'working' ?
+      (thread.cancelRequested ? 'Stopping the reply…' : 'Product Owner is working…') : '';
     empty.hidden = Boolean(thread?.messages.length);
     renderError(thread?.error?.message, thread?.error?.failure,
       ['failed', 'interrupted'].includes(thread?.status));
@@ -294,6 +299,22 @@
     } catch (error) {
       if (id === selectedId) renameError.textContent = error.message;
     } finally { renameSave.disabled = false; }
+  });
+
+  stopButton.addEventListener('click', async () => {
+    const id = selectedId;
+    if (!id || stopButton.disabled) return;
+    stopping.add(id);
+    updateControls();
+    try {
+      await api(`/api/conversations/${encodeURIComponent(id)}/cancel`, {});
+      if (id === selectedId) await load();
+    } catch (error) {
+      if (id === selectedId) renderError(error.message);
+    } finally {
+      stopping.delete(id);
+      updateControls();
+    }
   });
 
   form.addEventListener('submit', async event => {
