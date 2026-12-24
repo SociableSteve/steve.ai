@@ -8,12 +8,12 @@ import { isActivity, missionStore } from './mission-store.js';
 import { conversations, validBrief } from './conversations.js';
 import { defaultModel } from './models.js';
 import { engineeringDefaults, publicationGuidance, repositoryGuidance, repositoryGuidanceInstructions } from './repository-guidance.js';
+import { providerCooldownLimit, providerRetryTime } from './provider-retry.js';
 
 const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const nonempty = (value) => typeof value === 'string' && value.trim().length > 0;
 const strings = (value) => Array.isArray(value) && value.every(nonempty);
 const failedAssessmentLimit = 3;
-const providerCooldownLimit = 2;
 const assessmentEvents = new Set(['Independent assessment failed to complete',
   'Independent assessment recorded', 'Independent QA reported material verification gaps']);
 const recordedProductDecisions = mission => mission.events.filter(event => event.role === 'Human' &&
@@ -202,18 +202,14 @@ An API policy or unclassified rejection always requires review and is never a re
       resources.modelCalls++;
     }
     function parkForProvider(failure) {
-      const retryAt = Date.parse(failure?.rateLimitRetryAt);
-      const receivedAt = Date.parse(failure?.receivedAt);
-      const providerDelay = retryAt - receivedAt;
+      const retryAt = providerRetryTime(failure);
       const remainingMs = Math.floor(deadline - performance.now());
       const delays = mission.providerCooldowns ?? 0;
-      if (!signal.aborted && !terminalDecision && failure?.kind === 'transient' && failure.httpStatus === 429 &&
-          failure.code === 'rate_limit_exceeded' && failure.retryDeferred && !requiresReview(failure) &&
-          receivedAt <= Date.now() && providerDelay > 0 && providerDelay <= 60 * 60_000 &&
+      if (!signal.aborted && !terminalDecision && retryAt !== undefined &&
           delays < providerCooldownLimit && remainingMs > 0 &&
           (maxModelCalls === undefined || resources.modelCalls < maxModelCalls)) {
         mission.providerCooldowns = delays + 1;
-        mission.providerRetryAt = failure.rateLimitRetryAt;
+        mission.providerRetryAt = new Date(retryAt).toISOString();
         mission.providerRetryBudget = { remainingMs, modelCalls: resources.modelCalls, failedAssessments: [...resources.failedAssessments] };
         mission.resumeRequested = Boolean(mission.plan);
         mission.queueOrder = queueOrder = Math.max(Date.now(), queueOrder + 1);

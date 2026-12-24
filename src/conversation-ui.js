@@ -88,10 +88,11 @@
 
   function updateControls() {
     const blocked = selected?.status === 'blocked';
-    stopButton.hidden = selected?.status !== 'working';
+    const pending = ['working', 'waiting-provider'].includes(selected?.status);
+    stopButton.hidden = !pending;
     stopButton.disabled = stopping.has(selectedId) || selected?.cancelRequested === true;
     input.disabled = blocked;
-    sendButton.disabled = busy || blocked || Boolean(selectedId && !selected) || selected?.status === 'working';
+    sendButton.disabled = busy || blocked || Boolean(selectedId && !selected) || pending;
   }
 
   function renderError(message, failure, canRetry = false) {
@@ -225,7 +226,8 @@
     target.textContent = thread?.target ? `${thread.target.repository} · ${thread.target.base}` : '';
     renderLogLink(thread ?? undefined);
     status.textContent = thread?.status === 'working' ?
-      (thread.cancelRequested ? 'Stopping the reply…' : 'Product Owner is working…') : '';
+      (thread.cancelRequested ? 'Stopping the reply…' : 'Product Owner is working…') :
+      thread?.status === 'waiting-provider' ? `Provider rate limit. Will retry at ${new Date(thread.providerRetryAt).toLocaleTimeString()}.` : '';
     empty.hidden = Boolean(thread?.messages.length);
     renderConversationError(thread);
     updateControls();
@@ -301,6 +303,7 @@
       link.href = conversationHash(thread.id);
       if (thread.id === selectedId) link.setAttribute('aria-current', 'page');
       if (thread.status === 'working') add(link, 'small', 'Product Owner is working');
+      else if (thread.status === 'waiting-provider') add(link, 'small', 'Waiting for the provider');
       else if (['failed', 'interrupted', 'blocked'].includes(thread.status)) add(link, 'small', 'Needs attention');
       if (link.getAttribute('href') === focusedHref) link.focus({ preventScroll: true });
     }

@@ -400,7 +400,7 @@ test('delayed safe journaling leaves the reply retryable when startup recovery i
   assert.deepEqual(store.unresolvedReplies(), []);
 });
 
-async function fixture(t, agent, setupRemote) {
+async function fixture(t, agent, setupRemote, limits = {}) {
   const root = await mkdtemp(join(tmpdir(), 'steve-conversation-'));
   const seed = join(root, 'seed');
   const data = join(root, 'factory');
@@ -415,7 +415,7 @@ async function fixture(t, agent, setupRemote) {
   await setupRemote?.(remote, seed, git);
   const options = {
     data, repository: 'example/workspace', base: 'main', maxRunMs: 5000, agent,
-    remote
+    remote, ...limits
   };
   let factory = createFactory(options);
   const server = web(factory, { conversationLogToken: logToken }).listen(0, '127.0.0.1');
@@ -2160,6 +2160,367 @@ test('retrying a recoverable reply keeps a single copy of the user message', asy
   assert.equal(failure.replyAttemptId, firstAttempt.replyAttemptId);
   assert.notEqual(failure.replyAttemptId, retry.replyAttemptId);
   assert.ok(log.events.every(event => event.sourceMessageId === answered.messages[0].id));
+});
+
+function replyRateLimit(delayMs) {
+  const receivedAt = Date.now() - (delayMs < 0 ? 1000 : 0);
+  return Object.assign(new Error('Model API returned HTTP 429'), { failure: {
+    kind: 'transient', httpStatus: 429, code: 'rate_limit_exceeded', retryDeferred: true,
+    receivedAt: new Date(receivedAt).toISOString(), rateLimitRetryAt: new Date(receivedAt + Math.abs(delayMs)).toISOString()
+  } });
+}
+
+test('a rate-limited Product Owner reply resumes across restart without duplicating the message', async t => {
+  let calls = 0;
+  const f = await fixture(t, async (_role, _instructions, input, { beforeModel }) => {
+    beforeModel();
+    if (input.messages.at(-1).text === 'Check the report.' && ++calls === 1) throw replyRateLimit(350);
+    return { action: 'reply', text: 'The reply is ready.' };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'Check the report.');
+  const waiting = await until(() => f.detail(thread.id), item => item.status === 'waiting-provider');
+  assert.ok(Date.parse(waiting.providerRetryAt) > Date.now());
+  assert.equal(waiting.providerRetryBudget, undefined);
+  assert.equal(waiting.messages.length, 1);
+  const other = await f.create();
+  await f.send(other.id, 'Check the roadmap.');
+  await until(() => f.detail(other.id), item => item.status === 'ready');
+  const reopened = await f.restart();
+  const complete = await until(() => reopened.conversation.get(thread.id), item => item.status === 'ready');
+  assert.equal(calls, 2);
+  assert.equal(complete.messages.length, 2);
+  assert.equal(complete.messages[0].id, waiting.messages[0].id);
+  assert.equal(complete.providerRetryAt, undefined);
+  const log = [...reopened.conversation.log(thread.id).events];
+  assert.ok(log.some(event => event.message === 'Product Owner reply waiting for the provider rate limit'));
+});
+
+test('a rate limit received during shutdown stays parked across restart', async t => {
+  let calls = 0;
+  const entered = Promise.withResolvers();
+  const f = await fixture(t, async (_role, _instructions, _input, { signal, beforeModel }) => {
+    beforeModel();
+    if (++calls === 1) {
+      entered.resolve();
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      throw replyRateLimit(400);
+    }
+    return { action: 'reply', text: 'The reply is ready.' };
+  });
+  const { id } = await f.create();
+  await f.send(id, 'Check the report.');
+  await entered.promise;
+  const reopened = await f.restart();
+  assert.equal(reopened.conversation.get(id).status, 'waiting-provider');
+  assert.equal(calls, 1);
+  await until(() => reopened.conversation.get(id), item => item.status === 'ready');
+  assert.equal(calls, 2);
+});
+
+test('a recorded 429 already has a durable cooldown before the live reply catches the error', async t => {
+  const saved = Promise.withResolvers();
+  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel, requestStarted, record, signal }) => {
+    beforeModel();
+    requestStarted({ clientRequestId: 'cooldown-request' });
+    const error = replyRateLimit(2000);
+    record('Model request rejected', error.failure);
+    saved.resolve(error.failure.rateLimitRetryAt);
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    throw error;
+  });
+  const { id } = await f.create();
+  await f.send(id, 'Check the report.');
+  const retryAt = await saved.promise;
+  f.factory.conversation.rename(id, 'Report lookup');
+  const store = missionStore(f.data);
+  try {
+    const persisted = store.readConversation(id);
+    assert.equal(persisted.status, 'waiting-provider');
+    assert.equal(persisted.providerRetryAt, retryAt);
+    assert.equal(persisted.activeReplyAttemptId, undefined);
+    assert.equal(persisted.title, 'Report lookup');
+    assert.equal(persisted.providerRetryBudget.calls, 1);
+    assert.equal(persisted.providerRetryBudget.cooldowns, 1);
+    assert.ok(persisted.providerRetryBudget.remainingMs > 0);
+  } finally { store.close(); }
+});
+
+test('shutdown persists an exhausted cooldown budget instead of recovering the reply', async t => {
+  const entered = Promise.withResolvers();
+  let calls = 0;
+  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel, record, signal }) => {
+    beforeModel();
+    if (++calls <= 2) throw replyRateLimit(5);
+    entered.resolve();
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    const error = replyRateLimit(100);
+    record('Model request rejected', error.failure);
+    throw error;
+  });
+  const { id } = await f.create();
+  await f.send(id, 'Check the report.');
+  await Promise.race([entered.promise, delay(1000).then(() => assert.fail('The third reply did not start'))]);
+  const reopened = await f.restart();
+  const failed = reopened.conversation.get(id);
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.error.message, /exhausted the reply retry budget/);
+  assert.equal(calls, 3);
+});
+
+test('a durable response checkpoints the active time spent after a provider cooldown', async t => {
+  const recorded = Promise.withResolvers();
+  let calls = 0;
+  let initialBudget;
+  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel, requestStarted, record, signal }) => {
+    beforeModel();
+    if (++calls === 1) throw replyRateLimit(50);
+    requestStarted({ clientRequestId: 'budget-request' });
+    const store = missionStore(f.data);
+    try { initialBudget = store.readConversation(id).providerRetryBudget.remainingMs; }
+    finally { store.close(); }
+    await delay(100, undefined, { signal });
+    record('Model response', {});
+    recorded.resolve();
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    throw signal.reason;
+  });
+  const { id } = await f.create();
+  await f.send(id, 'Check the report.');
+  await Promise.race([recorded.promise, delay(1000).then(() => assert.fail('The provider retry did not record a response'))]);
+  const store = missionStore(f.data);
+  try { assert.ok(store.readConversation(id).providerRetryBudget.remainingMs <= initialBudget - 90); }
+  finally { store.close(); }
+});
+
+test('conversation cooldowns preserve both active time and the model-call budget', async t => {
+  let sent = 0;
+  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel }) => {
+    beforeModel();
+    sent++;
+    throw replyRateLimit(sent === 1 ? 1050 : -100);
+  }, undefined, { maxRunMs: 800, maxModelCalls: 2 });
+  const thread = await f.create();
+  await f.send(thread.id, 'Check the report.');
+  await until(() => f.detail(thread.id), item => item.status === 'waiting-provider');
+  const reopened = await f.restart();
+  const failed = await until(() => reopened.conversation.get(thread.id), item => item.status === 'failed');
+  assert.equal(sent, 2, 'waiting should preserve time, and the original model-call budget should prevent a third request');
+  assert.equal(failed.error.failure.code, 'rate_limit_exceeded');
+  assert.equal(failed.providerRetryAt, undefined);
+  assert.equal(failed.messages.length, 1);
+});
+
+test('a Product Owner cooldown resumes after its deferred evidence becomes durable', async t => {
+  t.mock.method(console, 'error', () => {});
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-cooldown-outage-'));
+  const store = missionStore(data);
+  let eventStorageAvailable = false;
+  let calls = 0;
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', maxRunMs: 1000, listMissions: () => [], canResumeMission: () => false,
+    store: {
+      ...store,
+      appendConversationEvent(id, event, thread) {
+        if (!eventStorageAvailable && event.message === 'Product Owner reply waiting for the provider rate limit') {
+          throw new Error('Event storage is unavailable');
+        }
+        store.appendConversationEvent(id, event, thread);
+      }
+    },
+    async agent(_role, _instructions, _input, { beforeModel, requestStarted, record }) {
+      beforeModel();
+      if (++calls === 1) {
+        const error = replyRateLimit(300);
+        requestStarted({ model: 'fixture', turn: 1 });
+        record('Model request rejected', error.failure);
+        throw error;
+      }
+      return { action: 'reply', text: 'The report is ready.' };
+    }
+  });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  const { id } = owner.create();
+  owner.submit(id, 'Check the report.');
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(400);
+  assert.equal(calls, 1);
+  assert.equal(store.readConversation(id).status, 'waiting-provider');
+  assert.equal([...store.conversationEvents(id)].length, 2);
+  eventStorageAvailable = true;
+  t.mock.timers.tick(4601);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 2);
+  assert.equal(owner.get(id).status, 'ready');
+  assert.equal([...store.conversationEvents(id)].filter(event =>
+    event.message === 'Product Owner reply waiting for the provider rate limit').length, 1);
+});
+
+test('startup resumes a parked reply after an older outcome journal is reconciled', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-parked-journal-'));
+  const store = missionStore(data);
+  const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  store.saveConversation({
+    id, status: 'waiting-provider', providerRetryAt: new Date(Date.now() + 100).toISOString(),
+    providerRetryBudget: { calls: 1, remainingMs: 1000, cooldowns: 1 },
+    messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }]
+  });
+  store.saveUnresolvedReply(id, { status: 'failed', event: {
+    at: new Date().toISOString(), eventId: 'older-event', replyAttemptId: 'older-attempt', role: 'Runtime',
+    message: 'Product Owner reply failed', evidence: { message: 'Older reply failed' }
+  } });
+  let storageAvailable = false;
+  let calls = 0;
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', recoverOnStartup: true, listMissions: () => [], canResumeMission: () => false,
+    store: {
+      ...store,
+      readConversation(threadId, options) {
+        if (!storageAvailable) throw new Error('Conversation storage is unavailable');
+        return store.readConversation(threadId, options);
+      }
+    },
+    async agent() { calls++; return { action: 'reply', text: 'The report is ready.' }; }
+  });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  assert.equal(calls, 0);
+  storageAvailable = true;
+  t.mock.timers.tick(5001);
+  t.mock.timers.tick(1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.equal(owner.get(id).status, 'ready');
+  assert.deepEqual(store.unresolvedReplies(), []);
+});
+
+test('startup-disabled recovery retains a deferred cooldown without scheduling the provider', async t => {
+  t.mock.method(console, 'error', () => {});
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-disabled-cooldown-'));
+  const store = missionStore(data);
+  const initial = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  const retryAt = new Date(Date.now() + 100).toISOString();
+  store.saveConversation({
+    id: initial, status: 'waiting-provider', providerRetryAt: retryAt,
+    messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }],
+    deferredReplyEvent: {
+      at: new Date().toISOString(), message: 'Product Owner reply waiting for the provider rate limit',
+      evidence: { retryAt }, replyAttemptId: 'original-attempt'
+    }
+  });
+  let eventStorageAvailable = false;
+  let calls = 0;
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', recoverOnStartup: false, listMissions: () => [], canResumeMission: () => false,
+    store: {
+      ...store,
+      appendConversationEvent(id, event, thread) {
+        if (!eventStorageAvailable) throw new Error('Event storage is unavailable');
+        return store.appendConversationEvent(id, event, thread);
+      }
+    },
+    async agent() { calls++; return { action: 'reply', text: 'The report is ready.' }; }
+  });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  assert.equal(owner.get(initial).status, 'interrupted');
+  eventStorageAvailable = true;
+  t.mock.timers.tick(6000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 0);
+  assert.equal(owner.get(initial).status, 'interrupted');
+  assert.equal(owner.get(initial).providerRetryAt, undefined);
+  assert.equal([...store.conversationEvents(initial)].length, 1);
+});
+
+test('shutdown deducts active time after a cooling reply has received its next model response', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-cooldown-budget-'));
+  const store = missionStore(data);
+  const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  store.saveConversation({
+    id, status: 'waiting-provider', providerRetryAt: new Date(Date.now()).toISOString(),
+    providerRetryBudget: { calls: 1, remainingMs: 1000, cooldowns: 1 },
+    messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }]
+  });
+  const entered = Promise.withResolvers();
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', maxRunMs: 1000, recoverOnStartup: true,
+    store, listMissions: () => [], canResumeMission: () => false,
+    async agent(_role, _instructions, _input, { beforeModel, requestStarted, record, signal }) {
+      beforeModel();
+      requestStarted({ model: 'fixture', turn: 1 });
+      record('Model response', { model: 'fixture', turn: 1 });
+      entered.resolve();
+      await delay(10_000, null, { signal, ref: false });
+    }
+  });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  await Promise.race([entered.promise, delay(1000).then(() => assert.fail('The cooldown did not wake'))]);
+  const initial = store.readConversation(id).providerRetryBudget.remainingMs;
+  await delay(60);
+  await owner.close();
+  const saved = store.readConversation(id).providerRetryBudget;
+  assert.equal(saved.calls, 2);
+  assert.ok(saved.remainingMs <= initial - 30);
+});
+
+test('a stop saved between a provider rejection and reply cleanup survives restart', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-stopped-provider-cooldown-'));
+  const store = missionStore(data);
+  const id = '5a042d8f-6f81-465a-ab2a-3531604ae22b';
+  store.saveConversation({ id, status: 'waiting-provider', cancelRequested: true,
+    providerRetryAt: new Date(Date.now() - 1).toISOString(),
+    providerRetryBudget: { calls: 1, remainingMs: 1000, cooldowns: 1 },
+    messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }] });
+  const owner = conversations({ store, repository: 'example/workspace', base: 'main', recoverOnStartup: true,
+    listMissions: () => [], maxRunMs: 1000, agent() { assert.fail('A stopped reply must never auto-resume'); } });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { recursive: true, force: true });
+  });
+  assert.equal(owner.get(id).status, 'interrupted');
+  assert.equal(owner.get(id).error.message, 'The Product Owner reply was stopped.');
+  assert.equal(store.readConversation(id).providerRetryBudget, undefined);
+});
+
+test('stopping a Product Owner cooldown leaves its original request available for an explicit retry', async t => {
+  let calls = 0;
+  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel }) => {
+    beforeModel();
+    if (++calls === 1) throw replyRateLimit(400);
+    return { action: 'reply', text: 'Manually retried.' };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'Check the report.');
+  await until(() => f.detail(thread.id), item => item.status === 'waiting-provider');
+  await f.post(`/api/conversations/${thread.id}/cancel`, {});
+  const reopened = await f.restart();
+  await delay(450);
+  const stopped = reopened.conversation.get(thread.id);
+  assert.equal(stopped.status, 'interrupted');
+  assert.equal(stopped.providerRetryAt, undefined);
+  assert.equal(calls, 1);
+  reopened.conversation.retry(thread.id);
+  const complete = await until(() => reopened.conversation.get(thread.id), item => item.status === 'ready');
+  assert.equal(complete.messages.length, 2);
 });
 
 test('stopping a Product Owner reply survives restart and allows an explicit retry', async t => {
