@@ -42,6 +42,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Workspace data read failure | A failed conversation or mission list request reports a temporary error. The factory continues serving other requests and the list can recover on refresh. |
 | Temporary refresh failure | Live updates report the outage separately from conversation reply and send errors. Previously loaded transcripts and mission cards stay visible, and refresh resumes automatically when the service recovers. |
 | Conversation drafts | Unsent messages survive switching conversations and reloading the same browser tab. A failed send keeps the draft and leaves its error visible during background refresh. A successful send clears the submitted text. |
+| Live browser refresh | Automatic refresh pauses in a hidden browser tab and refreshes the current workspace when the tab becomes visible. |
 | Stop a Product Owner reply | An operator can stop a reply in progress. The conversation retains the original message and allows an explicit retry. Restart does not replay a stopped reply. |
 | Replayed conversation request | Resubmitting accepted text with its original request ID does not duplicate the message, reply, or commissioned mission, including after a restart. Reusing the ID with different text reports a conflict. |
 | Provider rate limit | A delivery mission with a confirmed rate limit and supported retry time releases its slot, stays queued across restart, and resumes automatically within its remaining budget. The mission card shows when it can run again. |

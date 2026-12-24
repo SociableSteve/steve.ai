@@ -20,6 +20,8 @@ Product Owner replies link to cited sources, including plain HTTP and HTTPS URLs
 
 Mission Control can search the visible mission list and filter it by delivery status. Links from conversations and shared mission URLs open archived or active missions even when filtered out. A temporarily unavailable list retries the link, and a missing mission leaves the current list visible.
 
+Conversations and Mission Control refresh automatically while visible. Returning to the tab immediately checks for updates that arrived in the background.
+
 Mission retrospectives can search event messages and evidence or filter by agent role. The downloadable log contains every recorded event.
 
 Provider failures in conversations and missions show the available HTTP status, provider code, request ID, timestamp, model and rejected parameter. Policy rejections that require review remain blocked and retain the diagnostic information.
