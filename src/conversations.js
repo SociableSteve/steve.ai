@@ -177,8 +177,14 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   }
 
   function log(id) {
+    const deferredEvent = read(id)?.deferredReplyEvent;
     const thread = get(id);
-    if (thread) return { thread, events: store.conversationEvents(id) };
+    if (!thread) return;
+    const storedEvents = store.conversationEvents(id);
+    return { thread, events: (function* () {
+      yield* storedEvents;
+      if (deferredEvent) yield deferredEvent;
+    })() };
   }
 
   function rename(id, title) {
@@ -200,69 +206,69 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const signal = controller.signal;
     const replyAttemptId = conversation.activeReplyAttemptId;
     const sourceMessageId = conversation.messages.at(-1)?.id;
-    let calls = 0;
-    const source = conversation.messages.at(-1);
-    const displayedQuestions = source.productQuestions ?? [];
-    const messages = conversation.messages.slice(-24).map(({ role, text, missionId }) => ({ role, text, missionId }));
-    const available = listMissions(conversation.id);
-    const request = messages.at(-1).text.toLowerCase();
-    const referenced = available.filter(mission => [mission.id, mission.pr?.url]
-      .some(value => value?.length >= 8 && request.includes(value.toLowerCase())));
-    const mentioned = available.filter(mission => mission.brief?.objective?.length >= 8 &&
-      request.includes(mission.brief.objective.toLowerCase()));
-    const recent = available.slice(0, 6);
-    const linked = [...new Set([...referenced, ...available.filter(pendingQuestion), ...recent, ...mentioned,
-      ...available.filter(canResumeMission), ...available])]
-      .slice(0, 12);
-    const missions = linked.map(mission => {
-      const { id, status, brief, blocker, outcome, pr } = mission;
-      const canResume = canResumeMission(mission);
-      const productQuestion = pendingQuestion(mission);
-      return { id, status, objective: brief?.objective, blocker: blocker?.reason, outcome: outcome?.summary,
-        canResume, ...((canResume || productQuestion) && { brief }), ...(pr?.number && { pr: { number: pr.number, url: pr.url } }),
-        productQuestion: productQuestion || undefined, productDecisions: mission.productDecisions?.slice(-6) };
-    });
-    const input = { repository, base, messages, missions };
     let reply;
     const turnEvents = [];
-    function ask(instructions, directory, inspection) {
-      const executionId = randomUUID();
-      const { repositoryGuidance, ...evidence } = inspection ?? {};
-      const prompt = repositoryGuidance ? `${instructions}\n${repositoryGuidanceInstructions}` : instructions;
-      function recordStart(message, evidence) {
-        store.appendConversationEvent(conversation.id, {
-          at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
-          replyAttemptId, sourceMessageId
-        });
-      }
-      return agent('Product Owner', prompt, { ...input, inspection: inspection && evidence, repositoryGuidance }, {
-        directory, readOnly: true, signal,
-        validate: decision => validate(decision, missions, !directory),
-        beforeModel() {
-          signal.throwIfAborted();
-          if (maxModelCalls !== undefined && calls >= maxModelCalls) throw new Error('The Product Owner response reached the model call limit.');
-          calls++;
-        },
-        requestStarted(evidence) {
-          recordStart('Model request started', evidence);
-        },
-        toolStarted(evidence) {
-          recordStart('Shell command started', evidence);
-        },
-        record(message, evidence) {
-          const event = { at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
-            replyAttemptId, sourceMessageId };
-          turnEvents.push(event);
-          const blocked = reviewRequired(evidence);
-          if (blocked) {
-            conversation.error = { message: 'The provider rejected this Product Owner request.', failure: diagnostics(evidence, event.at) };
-          }
-          store.appendConversationEvent(conversation.id, event, blocked ? conversation : undefined);
-        }
-      });
-    }
     try {
       signal.throwIfAborted();
+      let calls = 0;
+      const source = conversation.messages.at(-1);
+      const displayedQuestions = source.productQuestions ?? [];
+      const messages = conversation.messages.slice(-24).map(({ role, text, missionId }) => ({ role, text, missionId }));
+      const available = listMissions(conversation.id);
+      const request = messages.at(-1).text.toLowerCase();
+      const referenced = available.filter(mission => [mission.id, mission.pr?.url]
+        .some(value => value?.length >= 8 && request.includes(value.toLowerCase())));
+      const mentioned = available.filter(mission => mission.brief?.objective?.length >= 8 &&
+        request.includes(mission.brief.objective.toLowerCase()));
+      const recent = available.slice(0, 6);
+      const linked = [...new Set([...referenced, ...available.filter(pendingQuestion), ...recent, ...mentioned,
+        ...available.filter(canResumeMission), ...available])]
+        .slice(0, 12);
+      const missions = linked.map(mission => {
+        const { id, status, brief, blocker, outcome, pr } = mission;
+        const canResume = canResumeMission(mission);
+        const productQuestion = pendingQuestion(mission);
+        return { id, status, objective: brief?.objective, blocker: blocker?.reason, outcome: outcome?.summary,
+          canResume, ...((canResume || productQuestion) && { brief }), ...(pr?.number && { pr: { number: pr.number, url: pr.url } }),
+          productQuestion: productQuestion || undefined, productDecisions: mission.productDecisions?.slice(-6) };
+      });
+      const input = { repository, base, messages, missions };
+      function ask(instructions, directory, inspection) {
+        const executionId = randomUUID();
+        const { repositoryGuidance, ...evidence } = inspection ?? {};
+        const prompt = repositoryGuidance ? `${instructions}\n${repositoryGuidanceInstructions}` : instructions;
+        function recordStart(message, evidence) {
+          store.appendConversationEvent(conversation.id, {
+            at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
+            replyAttemptId, sourceMessageId
+          });
+        }
+        return agent('Product Owner', prompt, { ...input, inspection: inspection && evidence, repositoryGuidance }, {
+          directory, readOnly: true, signal,
+          validate: decision => validate(decision, missions, !directory),
+          beforeModel() {
+            signal.throwIfAborted();
+            if (maxModelCalls !== undefined && calls >= maxModelCalls) throw new Error('The Product Owner response reached the model call limit.');
+            calls++;
+          },
+          requestStarted(evidence) {
+            recordStart('Model request started', evidence);
+          },
+          toolStarted(evidence) {
+            recordStart('Shell command started', evidence);
+          },
+          record(message, evidence) {
+            const event = { at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
+              replyAttemptId, sourceMessageId };
+            turnEvents.push(event);
+            const blocked = reviewRequired(evidence);
+            if (blocked) {
+              conversation.error = { message: 'The provider rejected this Product Owner request.', failure: diagnostics(evidence, event.at) };
+            }
+            store.appendConversationEvent(conversation.id, event, blocked ? conversation : undefined);
+          }
+        });
+      }
       if (lookupIssue) {
         const numbers = [...new Set(messages.filter(message => message.role === 'Human').reverse()
           .flatMap(message => issueNumbers(message.text, repository)))].slice(0, 3);

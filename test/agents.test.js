@@ -335,20 +335,22 @@ test('a policy refusal takes precedence over tool calls and truncation', async t
   assert.equal(run.modelCalls(), 2);
 });
 
-test('a failed ordinary response write cannot hide a known policy refusal', async t => {
+test('each policy refusal evidence write is attempted independently', async t => {
   t.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{
     finish_reason: 'content_filter', message: { refusal: 'rejected' }
   }] }));
-  const events = [];
-  const agent = createAgents({ apiKey: 'fixture' });
-  await assert.rejects(agent('Product Owner', 'Check the report.', {}, {
-    record(message, evidence) {
-      events.push({ message, kind: evidence.kind });
-      if (message === 'Model response') throw new Error('Storage is full');
-    }
-  }), error => error.failure.kind === 'provider-policy' && error.cause.message === 'Storage is full');
-  assert.deepEqual(events, [{ message: 'Model output rejected', kind: 'provider-policy' },
-    { message: 'Model response', kind: undefined }]);
+  for (const failedWrite of ['Model response', 'Model output rejected']) {
+    const events = [];
+    const agent = createAgents({ apiKey: 'fixture' });
+    await assert.rejects(agent('Product Owner', 'Check the report.', {}, {
+      record(message, evidence) {
+        events.push({ message, kind: evidence.kind });
+        if (message === failedWrite) throw new Error('Storage is full');
+      }
+    }), error => error.failure.kind === 'provider-policy' && error.cause.message === 'Storage is full');
+    assert.deepEqual(events, [{ message: 'Model output rejected', kind: 'provider-policy' },
+      { message: 'Model response', kind: undefined }]);
+  }
 });
 
 test('a valid JSON report with missing fields is corrected using existing verification evidence', async t => {

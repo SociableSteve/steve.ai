@@ -14,10 +14,17 @@ export function missionStore(data, prices = modelPrices()) {
   if (!directory.isDirectory() || (owner !== undefined && ((directory.mode & 0o777) !== 0o700 || directory.uid !== owner))) {
     throw new Error('FACTORY_DATA must be a directory owned by the factory user with permissions 0700');
   }
+  const databasePath = join(data, 'missions.sqlite');
+  for (const suffix of ['', '-journal', '-wal', '-shm']) {
+    const file = lstatSync(databasePath + suffix, { throwIfNoEntry: false });
+    if (file && (!file.isFile() || file.nlink !== 1 || (owner !== undefined && file.uid !== owner))) {
+      throw new Error('Factory database and SQLite journal files must be regular files owned by the factory user with one link');
+    }
+  }
   const pricingSignature = createHash('sha256')
     .update(JSON.stringify([...prices].sort(([a], [b]) => a.localeCompare(b))))
     .digest('hex');
-  const db = new DatabaseSync(join(data, 'missions.sqlite'));
+  const db = new DatabaseSync(databasePath);
   db.exec(`
     PRAGMA foreign_keys = ON;
     CREATE TABLE IF NOT EXISTS mission (id TEXT PRIMARY KEY, body TEXT NOT NULL);

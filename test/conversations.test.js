@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { chmod, mkdtemp, readFile, rm, mkdir, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdtemp, readFile, rm, mkdir, symlink, writeFile } from 'node:fs/promises';
 import { get } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -120,17 +120,44 @@ test('a factory data directory readable by other local users is rejected before 
   await assert.rejects(readFile(join(root, 'missions.sqlite')), { code: 'ENOENT' });
 });
 
+test('SQLite rejects linked database and journal files before opening the store', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'steve-conversation-linked-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const data = join(root, 'private');
+  const outside = join(root, 'ordinary-file');
+  await mkdir(data, { mode: 0o700 });
+  await writeFile(outside, 'existing file');
+  for (const suffix of ['', '-journal', '-wal', '-shm']) {
+    const path = join(data, 'missions.sqlite' + suffix);
+    for (const attach of [symlink, link]) {
+      await attach(outside, path);
+      assert.throws(() => missionStore(data), /journal files must be regular files.*with one link/);
+      await rm(path);
+    }
+  }
+  assert.equal(await readFile(outside, 'utf8'), 'existing file');
+});
+
 test('a persistent log write failure isolates the reply and exposes a recoverable error', async t => {
   const rows = new Map();
   const persistedEvents = [];
   let failWrites = false;
   let modelCalls = 0;
+  let failPreparation = false;
   const consoleError = t.mock.method(console, 'error', () => {});
   const owner = conversations({
     repository: 'example/workspace', base: 'main', maxRunMs: 1000,
-    listMissions: () => [], canResumeMission: () => false,
+    listMissions() {
+      if (failPreparation) {
+        failPreparation = false;
+        throw new Error('Unable to load linked missions');
+      }
+      return [];
+    },
+    canResumeMission: () => false,
     store: {
       pendingConversations: () => [],
+      conversationEvents: () => persistedEvents.slice(),
       readConversation: id => rows.has(id) ? structuredClone(rows.get(id)) : undefined,
       conversationSummaries: () => [...rows.values()].map(({ id, status }) => ({ id, status })),
       saveConversation(thread) {
@@ -160,6 +187,9 @@ test('a persistent log write failure isolates the reply and exposes a recoverabl
   assert.equal(owner.list()[0].status, 'failed');
   assert.equal(consoleError.mock.callCount(), 1);
   assert.throws(() => owner.retry(thread.id), /save the previous reply evidence/);
+  const deferred = owner.log(thread.id);
+  assert.equal(deferred.thread.deferredReplyEvent, undefined);
+  assert.equal([...deferred.events][0].message, 'Product Owner reply failed');
   failWrites = false;
   owner.retry(thread.id);
   const reply = await until(() => owner.get(thread.id), item => item.status === 'ready');
@@ -167,6 +197,14 @@ test('a persistent log write failure isolates the reply and exposes a recoverabl
   assert.equal(persistedEvents[0].message, 'Product Owner reply failed');
   assert.equal(persistedEvents[0].evidence.message, 'Database is full');
   assert.ok(persistedEvents[0].replyAttemptId);
+  assert.equal([...owner.log(thread.id).events].filter(event => event.message === 'Product Owner reply failed').length, 1);
+  const next = owner.create();
+  failPreparation = true;
+  owner.submit(next.id, 'Check the repository.');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(owner.get(next.id).status, 'failed');
+  assert.equal([...owner.log(next.id).events].at(-1).evidence.message, 'Unable to load linked missions');
+  assert.equal(modelCalls, 2);
 });
 
 test('a startup event write failure retains the interrupted attempt without automatically replaying it', async t => {
