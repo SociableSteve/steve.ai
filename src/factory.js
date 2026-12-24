@@ -230,20 +230,24 @@ An API policy or unclassified rejection always requires review and is never a re
           failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
         });
       }
-      if (matchesReviewRevisions(known, feedback)) {
-        if (digest(feedback.revisions) === digest(known)) return true;
-        feedback = await remote.refreshReviewFeedback(mission.pr.number, mission.branch, published, { signal });
-        if (matchesReviewRevisions(known, feedback)) {
-          review.feedback = reviewNotes(feedback);
-          if (mission.addressedReview?.candidate === mission.candidate) mission.addressedReview.revisions = feedback.revisions;
-          record(mission, 'Runtime', 'Updated remediation to the remaining active review feedback', { candidate: mission.candidate });
-          return true;
+      if (matchesReviewRevisions(known, feedback) && digest(feedback.revisions) === digest(known)) return true;
+      if (!feedback.changed) feedback = await remote.refreshReviewFeedback(mission.pr.number, mission.branch, published, { signal });
+      if (!feedback.changed) {
+        if (feedback.feedbackUnavailable || feedback.metadataIncomplete || feedback.feedbackOmitted || !feedback.revisions?.length) {
+          throw Object.assign(new Error('Could not verify the remaining GitHub review feedback'), {
+            failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
+          });
         }
-      }
-      if (!feedback.changed && (feedback.feedbackUnavailable || feedback.metadataIncomplete || !Array.isArray(feedback.revisions))) {
-        throw Object.assign(new Error('Could not verify the remaining GitHub review feedback'), {
-          failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
-        });
+        const subset = matchesReviewRevisions(known, feedback);
+        review.feedback = reviewNotes(feedback);
+        if (subset && mission.addressedReview?.candidate === mission.candidate) {
+          mission.addressedReview.revisions = feedback.revisions;
+        } else {
+          delete mission.addressedReview;
+        }
+        record(mission, 'Runtime', subset ? 'Updated remediation to the remaining active review feedback' :
+          'Preserved local work and refreshed the newly active GitHub review feedback', { candidate: mission.candidate });
+        return subset;
       }
       delete mission.reviewRemediation;
       delete mission.addressedReview;
@@ -716,6 +720,14 @@ For an engineering or assurance action, you may optionally include {model, model
           }
         }
         if (outcome.action === 'blocked') {
+          const priorReview = mission.reviewRemediation?.feedback.revisions;
+          if (priorReview) {
+            await refreshRemediation();
+            if (digest(priorReview) !== digest(mission.reviewRemediation?.feedback.revisions ?? [])) {
+              outcome = { action: 'assurance', summary: 'Reassess preserved work after the active GitHub review changed.' };
+              continue;
+            }
+          }
           mission.blocker = { during: mission.status, reason: outcome.summary };
           phase(mission, 'blocked', 'Mission Owner', outcome.summary, mission.blocker);
           return;
@@ -730,17 +742,12 @@ For an engineering or assurance action, you may optionally include {model, model
               if (outstanding) {
                 const revisions = outstanding.feedback.revisions;
                 const evidenceChanged = digest(revisions) !== digest(mission.assurance.reviewRevisions ?? []);
-                const repair = digest([mission.candidate, revisions]);
                 if (evidenceChanged) {
                   outcome = { action: 'assurance', summary: 'Reassess the remaining active GitHub review notes.' };
                   continue;
                 }
-                if (mission.candidate !== outstanding.originalCandidate && lastReviewRepair !== repair && reviewRepairPasses < 3) {
-                  lastReviewRepair = repair;
-                  reviewRepairPasses++;
-                  outcome = { action: 'engineering', summary: 'Use independent QA findings to address remaining GitHub review notes.' };
-                  continue;
-                }
+                outcome = { action: 'engineering', summary: 'Use independent QA findings to address remaining GitHub review notes.' };
+                continue;
               }
             }
             if (!mission.assurance?.passed) terminalDecision = true;
@@ -766,6 +773,16 @@ For an engineering or assurance action, you may optionally include {model, model
           if (!currentReview && !await refreshRemediation()) {
             outcome = await decide('review-updated', recovery);
             continue;
+          }
+          const activeReview = mission.reviewRemediation;
+          if (activeReview && previousAssurance?.reviewAddressed === false &&
+              digest(previousAssurance.reviewRevisions ?? []) === digest(activeReview.feedback.revisions)) {
+            const repair = digest([mission.candidate, activeReview.feedback.revisions]);
+            if (mission.candidate === activeReview.originalCandidate || lastReviewRepair === repair || reviewRepairPasses >= 3) {
+              throw reviewNoProgress(activeReview.feedback);
+            }
+            lastReviewRepair = repair;
+            reviewRepairPasses++;
           }
           const selected = assignment('Engineering', action === outcome.action ? outcome.model : undefined, outcome.modelReason);
           phase(mission, 'implementation', 'Mission Owner',
@@ -916,6 +933,16 @@ the candidate addresses the applicable review notes.`, {
 
         outcome = await decide(action, recovery);
       }
+      function reviewNoProgress(feedback) {
+        return Object.assign(new Error('The verified candidate does not address the outstanding GitHub review'), {
+          failure: { kind: 'github-review-remediation-no-progress', url: mission.pr?.url, ...feedback }
+        });
+      }
+      function assuranceCoversReview() {
+        const review = mission.reviewRemediation;
+        return !review || mission.assurance?.reviewAddressed &&
+          matchesReviewRevisions(mission.assurance.reviewRevisions ?? [], review.feedback);
+      }
       async function obtainAcceptance() {
         const acceptance = await ask('Product Owner', `Make the final product decision using the brief and pod evidence.
 Accept only when the brief is satisfied. Return {accepted, reason} as a boolean and a string.`, {
@@ -928,18 +955,19 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         mission.acceptance = { briefId: mission.briefId, candidate: mission.candidate, reason: acceptance.reason };
         record(mission, 'Product Owner', 'Accepted the candidate', mission.acceptance);
       }
+      let releasePublication;
       if (!reusePublishedCandidate && !reuseVerifiedCandidate) await obtainAcceptance();
       requireEvidence();
-      if (!reusePublishedCandidate) await refreshRemediation();
+      if (!reusePublishedCandidate && !await refreshRemediation() && !assuranceCoversReview()) {
+        return await continueWithAssurance('Independently assess the candidate against the updated GitHub review.');
+      }
       if (mission.reviewRemediation && !reusePublishedCandidate) {
         const { originalCandidate, feedback } = mission.reviewRemediation;
         if (mission.candidate === originalCandidate || !mission.assurance.reviewAddressed) {
           if (mission.candidate === originalCandidate && !await refreshReview(originalCandidate, feedback)) {
             return await recheckReview(originalCandidate);
           }
-          throw Object.assign(new Error('The verified candidate does not address the outstanding GitHub review'), {
-            failure: { kind: 'github-review-remediation-no-progress', url: mission.pr?.url, ...feedback }
-          });
+          throw reviewNoProgress(feedback);
         }
         if (feedback.metadataIncomplete || feedback.feedbackOmitted || !feedback.revisions?.length) {
           throw Object.assign(new Error('Could not verify the complete set of blocking GitHub review notes'), {
@@ -957,8 +985,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         }
         return latest.split(/\s/)[0] === currentBase();
       }
-      let releasePublication;
-      async function recoverTarget(guidance) {
+      async function continueWithAssurance(guidance) {
         mission.recovery = { action: 'assurance', guidance };
         mission.resumeRequested = true;
         phase(mission, 'recovering', 'Runtime', guidance);
@@ -975,25 +1002,28 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           delete mission.reviewWait;
           releasePublication = await acquirePublication(signal);
           if (!await requireCurrentBase() && !await reconcileCandidateForPublication()) {
-            return await recoverTarget('Verify the reconciled candidate. Engineering must resolve any unfinished integration first.');
+            return await continueWithAssurance('Verify the reconciled candidate. Engineering must resolve any unfinished integration first.');
           }
           if (await git(engineering, 'rev-parse', `${mission.candidate}^{tree}`) ===
               await git(engineering, 'rev-parse', `${currentBase()}^{tree}`)) {
             phase(mission, 'satisfied', 'Runtime', 'Verified that the configured base already satisfies the brief');
             return;
           }
+          if (!await refreshRemediation() && !assuranceCoversReview()) {
+            return await continueWithAssurance('Independently assess the candidate against the updated GitHub review.');
+          }
           checkTime();
           phase(mission, 'publication', 'Runtime', 'Publishing the independently verified candidate');
           await git(engineering, 'push', '--', remote.remote, `${mission.candidate}:refs/heads/${mission.branch}`);
           checkTime();
           if (!await requireCurrentBase()) {
-            return await recoverTarget('The target advanced before PR publication. Integrate and verify again.');
+            return await continueWithAssurance('The target advanced before PR publication. Integrate and verify again.');
           }
           mission.pr = await remote.publish(mission, { signal });
           if (mission.reviewRemediation) mission.reviewRemediation.publishedCandidate = mission.candidate;
           checkTime();
           if (!await requireCurrentBase()) {
-            return await recoverTarget('The target advanced during PR publication. Integrate and verify again.');
+            return await continueWithAssurance('The target advanced during PR publication. Integrate and verify again.');
           }
           delete mission.pendingOperatorRequest;
           phase(mission, 'ci', 'Runtime', 'Waiting for GitHub CI', { url: mission.pr.url });
@@ -1005,7 +1035,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         if (remote.publishAssurance) {
           requireEvidence();
           if (!await requireCurrentBase()) {
-            return await recoverTarget('The target advanced before requesting GitHub assurance. Integrate and verify again.');
+            return await continueWithAssurance('The target advanced before requesting GitHub assurance. Integrate and verify again.');
           }
           const baseCommit = currentBase();
           assuranceKey = digest({ baseCommit, assurance: mission.assurance, acceptance: mission.acceptance });
@@ -1027,7 +1057,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             onReviewWait: () => record(mission, 'Runtime', 'Waiting for a required GitHub review', { url: mission.pr.url })
           });
         } catch (error) {
-          if (error.failure?.kind === 'stale-base-during-ci') return await recoverTarget(error.message);
+          if (error.failure?.kind === 'stale-base-during-ci') return await continueWithAssurance(error.message);
           if (error.failure?.kind === 'github-review-required' && remote.lookup) {
             const addressed = error.failure.reviewAddressed === true;
             mission.reviewWait = { candidate: mission.candidate, number: mission.pr.number, assuranceKey, addressed };
@@ -1043,7 +1073,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         releasePublication = await acquirePublication(signal);
         requireEvidence();
         if (!await requireCurrentBase()) {
-          return await recoverTarget('The target advanced during CI. Integrate and verify again before delivery.');
+          return await continueWithAssurance('The target advanced during CI. Integrate and verify again before delivery.');
         }
         checkTime();
         mission.mergePending = true;
@@ -1057,7 +1087,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           checkTime();
           if (error.failure?.kind === 'stale-base-before-merge') {
             delete mission.mergePending;
-            return await recoverTarget(error.message);
+            return await continueWithAssurance(error.message);
           }
           record(mission, 'Runtime', 'Merge response could not confirm delivery', { reason: error.message });
           let merged;
@@ -1099,7 +1129,8 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
               !matchesReviewRevisions(mission.addressedReview?.revisions ?? [], failure.review);
             let review = failure.kind === 'github-review-changes' ? reviewNotes(failure) :
               combinedReview ? reviewNotes(failure.review) : undefined;
-            const incompleteReview = review && (review.metadataIncomplete || review.feedbackOmitted || !review.revisions?.length);
+            const incompleteReview = failure.review?.feedbackUnavailable ||
+              review && (review.metadataIncomplete || review.feedbackOmitted || !review.revisions?.length);
             const investigation = await ask('Mission Owner', `Decide whether and how to recover from this structured failure.
 Use prior findings and completed work. Choose "retry" if repeating the failed operation is justified,
 "engineering" to continue implementation, "assurance" for independent assessment, or "blocked" if no viable path remains.
@@ -1136,13 +1167,10 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
             if (review && !await refreshReview(mission.candidate, review)) {
               return await recheckReview(mission.candidate);
             }
-            if (review && incompleteReview) {
-              if (failure.kind === 'github-review-changes') {
-                throw Object.assign(new Error('Could not collect all blocking GitHub review notes before remediation'), {
-                  failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
-                });
-              }
-              review = undefined;
+            if (incompleteReview && investigation.focus !== 'ci') {
+              throw Object.assign(new Error('Could not collect all blocking GitHub review notes before remediation'), {
+                failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
+              });
             }
             if (investigation.action !== 'blocked' && (!review?.feedbackTruncated || investigation.reviewContextSufficient)) {
               const retryAction = during === 'implementation' || !mission.candidate ? 'engineering' : 'assurance';

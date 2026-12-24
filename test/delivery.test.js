@@ -58,13 +58,19 @@ async function fixture(t, {
   let denyNextTargetRead = false;
   let reviewDecision = requestedChanges ? 'CHANGES_REQUESTED' : requiredReview ? 'REVIEW_REQUIRED' : undefined;
   let oneThreadResolved = false;
+  let newThreadAdded = false;
   let repairedChecksReady = false;
   const feedback = {
     reviews: [{ reviewer: 'reviewer', body: 'Add evidence for the edge case.' }],
     comments: [{ path: 'answer.txt', body: 'Document the rounding boundary.' }],
     feedbackTruncated: false, feedbackOmitted: false, revisions: ['review:', 'comment:'], metadataIncomplete: false
   };
-  const activeFeedback = () => oneThreadResolved ? { ...feedback, comments: [], revisions: ['review:'] } : feedback;
+  const activeFeedback = () => {
+    if (newThreadAdded) return { ...feedback, revisions: ['review:', 'comment:', 'new:'],
+      comments: [...feedback.comments, { path: 'rounding.txt', body: 'Verify the reopened boundary.' }] };
+    if (oneThreadResolved) return { ...feedback, comments: [], revisions: ['review:'] };
+    return feedback;
+  };
   let failingReviewChecks = false;
   let lostLookup = false;
   let target = initial;
@@ -172,7 +178,7 @@ async function fixture(t, {
         assert.equal(Object.hasOwn(input, 'assessmentFailure'), false);
         assert.ok(!readOnly);
         if (input.reviewFeedback) {
-          assert.ok(['fix', 'no-op', 'withdraw-after-edit', 'subset-after-edit', 'subset-during-qa', 'repair-follow-up'].includes(requestedChanges));
+          assert.ok(['fix', 'no-op', 'withdraw-after-edit', 'subset-after-edit', 'subset-during-qa', 'repair-follow-up', 'new-during-qa'].includes(requestedChanges));
           assert.deepEqual(input.reviewFeedback, feedback);
           if (requestedChanges !== 'no-op') await writeFile(join(directory, 'rounding.txt'), 'Documented rounding boundary.\n');
           if (requestedChanges === 'withdraw-after-edit') reviewDecision = 'APPROVED';
@@ -276,7 +282,8 @@ async function fixture(t, {
         target = await git(remote, 'rev-parse', 'main');
       }
       if (requestedChanges === 'subset-during-qa' && input.reviewFeedback?.comments.length) oneThreadResolved = true;
-      const reviewed = ['fix', 'subset-after-edit'].includes(requestedChanges) ||
+      if (requestedChanges === 'new-during-qa' && input.reviewFeedback) newThreadAdded = true;
+      const reviewed = ['fix', 'subset-after-edit', 'new-during-qa'].includes(requestedChanges) ||
         requestedChanges === 'subset-during-qa' && !input.reviewFeedback?.comments.length ||
         requestedChanges === 'repair-follow-up' && engineeringInputs.length === 3;
       return { passed: answer === (unchanged ? '42' : '43'), findings: `Saw ${answer}`, verification: 'Read answer.txt',
@@ -927,6 +934,18 @@ test('passing QA with outstanding review work triggers an engineering follow-up'
   assert.equal(engineeringInputs.length, 3);
   assert.notEqual(qaInputs[1].candidate, qaInputs[2].candidate);
   assert.equal(waiting.assurance.reviewAddressed, true);
+});
+
+test('new review feedback during QA is assessed before the locally repaired head is pushed', async t => {
+  const { factory, url, qaInputs, passRepairedChecks, calls } = await fixture(t, { requestedChanges: 'new-during-qa' });
+  const id = await submit(url);
+  passRepairedChecks();
+  const waiting = await waitFor(factory, id, ['awaiting-review', 'blocked']);
+  assert.equal(waiting.status, 'awaiting-review', JSON.stringify(waiting.blocker));
+  assert.equal(qaInputs.length, 3);
+  assert.equal(qaInputs[1].candidate, qaInputs[2].candidate);
+  assert.deepEqual(qaInputs[2].reviewFeedback.revisions, ['review:', 'comment:', 'new:']);
+  assert.equal(calls.filter(role => role === 'Publish').length, 2);
 });
 
 test('an approval that arrives during a recovery decision skips both obsolete Engineering and stale blockers', async t => {

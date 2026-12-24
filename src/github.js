@@ -360,7 +360,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       let reportedReviewWait = false;
       do {
         if (targetAdvanced?.()) throw failure('stale-base-during-ci', 'The target advanced during CI. Integrate and verify again.');
-        const reviewRecheck = recheckingReview;
+        const reviewRecheck = reviewDrifts > 0;
         const current = reviewRecheck
           ? await withReviewBudget(number, deadline, signal, reviewSignal => view(number, { signal: reviewSignal }))
           : await view(number, { signal });
@@ -372,7 +372,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         rollup = describeChecks(current.statusCheckRollup);
         if (assuranceKey) rollup = rollup.filter(check => check.name !== assuranceCheck);
         missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
-        const failed = failedChecks(rollup);
+        let failed = failedChecks(rollup);
         let feedback;
         const previouslyAddressed = reviewAddressed;
         reviewAddressed = false;
@@ -389,6 +389,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
                 if (!matchesCandidate(refreshed, branch, candidate) || refreshed.reviewDecision !== 'CHANGES_REQUESTED') {
                   return { changed: true };
                 }
+                rollup = describeChecks(refreshed.statusCheckRollup).filter(check => !assuranceKey || check.name !== assuranceCheck);
+                missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
+                failed = failedChecks(rollup);
               }
               return feedback;
             });
@@ -433,6 +436,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         }
         missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
         if (!missing.length && rollup.every(check => successful.has(check.state))) {
+          if (reviewRecheck && Date.now() >= deadline) {
+            throw failure('github-review-recheck-timeout', 'Timed out rechecking a changed GitHub review decision', { number });
+          }
           if (!reviewRequired) return rollup;
           if (deferReview) throw failure('github-review-required', 'GitHub still requires a PR review', { number, reviewAddressed });
           if (!reportedReviewWait) onReviewWait?.();

@@ -375,6 +375,43 @@ test('a keyed assurance read remains inside the recheck deadline after approval'
   assert.equal(assuranceReads, 1);
 });
 
+test('later CI polls stay within the original review recheck deadline', async () => {
+  let pulls = 0;
+  let interrupted = false;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], pollMs: 1, waitMs: 65,
+    async execute(_file, args, { signal }) {
+      if (args[0] === 'api') return JSON.stringify({ data: { repository: { pullRequest: {
+        ...checked, reviewDecision: 'APPROVED'
+      } } } });
+      if (++pulls === 1) return JSON.stringify({ ...checked, reviewDecision: 'CHANGES_REQUESTED' });
+      if (pulls === 2) return JSON.stringify({ ...checked, reviewDecision: 'APPROVED',
+        statusCheckRollup: [{ name: 'test', status: 'IN_PROGRESS' }] });
+      try { await delay(250, undefined, { signal }); }
+      catch (error) { interrupted = true; throw error; }
+      return JSON.stringify({ ...checked, reviewDecision: 'APPROVED' });
+    }
+  });
+  await assert.rejects(remote.waitForChecks(1, branch, candidate),
+    error => error.failure?.kind === 'github-review-recheck-timeout');
+  assert.equal(interrupted, true);
+});
+
+test('when review feedback is unavailable the refreshed CI rollup classifies the failure', async () => {
+  let pulls = 0;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], waitMs: 500,
+    async execute(_file, args) {
+      if (args[0] === 'api') return JSON.stringify({ data: {} });
+      const statusCheckRollup = ++pulls === 1 ? checked.statusCheckRollup : [{ name: 'test', conclusion: 'FAILURE' }];
+      return JSON.stringify({ ...checked, reviewDecision: 'CHANGES_REQUESTED', statusCheckRollup });
+    }
+  });
+  await assert.rejects(remote.waitForChecks(1, branch, candidate), error =>
+    error.failure?.kind === 'github-ci-failed' && error.failure.checks[0].name === 'test' &&
+    error.failure.review.feedbackUnavailable === true);
+});
+
 test('a factory with a durable review monitor can release CI immediately while approval is required', async () => {
   let reads = 0;
   const remote = github({
