@@ -120,6 +120,23 @@ test('a factory data directory readable by other local users is rejected before 
   await assert.rejects(readFile(join(root, 'missions.sqlite')), { code: 'ENOENT' });
 });
 
+test('SQLite rejects a private data directory reached through a replaceable parent', {
+  skip: process.getuid === undefined
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'steve-conversation-parent-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const shared = join(root, 'shared');
+  const data = join(shared, 'private');
+  await mkdir(shared);
+  await chmod(shared, 0o777);
+  await mkdir(data, { mode: 0o700 });
+  assert.throws(() => missionStore(data), /trusted parent directories/);
+  await assert.rejects(readFile(join(data, 'missions.sqlite')), { code: 'ENOENT' });
+  await chmod(shared, 0o1777);
+  const store = missionStore(data);
+  store.close();
+});
+
 test('SQLite rejects linked database and journal files before opening the store', async t => {
   const root = await mkdtemp(join(tmpdir(), 'steve-conversation-linked-'));
   t.after(() => rm(root, { force: true, recursive: true }));
@@ -168,6 +185,11 @@ test('a persistent log write failure isolates the reply and exposes a recoverabl
         if (failWrites) throw new Error('Database is full');
         persistedEvents.push(event);
         if (thread) rows.set(thread.id, structuredClone(thread));
+      },
+      appendConversationEvents(_id, entries, thread) {
+        if (failWrites) throw new Error('Database is full');
+        persistedEvents.push(...entries);
+        if (thread) rows.set(thread.id, structuredClone(thread));
       }
     },
     async agent(_role, _instructions, _input, { record }) {
@@ -189,13 +211,15 @@ test('a persistent log write failure isolates the reply and exposes a recoverabl
   assert.throws(() => owner.retry(thread.id), /save the previous reply evidence/);
   const deferred = owner.log(thread.id);
   assert.equal(deferred.thread.deferredReplyEvent, undefined);
-  assert.equal([...deferred.events][0].message, 'Product Owner reply failed');
+  assert.deepEqual([...deferred.events].map(event => event.message), ['Model response', 'Product Owner reply failed']);
+  assert.equal(deferred.thread.deferredTurnEvents, undefined);
   failWrites = false;
   owner.retry(thread.id);
   const reply = await until(() => owner.get(thread.id), item => item.status === 'ready');
   assert.equal(reply.messages.at(-1).text, 'The stored reply succeeded.');
-  assert.equal(persistedEvents[0].message, 'Product Owner reply failed');
-  assert.equal(persistedEvents[0].evidence.message, 'Database is full');
+  assert.deepEqual(persistedEvents.slice(0, 2).map(event => event.message), ['Model response', 'Product Owner reply failed']);
+  assert.equal(persistedEvents[1].evidence.message, 'Database is full');
+  assert.equal(persistedEvents[0].replyAttemptId, persistedEvents[1].replyAttemptId);
   assert.ok(persistedEvents[0].replyAttemptId);
   assert.equal([...owner.log(thread.id).events].filter(event => event.message === 'Product Owner reply failed').length, 1);
   const next = owner.create();
@@ -290,6 +314,58 @@ async function fixture(t, agent, setupRemote) {
     }
   };
 }
+
+test('an uncertain conversation commit cannot overwrite a reply or commission it twice', async t => {
+  for (const committed of [true, false]) {
+    const rows = new Map();
+    const events = [];
+    let noReads = false;
+    let commissions = 0;
+    const save = thread => rows.set(thread.id, structuredClone(thread));
+    const owner = conversations({
+      repository: 'example/workspace', base: 'main', maxRunMs: 1000,
+      listMissions: () => [], canResumeMission: () => false,
+      store: {
+        pendingConversations: () => [],
+        readConversation(id) {
+          if (noReads) throw new Error('Read was interrupted');
+          return rows.has(id) && structuredClone(rows.get(id));
+        },
+        conversationEvents: () => events.slice(),
+        saveConversation: save,
+        appendConversationEvent(_id, event, thread) {
+          events.push(event);
+          if (thread) save(thread);
+        }
+      },
+      agent: async () => ({ action: 'commission', text: 'The work has been commissioned.', brief }),
+      commission(conversation, reply) {
+        commissions++;
+        if (committed) save(conversation);
+        noReads = true;
+        throw new Error('Could not confirm mission startup');
+      }
+    });
+    t.after(() => owner.close());
+    const thread = owner.create();
+    owner.submit(thread.id, 'Implement the dashboard filters.');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.throws(() => owner.retry(thread.id), /checking whether the previous/);
+    assert.equal(commissions, 1);
+    assert.equal(rows.get(thread.id).messages.length, committed ? 2 : 1);
+    noReads = false;
+    const current = owner.get(thread.id);
+    assert.equal(current.status, committed ? 'ready' : 'failed');
+    if (committed) {
+      assert.throws(() => owner.retry(thread.id), /no interrupted reply/);
+      assert.equal(commissions, 1);
+    } else {
+      assert.equal(current.error.message, 'Could not confirm mission startup');
+      assert.equal(events.at(-1).evidence.message, current.error.message);
+      assert.ok(events.at(-1).replyAttemptId);
+    }
+  }
+});
 
 test('a Product Owner inspects a linked pull request with a deleted branch, failed checks and reviews', async t => {
   const id = 'linked-mission';

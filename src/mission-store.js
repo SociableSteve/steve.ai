@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { join } from 'node:path';
+import { dirname, join, parse as parsePath, resolve } from 'node:path';
 import { accumulateAgentTotals, accumulateModelTotals, estimateModelCost, modelPrices } from './models.js';
 
 const quietEvents = new Set(['Model response', 'Reported delivery outcome', 'Recorded product guidance']);
@@ -9,12 +9,27 @@ const quietEvents = new Set(['Model response', 'Reported delivery outcome', 'Rec
 export function isActivity(message) { return !quietEvents.has(message); }
 
 export function missionStore(data, prices = modelPrices()) {
-  const directory = lstatSync(data);
+  const location = resolve(data);
   const owner = process.getuid?.();
+  if (owner !== undefined) {
+    const root = parsePath(location).root;
+    const trustedOwners = new Set([owner, 0, lstatSync(root).uid]);
+    const parents = [];
+    for (let parent = dirname(location); parent !== root; parent = dirname(parent)) parents.push(parent);
+    for (const parent of parents.reverse()) {
+      const entry = lstatSync(parent);
+      // In a sticky directory, only the trusted directory owner or entry owner
+      // can replace the child. Both owners are checked on this path.
+      if (!entry.isDirectory() || !trustedOwners.has(entry.uid) || ((entry.mode & 0o022) && !(entry.mode & 0o1000))) {
+        throw new Error('FACTORY_DATA must have trusted parent directories without replaceable entries');
+      }
+    }
+  }
+  const directory = lstatSync(location);
   if (!directory.isDirectory() || (owner !== undefined && ((directory.mode & 0o777) !== 0o700 || directory.uid !== owner))) {
     throw new Error('FACTORY_DATA must be a directory owned by the factory user with permissions 0700');
   }
-  const databasePath = join(data, 'missions.sqlite');
+  const databasePath = join(location, 'missions.sqlite');
   for (const suffix of ['', '-journal', '-wal', '-shm']) {
     const file = lstatSync(databasePath + suffix, { throwIfNoEntry: false });
     if (file && (!file.isFile() || file.nlink !== 1 || (owner !== undefined && file.uid !== owner))) {
@@ -58,7 +73,7 @@ export function missionStore(data, prices = modelPrices()) {
       OR json_type(body, '$.deferredReplyEvent') = 'object'
   `);
   const conversationSummaries = db.prepare(`
-    SELECT json_remove(body, '$.messages', '$.error', '$.activeReplyAttemptId', '$.deferredReplyEvent') AS body
+    SELECT json_remove(body, '$.messages', '$.error', '$.activeReplyAttemptId', '$.deferredReplyEvent', '$.deferredTurnEvents') AS body
     FROM conversation ORDER BY json_extract(body, '$.updatedAt') DESC, rowid DESC
   `);
   const conversationMissions = db.prepare(`
@@ -145,14 +160,17 @@ export function missionStore(data, prices = modelPrices()) {
     saveConversationRow.run(conversation.id, JSON.stringify(conversation));
   }
 
+  function appendConversationEvents(id, entries, updatedConversation) {
+    transaction(() => {
+      for (const event of entries) appendConversationEvent.run(id, JSON.stringify(event), id);
+      if (updatedConversation) saveConversation(updatedConversation);
+    });
+  }
+
   return {
     saveConversation,
-    appendConversationEvent(id, event, updatedConversation) {
-      transaction(() => {
-        appendConversationEvent.run(id, JSON.stringify(event), id);
-        if (updatedConversation) saveConversation(updatedConversation);
-      });
-    },
+    appendConversationEvents,
+    appendConversationEvent: (id, event, updatedConversation) => appendConversationEvents(id, [event], updatedConversation),
     conversationEvents(id) {
       const through = lastConversationEvent.get(id).sequence ?? 0;
       return (function* () {

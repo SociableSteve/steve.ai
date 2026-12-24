@@ -240,6 +240,8 @@ export function web(factory, { conversationLogToken, exportDrainMs = 5000, expor
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const env = process.env;
+  const conversationLogToken = env.FACTORY_CONVERSATION_LOG_TOKEN;
+  delete env.FACTORY_CONVERSATION_LOG_TOKEN;
   const repository = env.FACTORY_REPOSITORY;
   const base = env.FACTORY_BASE || 'main';
   const model = env.FACTORY_MODEL || defaultModel;
@@ -288,7 +290,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     recoverOnStartup: env.FACTORY_RECOVER_ON_STARTUP !== 'false'
   });
   const port = Number(env.PORT || 3000);
-  const server = web(factory, { conversationLogToken: env.FACTORY_CONVERSATION_LOG_TOKEN })
+  const server = web(factory, { conversationLogToken })
     .listen(port, '127.0.0.1', () => console.log(`steve.ai at http://127.0.0.1:${server.address().port}`));
   process.on('SIGINT', server.shutdown);
   process.on('SIGTERM', server.shutdown);

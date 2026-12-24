@@ -3,7 +3,7 @@ import { marked } from 'marked';
 import { repositoryGuidanceInstructions } from './repository-guidance.js';
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
-const publicThread = ({ activeReplyAttemptId, deferredReplyEvent, ...thread }) => thread;
+const publicThread = ({ activeReplyAttemptId, deferredReplyEvent, deferredTurnEvents, ...thread }) => thread;
 const stoppedReply = 'The Product Owner reply was stopped.';
 const pendingQuestion = mission => mission.status === 'clarification' && !mission.archived && mission.productQuestion;
 const uuid = value => typeof value === 'string' &&
@@ -108,11 +108,15 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   const target = { repository, base };
   const pending = new Map();
   const unsaved = new Map();
+  const uncertainReplies = new Map();
   const interrupted = [];
   let closed = false;
   const matchesTarget = thread => !thread.target ||
     (thread.target.repository === repository && thread.target.base === base);
   function read(id) {
+    if (uncertainReplies.has(id) && !resolveReplyCommit(id)) {
+      throw Object.assign(new Error('The factory is checking whether the previous Product Owner reply was saved.'), { status: 503 });
+    }
     const problem = unsaved.get(id);
     return problem ? { ...problem, messages: [...problem.messages] } : store.readConversation(id);
   }
@@ -177,13 +181,15 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   }
 
   function log(id) {
-    const deferredEvent = read(id)?.deferredReplyEvent;
+    const saved = read(id);
+    const deferredEvents = saved?.deferredTurnEvents ?? [];
     const thread = get(id);
     if (!thread) return;
     const storedEvents = store.conversationEvents(id);
     return { thread, events: (function* () {
       yield* storedEvents;
-      if (deferredEvent) yield deferredEvent;
+      yield* deferredEvents;
+      if (saved.deferredReplyEvent) yield saved.deferredReplyEvent;
     })() };
   }
 
@@ -265,7 +271,15 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
             if (blocked) {
               conversation.error = { message: 'The provider rejected this Product Owner request.', failure: diagnostics(evidence, event.at) };
             }
-            store.appendConversationEvent(conversation.id, event, blocked ? conversation : undefined);
+            if (conversation.deferredTurnEvents) {
+              conversation.deferredTurnEvents.push(event);
+              return;
+            }
+            try { store.appendConversationEvent(conversation.id, event, blocked ? conversation : undefined); }
+            catch (error) {
+              conversation.deferredTurnEvents = [event];
+              throw error;
+            }
           }
         });
       }
@@ -323,27 +337,29 @@ Inspect relevant files before you respond, and cite their paths and relevant che
         ? diagnostics(error.failure, observed?.at ?? storedFailure?.receivedAt) : storedFailure;
       const requiresReview = reviewRequired(failure);
       const cancelled = conversation.cancelRequested === true;
-      // A failure starting a commissioned mission can occur after the reply and
-      // queued mission committed together. Leave that pair for runtime recovery.
-      if (reply && store.readConversation(conversation.id)?.messages.at(-1)?.id === reply.id) return;
       delete conversation.activeReplyAttemptId;
-      if (closed && !requiresReview && !cancelled) {
-        saveReplyEvent(conversation, {
-          at: new Date().toISOString(), role: 'Runtime', message: 'Product Owner reply interrupted',
-          evidence: { message: error.name === 'AbortError' && signal.aborted ? signal.reason.message : error.message, failure },
-          replyAttemptId, sourceMessageId
-        });
-        return;
-      }
-      conversation.status = requiresReview ? 'blocked' : cancelled ? 'interrupted' : 'failed';
-      delete conversation.cancelRequested;
-      conversation.updatedAt = new Date().toISOString();
-      conversation.error = { message: requiresReview ? (conversation.error?.message ?? error.message) :
+      const interrupted = !requiresReview && (closed || cancelled);
+      const at = new Date().toISOString();
+      const evidence = { message: requiresReview ? (conversation.error?.message ?? error.message) :
         cancelled ? stoppedReply : signal.aborted ? signal.reason.message : error.message, failure };
-      saveReplyEvent(conversation, {
-        at: conversation.updatedAt, role: 'Runtime', message: cancelled && !requiresReview ? 'Product Owner reply interrupted' : 'Product Owner reply failed',
-        evidence: conversation.error, replyAttemptId, sourceMessageId
-      });
+      if (!closed || requiresReview || cancelled) {
+        conversation.status = requiresReview ? 'blocked' : cancelled ? 'interrupted' : 'failed';
+        delete conversation.cancelRequested;
+        conversation.updatedAt = at;
+        conversation.error = evidence;
+      }
+      const event = {
+        at, role: 'Runtime', message: interrupted ? 'Product Owner reply interrupted' : 'Product Owner reply failed',
+        evidence, replyAttemptId, sourceMessageId
+      };
+      if (reply) {
+        // The reply and a queued mission can commit before starting the mission
+        // fails. Keep the original failure pending until the attempt can be read.
+        uncertainReplies.set(conversation.id, { conversation, event });
+        resolveReplyCommit(conversation.id);
+      } else {
+        saveReplyEvent(conversation, event);
+      }
     }
   }
 
@@ -414,11 +430,23 @@ Inspect relevant files before you respond, and cite their paths and relevant che
     catch { unsaved.set(conversation.id, conversation); }
   }
 
+  function resolveReplyCommit(id) {
+    const { conversation, event } = uncertainReplies.get(id);
+    let saved;
+    try { saved = store.readConversation(id); }
+    catch { return false; }
+    uncertainReplies.delete(id);
+    if (saved?.activeReplyAttemptId === event.replyAttemptId) saveReplyEvent(conversation, event);
+    return true;
+  }
+
   function saveReplyEvent(conversation, event) {
-    const { deferredReplyEvent, ...snapshot } = conversation;
+    const { deferredReplyEvent, deferredTurnEvents, ...snapshot } = conversation;
     try {
-      store.appendConversationEvent(conversation.id, event, snapshot);
+      if (deferredTurnEvents?.length) store.appendConversationEvents(conversation.id, [...deferredTurnEvents, event], snapshot);
+      else store.appendConversationEvent(conversation.id, event, snapshot);
       delete conversation.deferredReplyEvent;
+      delete conversation.deferredTurnEvents;
       unsaved.delete(conversation.id);
       return true;
     } catch (error) {
@@ -477,6 +505,10 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       const running = [...pending.values()];
       for (const { controller } of running) controller.abort(new Error('The factory stopped.'));
       await Promise.allSettled(running.map(({ task }) => task));
+      for (const id of uncertainReplies.keys()) resolveReplyCommit(id);
+      for (const conversation of unsaved.values()) {
+        if (conversation.deferredReplyEvent) saveReplyEvent(conversation, conversation.deferredReplyEvent);
+      }
     }
   };
 }
