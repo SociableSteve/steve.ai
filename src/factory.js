@@ -893,23 +893,26 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         }
 
         let assuranceKey;
-        if (remote.publishAssurance) {
-          requireEvidence();
-          if (!await requireCurrentBase()) {
-            return await recoverTarget('The target advanced before requesting GitHub assurance. Integrate and verify again.');
-          }
-          const baseCommit = currentBase();
-          assuranceKey = digest({ baseCommit, assurance: mission.assurance, acceptance: mission.acceptance });
-          const evidence = {
-            number: mission.pr.number, branch: mission.branch, candidate: mission.candidate, baseCommit, key: assuranceKey,
-            summary: `Independent QA passed and the Product Owner accepted the exact candidate for mission ${mission.id}. Brief ${mission.briefId}. Candidate ${mission.candidate}.`
-          };
-          if (await remote.publishAssurance(evidence, { signal })) {
-            record(mission, 'Runtime', 'Requested the configured GitHub assurance workflow', { key: assuranceKey, baseCommit, candidate: mission.candidate });
-          }
-        }
+        let assurancePublicationPending = false;
         let checks;
         try {
+          if (remote.publishAssurance) {
+            requireEvidence();
+            if (!await requireCurrentBase()) {
+              return await recoverTarget('The target advanced before requesting GitHub assurance. Integrate and verify again.');
+            }
+            const baseCommit = currentBase();
+            assuranceKey = digest({ baseCommit, assurance: mission.assurance, acceptance: mission.acceptance });
+            const evidence = {
+              number: mission.pr.number, branch: mission.branch, candidate: mission.candidate, baseCommit, key: assuranceKey,
+              summary: `Independent QA passed and the Product Owner accepted the exact candidate for mission ${mission.id}. Brief ${mission.briefId}. Candidate ${mission.candidate}.`
+            };
+            assurancePublicationPending = true;
+            if (await remote.publishAssurance(evidence, { signal, deferPending: Boolean(remote.lookup) })) {
+              record(mission, 'Runtime', 'Requested the configured GitHub assurance workflow', { key: assuranceKey, baseCommit, candidate: mission.candidate });
+            }
+            assurancePublicationPending = false;
+          }
           checks = await remote.waitForChecks(mission.pr.number, mission.branch, mission.candidate, {
             signal, assuranceKey, deferReview: Boolean(remote.lookup), deferPending: Boolean(remote.lookup),
             onCheckProgress: progress => recordCheckProgress(mission, progress),
@@ -926,6 +929,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             const unavailable = error.failure.kind === 'github-ci-unavailable';
             mission.checkWait = { candidate: mission.candidate, number: mission.pr.number, assuranceKey, until,
               ...(unavailable && { lookupUnavailable: true }),
+              ...(assurancePublicationPending && { assurancePublicationPending: true }),
               budget: { remainingMs, modelCalls: resources.modelCalls, failedAssessments: [...resources.failedAssessments] } };
             phase(mission, 'awaiting-checks', 'Runtime', unavailable ? 'GitHub check status unavailable' : 'Waiting for GitHub checks', {
               url: mission.pr.url, until, ...(unavailable && { reason: error.failure.reason })
@@ -1121,7 +1125,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
       } else if (pull.state === 'OPEN' && expireCheckWait(mission)) {
         continue;
-      } else if (mission.checkWait && pull.state === 'OPEN' && pull.reviewDecision !== 'CHANGES_REQUESTED') {
+      } else if (mission.checkWait && !wait.assurancePublicationPending && pull.state === 'OPEN' && pull.reviewDecision !== 'CHANGES_REQUESTED') {
         try {
           await remote.waitForChecks(wait.number, mission.branch, wait.candidate, {
             signal: lookupSignal, assuranceKey: wait.assuranceKey, deferReview: true, deferPending: true,
@@ -1156,7 +1160,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
           phase(current, 'queued', 'Runtime', 'Rechecking GitHub status after waiting for checks', { url: current.pr.url });
           start(current);
         }
-      } else if (pull.state === 'MERGED' || pull.reviewDecision !== 'REVIEW_REQUIRED' ||
+      } else if (pull.state === 'MERGED' || wait.assurancePublicationPending || pull.reviewDecision !== 'REVIEW_REQUIRED' ||
           remote.hasFailedChecks?.(pull, { assuranceKey: wait.assuranceKey })) {
         if (pull.state === 'MERGED') mission.mergePending = true;
         mission.resumeRequested = true;
