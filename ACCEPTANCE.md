@@ -37,6 +37,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Find a conversation | Search filters the conversation list by title, repository or branch while the open transcript remains available. Clearing the search restores all conversations. |
 | Long execution history | Mission Control renders recent events first. Older events can be revealed in batches, search covers the full history, and the complete log remains downloadable. |
 | Workspace data read failure | A failed conversation or mission list request reports a temporary error. The factory continues serving other requests and the list can recover on refresh. |
+| Temporary refresh failure | Live updates report the outage separately from conversation reply and send errors. Previously loaded transcripts and mission cards stay visible, and refresh resumes automatically when the service recovers. |
 | Conversation drafts | Unsent messages survive switching conversations and reloading the same browser tab. A failed send keeps the draft and leaves its error visible during background refresh. A successful send clears the submitted text. |
 | Stop a Product Owner reply | An operator can stop a reply in progress. The conversation retains the original message and allows an explicit retry. Restart does not replay a stopped reply. |
 | Replayed conversation request | Resubmitting accepted text with its original request ID does not duplicate the message, reply, or commissioned mission, including after a restart. Reusing the ID with different text reports a conflict. |

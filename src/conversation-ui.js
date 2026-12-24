@@ -19,6 +19,7 @@
   const empty = byId('thread-empty');
   const transcript = byId('transcript');
   const status = byId('thread-state');
+  const refreshStatus = byId('conversation-refresh-status');
   const errorBox = byId('conversation-error');
   const form = byId('conversation-form');
   const input = byId('conversation-input');
@@ -76,7 +77,9 @@
     });
     const response = await fetch(url, options);
     const value = await response.json();
-    if (!response.ok) throw new Error(value.error ?? 'The factory could not complete this request.');
+    if (!response.ok) throw Object.assign(new Error(value.error ?? 'The factory could not complete this request.'), {
+      status: response.status
+    });
     return value;
   }
 
@@ -280,19 +283,25 @@
     const id = selectedId;
     const messages = selected?.id === id ? selected.messages : [];
     const offset = messages.length;
-    try {
-      const [summaries, thread] = await Promise.all([
-        api('/api/conversations'), id ? api(`/api/conversations/${encodeURIComponent(id)}${offset ? '?after=' + offset : ''}`) : null
-      ]);
-      if (version !== loadVersion || conversationWorkspace.hidden) return;
-      if (offset && thread?.after !== offset) throw new Error('Could not update conversation history');
-      threads = summaries;
+    const [summaryResult, threadResult] = await Promise.allSettled([
+      api('/api/conversations'), id ? api(`/api/conversations/${encodeURIComponent(id)}${offset ? '?after=' + offset : ''}`) : null
+    ]);
+    if (version !== loadVersion || conversationWorkspace.hidden) return;
+    if (summaryResult.status === 'fulfilled') {
+      threads = summaryResult.value;
       renderList();
+    }
+    let message = '';
+    if (threadResult.status === 'fulfilled' && (!offset || threadResult.value?.after === offset)) {
+      const thread = threadResult.value;
       const history = thread?.messages?.length ? [...messages, ...thread.messages] : messages;
       renderConversation(offset ? { ...thread, messages: history } : thread);
-    } catch (error) {
-      if (version === loadVersion && !conversationWorkspace.hidden) renderError(error.message);
+    } else {
+      const failure = threadResult.reason;
+      message = failure?.status ? failure.message : 'Live conversation updates are unavailable. Retrying…';
     }
+    if (!message && summaryResult.status === 'rejected') message = 'The conversation list could not refresh. Retrying…';
+    setRefreshStatus(refreshStatus, message);
   }
 
   function select(id) {
@@ -315,12 +324,12 @@
     inactive.removeAttribute('aria-current');
     if (showMissions) {
       try {
-        await refresh();
+        if (await refresh() === false) return;
         if (hash.startsWith('#mission-') && location.hash === hash) {
           const id = decodeURIComponent(hash.slice('#mission-'.length));
           let article = articles.get(id)?.article;
           if (!article) {
-            await showArchive(!showingArchived);
+            if (await showArchive(!showingArchived) === false) return;
             article = articles.get(id)?.article;
           }
           if (article) {
