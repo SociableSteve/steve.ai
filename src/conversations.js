@@ -643,6 +643,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         error: stopped ? { message: stoppedReply } : safe ? undefined : event.evidence, deferredTurnEvents,
         safeReplyRecovery: safe || undefined };
       delete failed.activeReplyAttemptId;
+      delete failed.providerEvidencePending;
       delete failed.cancelRequested;
       if (!saveReplyEvent(failed, event)) return postpone();
       saved = failed;

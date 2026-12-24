@@ -778,6 +778,7 @@ test('startup reconciles a complete staged outcome and keeps an incomplete journ
   t.mock.method(console, 'error', () => {});
   const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
   const ambiguous = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54e';
+  const settled = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc550';
   const stage = id => join(data, `conversation-outcome-${id}.json.b6c0e72c-d57c-4de0-ae3b-ac11246fc54f`);
   const replyAttemptId = 'active-attempt';
   const messages = [{ id: 'source', role: 'Human', text: 'Check the report.' }];
@@ -786,6 +787,9 @@ test('startup reconciles a complete staged outcome and keeps an incomplete journ
     replyAttemptId, role: 'Runtime', at: new Date().toISOString(), message: 'Product Owner reply failed',
     evidence: { message: 'Recorded in the staged journal' }
   } }), { mode: 0o600 });
+  const settledMessages = [...messages, { id: 'reply', role: 'Product Owner', text: 'The report is ready.' }];
+  store.saveConversation({ id: settled, status: 'ready', messages: settledMessages });
+  await writeFile(stage(settled), await readFile(stage(id)), { mode: 0o600 });
   const partial = '{"status":"failed"';
   await writeFile(stage(ambiguous), partial, { mode: 0o600 });
   const owner = conversations({ store, repository: 'example/workspace', base: 'main', recoverOnStartup: true,
@@ -798,6 +802,8 @@ test('startup reconciles a complete staged outcome and keeps an incomplete journ
   assert.equal(owner.get(id).status, 'failed');
   assert.equal([...owner.log(id).events][0].evidence.message, 'Recorded in the staged journal');
   await assert.rejects(readFile(stage(id)), { code: 'ENOENT' });
+  assert.deepEqual(owner.get(settled).messages, settledMessages);
+  await assert.rejects(readFile(stage(settled)), { code: 'ENOENT' });
   assert.throws(() => owner.get(ambiguous), { status: 503 });
   assert.equal(owner.log(ambiguous).thread.outcomeUnresolved, true);
   assert.equal(await readFile(stage(ambiguous), 'utf8'), partial);
@@ -930,6 +936,8 @@ test('only a decoded response failure or confirmed pre-connection failure closes
     ['Model response could not be decoded', {}, false],
     ['Model transport failed', { stage: 'request', code: 'ECONNREFUSED' }, false],
     ['Model transport failed', { stage: 'request', code: 'EAI_AGAIN' }, false],
+    ['Model transport failed', { stage: 'request', code: 'UND_ERR_CONNECT_TIMEOUT' }, false],
+    ['Model transport failed', { stage: 'request', code: 'ETIMEDOUT' }, true],
     ['Model transport failed', { stage: 'request', code: 'ERR_TLS_CERT_ALTNAME_INVALID' }, false],
     ['Model transport failed', { stage: 'request', code: 'ECONNRESET' }, true],
     ['Model transport failed', { stage: 'response-body', code: 'ECONNREFUSED', rejectionUnclassified: true }, true]
@@ -2053,6 +2061,45 @@ test('a temporary provider evidence read error preserves the attempt until the s
   assert.equal(owner.get(id).status, 'ready');
   assert.equal(calls, 1);
   assert.equal(store.readConversation(id).providerEvidencePending, undefined);
+});
+
+test('a journaled recovery clears the old provider evidence checkpoint', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-journaled-provider-evidence-'));
+  const store = missionStore(data);
+  const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  const replyAttemptId = 'interrupted-attempt';
+  store.saveConversation({ id, status: 'blocked', activeReplyAttemptId: replyAttemptId, providerEvidencePending: true,
+    messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }] });
+  store.saveUnresolvedReply(id, { status: 'interrupted', event: {
+    eventId: 'interrupted-event', replyAttemptId, role: 'Runtime', at: new Date().toISOString(),
+    message: 'Product Owner reply interrupted', evidence: { message: 'The provider responded before shutdown.' }
+  } });
+  const owner = conversations({ store, repository: 'example/workspace', base: 'main',
+    listMissions: () => [], recoverOnStartup: false,
+    async agent() { assert.fail('Startup retry is disabled'); } });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { recursive: true, force: true });
+  });
+  assert.equal(owner.get(id).status, 'interrupted');
+  assert.equal(store.readConversation(id).providerEvidencePending, undefined);
+  assert.deepEqual(store.unresolvedReplies(), []);
+});
+
+test('conversation evidence does not acquire costs added after it was saved', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-stored-conversation-costs-'));
+  t.after(() => rm(data, { recursive: true, force: true }));
+  const event = { message: 'Model response', evidence: {
+    model: 'new-price', usage: { prompt_tokens: 100, completion_tokens: 20 }
+  } };
+  const original = missionStore(data, new Map());
+  original.saveConversation({ id: 'conversation' });
+  original.appendConversationEvent('conversation', event);
+  original.close();
+  const reopened = missionStore(data, new Map([['new-price', { input: 1, cachedInput: 1, output: 1 }]]));
+  t.after(() => reopened.close());
+  assert.deepEqual([...reopened.conversationEvents('conversation')], [event]);
 });
 
 test('startup closes an abruptly interrupted reply attempt before starting a new one', async t => {
