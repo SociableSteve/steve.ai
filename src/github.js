@@ -346,13 +346,18 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       return view(number, { signal });
     },
     async waitForChecks(number, branch, candidate, {
-      signal, onReviewWait, deferReview, targetAdvanced, assuranceKey, addressedReviewRevisions
+      signal, onReviewWait, onCheckProgress, deferReview, targetAdvanced, assuranceKey, addressedReviewRevisions
     } = {}) {
       if (assuranceWorkflow && !assuranceKey) throw new Error('Missing the required assurance key');
       const requiredChecks = assuranceKey && !checks.includes(assuranceCheck) ? [...checks, assuranceCheck] : checks;
       const deadline = Date.now() + waitMs;
       let rollup = [];
       let missing = requiredChecks;
+      function reportCheckProgress() {
+        missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
+        const pending = [...new Set([...missing, ...rollup.filter(check => !successful.has(check.state)).map(check => check.name)])].sort();
+        onCheckProgress?.({ pendingCount: pending.length, pending });
+      }
       let reviewRequired;
       let reviewAddressed;
       let recheckingReview = false;
@@ -412,12 +417,14 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           reviewRequired ||= reviewAddressed;
         }
         if (failed.length) {
+          reportCheckProgress();
           const checks = await Promise.all(failed.slice(0, 4).map(check => addAnnotations(check, signal)));
           throw failure('github-ci-failed', `CI failed: ${failed.map(check => check.name).join(', ')}`, {
             checks, ...(feedback && !feedback.changed && { review: { url: current.url, ...feedback } })
           });
         }
         if (feedback && !reviewAddressed) {
+          reportCheckProgress();
           if (addressedReviewRevisions && (feedback.metadataIncomplete || feedback.feedbackUnavailable) &&
               !feedback.revisions?.some(revision => !addressedReviewRevisions.includes(revision))) {
             throw failure('github-review-feedback-unavailable', 'Could not confirm whether blocking review feedback changed', {
@@ -434,7 +441,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
             : await assuranceRun(candidate, assuranceKey, signal);
           if (run) rollup.push({ name: assuranceCheck, state: 'SUCCESS', url: run.details_url });
         }
-        missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
+        reportCheckProgress();
         if (!missing.length && rollup.every(check => successful.has(check.state))) {
           if (reviewRecheck && Date.now() >= deadline) {
             throw failure('github-review-recheck-timeout', 'Timed out rechecking a changed GitHub review decision', { number });

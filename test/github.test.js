@@ -27,6 +27,41 @@ test('a temporary GitHub read failure retries without restarting the CI wait or 
   assert.ok(calls.every(([, command, action]) => command === 'pr' && action === 'view'));
 });
 
+test('the CI wait reports missing and active check names until they succeed', async () => {
+  const progress = [];
+  let polls = 0;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test', 'acceptance'], pollMs: 1, waitMs: 500,
+    execute() {
+      return JSON.stringify({ ...checked, statusCheckRollup: ++polls === 1 ?
+        [{ name: 'test', conclusion: 'SUCCESS' }, { name: 'browser', status: 'IN_PROGRESS' }] :
+        ['test', 'acceptance', 'browser'].map(name => ({ name, conclusion: 'SUCCESS' })) });
+    }
+  });
+  await remote.waitForChecks(1, branch, candidate, { onCheckProgress: update => progress.push(update) });
+  assert.deepEqual(progress, [
+    { pendingCount: 2, pending: ['acceptance', 'browser'] }, { pendingCount: 0, pending: [] }
+  ]);
+});
+
+test('progress retains changes outside the first three pending names', async () => {
+  const progress = [];
+  const results = [['a', 'b', 'c', 'd'], ['a', 'b', 'c', 'e'], []];
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: [], pollMs: 1, waitMs: 500,
+    execute() {
+      return JSON.stringify({ ...checked, statusCheckRollup:
+        results.shift().map(name => ({ name, status: 'IN_PROGRESS' })) });
+    }
+  });
+  await remote.waitForChecks(1, branch, candidate, { onCheckProgress: update => progress.push(update) });
+  assert.deepEqual(progress, [
+    { pendingCount: 4, pending: ['a', 'b', 'c', 'd'] },
+    { pendingCount: 4, pending: ['a', 'b', 'c', 'e'] },
+    { pendingCount: 0, pending: [] }
+  ]);
+});
+
 test('issue reads are scoped to the configured repo and return bounded context', async () => {
   const issue = { number: 34, title: 'Verification', state: 'CLOSED',
     url: 'https://github.com/example/workspace/issues/34', body: 'a'.repeat(7999) + '🙂 tail' };

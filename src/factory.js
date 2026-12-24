@@ -115,6 +115,9 @@ An API policy or unclassified rejection always requires review and is never a re
     };
     projected.deploymentState = mission.deployment?.state;
     projected.targetCheckBlocked = mission.targetCheckBlocked;
+    if (mission.status === 'ci' && mission.checkProgress?.candidate === mission.candidate) {
+      projected.checkProgress = mission.checkProgress;
+    }
     projected.merged = Boolean(mission.mergeCommit);
     return projected;
   };
@@ -1054,6 +1057,12 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             signal, assuranceKey, deferReview: Boolean(remote.lookup),
             addressedReviewRevisions: mission.addressedReview?.candidate === mission.candidate
               ? mission.addressedReview.revisions : undefined,
+            onCheckProgress(progress) {
+              const checkProgress = { ...progress, candidate: mission.candidate };
+              if (mission.checkProgress && digest(mission.checkProgress) === digest(checkProgress)) return;
+              mission.checkProgress = checkProgress;
+              record(mission, 'Runtime', 'GitHub check progress changed', checkProgress);
+            },
             targetAdvanced: () => mission.targetAdvance?.state === 'pending',
             onReviewWait: () => record(mission, 'Runtime', 'Waiting for a required GitHub review', { url: mission.pr.url })
           });
