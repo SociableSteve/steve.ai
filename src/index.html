@@ -1098,7 +1098,7 @@
     if (!isCurrent()) return;
     if (first) renderMissionList(first, archived);
     updateMissionRefreshStatus();
-    if (first && !link && openedMissionLink?.hash === location.hash && !articles.has(openedMissionLink.id)) {
+    if (first && !link && openedMissionLink && openedMissionLink.hash === location.hash && !articles.has(openedMissionLink.id)) {
       linkedMission = openedMissionLink;
       openedMissionLink = undefined;
       setRefreshStatus(missionLinkStatus, 'Looking up this mission…');
