@@ -28,6 +28,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Resume from the Product Owner | The operator can ask the PO to continue a recoverable linked mission. The original mission, checkout and brief are preserved, the direction is recorded, and a provider rejection requiring review remains blocked. |
 | PR, review or CI failure | The factory evaluates feedback, remediates where needed, re-verifies and resumes delivery without the human advancing the workflow. |
 | Changes requested on a pull request | Blocking review summaries and current unresolved comments are available to the Mission Owner. Resolved or outdated threads do not drive recovery. GitHub still requires its configured review before merge. |
+| Required check completed without success | A configured required check that finishes as skipped or neutral without a successful run is surfaced as a CI blocker. Optional checks can still finish with those results. |
 | Required GitHub review | The mission displays an awaiting-review state after CI passes. The factory observes review completion across a restart and continues delivery on an unchanged verified candidate. The operator can cancel during the wait. |
 | Pending GitHub checks | While CI is running, the mission card names the checks that still need to report success and counts any additional checks. The full run log records progress changes. |
 | Mission revised or candidate changed | Prior evidence remains historical; the final decision relates to the actual revised brief and candidate. |

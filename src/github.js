@@ -11,7 +11,9 @@ const describeChecks = rollup => (rollup ?? []).map(check => ({
   name: check.name ?? check.context, state: check.conclusion || check.state || check.status,
   url: check.detailsUrl ?? check.targetUrl
 }));
-const failedChecks = rollup => rollup.filter(check => unsuccessful.has(check.state));
+const failedChecks = (rollup, required = []) => rollup.filter(check => unsuccessful.has(check.state) ||
+  (required.includes(check.name) && ['SKIPPED', 'NEUTRAL'].includes(check.state) &&
+    rollup.every(other => other.name !== check.name || ['SKIPPED', 'NEUTRAL'].includes(other.state))));
 export const matchesReviewRevisions = (known, feedback) => !feedback.changed && !feedback.feedbackUnavailable &&
   !feedback.metadataIncomplete && feedback.revisions?.length > 0 && feedback.revisions.every(revision => known.includes(revision));
 const reviewQuery = `query($owner:String!,$repo:String!,$number:Int!){
@@ -67,7 +69,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     }
   }
   const failedCheckDetails = (rollup, { signal } = {}) => Promise.all(
-    describeChecks(rollup).filter(check => unsuccessful.has(check.state)).slice(0, 4).map(check => addAnnotations(check, signal))
+    failedChecks(describeChecks(rollup), checks).slice(0, 4).map(check => addAnnotations(check, signal))
   );
   async function reviewFeedback(number, branch, candidate, signal, metadataOnly = false) {
     const [owner, name] = repository.split('/');
@@ -340,7 +342,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       }
     },
     hasFailedChecks(current, { assuranceKey } = {}) {
-      return failedChecks(describeChecks(current.statusCheckRollup)).some(check => !assuranceKey || check.name !== assuranceCheck);
+      return failedChecks(describeChecks(current.statusCheckRollup), checks).some(check => !assuranceKey || check.name !== assuranceCheck);
     },
     async publish({ branch, candidate, brief, id }, { signal } = {}) {
       const existing = await read(() => pr('list', [
@@ -392,7 +394,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         rollup = describeChecks(current.statusCheckRollup);
         if (assuranceKey) rollup = rollup.filter(check => check.name !== assuranceCheck);
         missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
-        let failed = failedChecks(rollup);
+        let failed = failedChecks(rollup, requiredChecks);
         let feedback;
         const previouslyAddressed = reviewAddressed;
         reviewAddressed = false;
@@ -404,7 +406,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
                 if (!matchesCandidate(latest, branch, candidate)) return false;
                 rollup = describeChecks(latest.statusCheckRollup).filter(check => !assuranceKey || check.name !== assuranceCheck);
                 missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
-                failed = failedChecks(rollup);
+                failed = failedChecks(rollup, requiredChecks);
                 return latest.reviewDecision === 'CHANGES_REQUESTED';
               }
               const metadata = addressedReviewRevisions && !failed.length
@@ -449,7 +451,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         if (failed.length) {
           reportCheckProgress();
           const checks = await Promise.all(failed.slice(0, 4).map(check => addAnnotations(check, signal)));
-          throw failure('github-ci-failed', `CI failed: ${failed.map(check => check.name).join(', ')}`, {
+          const names = [...new Set(failed.map(check => ['SKIPPED', 'NEUTRAL'].includes(check.state)
+            ? `${check.name} (${check.state.toLowerCase()})` : check.name))];
+          throw failure('github-ci-failed', `CI failed: ${names.join(', ')}`, {
             checks, ...(feedback && !feedback.changed && { review: { url: current.url, ...feedback } })
           });
         }
