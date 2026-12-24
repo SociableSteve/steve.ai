@@ -41,7 +41,12 @@ test('a rejected model request records actionable details without the API key', 
     agent('Engineering', 'Work on the mission.', {}, {
       directory: '/unused', record: (message, evidence) => events.push({ message, evidence })
     }),
-    { message: 'Model API returned HTTP 400: Unsupported setting for key [redacted]' }
+    error => {
+      assert.equal(error.message, 'Model API returned HTTP 400: Unsupported setting for key [redacted]');
+      assert.deepEqual(error.failure.requestShape, { responseFormat: 'json_object', maxCompletionTokens: 4000,
+        toolCount: 1, parallelToolCalls: false, reasoningEffort: 'none' });
+      return true;
+    }
   );
   assert.equal(events.length, 1);
   const [{ message, evidence: { request, clientRequestId, ...failure } }] = events;
