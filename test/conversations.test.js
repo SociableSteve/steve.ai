@@ -1089,6 +1089,20 @@ test('an explicit implementation request with a bare issue number resolves evide
   assert.match(mission.brief.constraints.join(' '), /#123/);
 });
 
+test('a bare issue number in an explicit implementation request resolves configured-repo evidence', async t => {
+  const issue = { number: 128, title: 'Improve filter persistence', body: 'Keep selected filters after reopening.', url: 'https://github.com/example/workspace/issues/128' };
+  const f = await fixture(t, async (_role, _instructions, input, { beforeModel }) => {
+    beforeModel();
+    assert.deepEqual(input.issues, [issue]);
+    return { action: 'commission', text: 'I will implement the requested issue.', issueNumber: 128,
+      brief: { ...brief, objective: 'Keep filters after reopening', constraints: ['Originating issue: #128'] } };
+  }, async remote => { remote.issue = async number => number === 128 ? issue : undefined; });
+  const thread = await f.create();
+  await f.send(thread.id, 'Let’s implement 128');
+  await until(() => f.detail(thread.id), item => item.status !== 'working');
+  assert.deepEqual(f.factory.list(), []);
+});
+
 test('an unresolved explicit issue cannot be attached to a commission', async t => {
   const f = await fixture(t, async () => ({ action: 'commission', text: 'I will implement unrelated work.', issueNumber: 999,
     brief: { ...brief, constraints: ['Originating issue: #999'] } }), async remote => { remote.issue = async () => undefined; });

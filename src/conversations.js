@@ -480,6 +480,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
           .map(message => repositoryReferences(message.text, repository));
         const latestMessage = messages.at(-1).text;
         const explicitIssueRequest = /\b(?:work on|implement|address|fix|take on)\s+(?:(?:the|issue)\s+)?(?:issue\s+)?#?\d+\b/i.test(latestMessage)
+          || /\b(?:work on|implement|address|fix|take on)\s+(?:(?:the|issue)\s+)?\d+\b/i.test(latestMessage)
           || /\b(?:work on|implement|address|fix|take on)\b/i.test(latestMessage)
             && /https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+\b/i.test(latestMessage);
         const issueUrlOnly = /^(?:https?:\/\/)?github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+\/?(?:[?#].*)?$/i.test(latestMessage.trim());
