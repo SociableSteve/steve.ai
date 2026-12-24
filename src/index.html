@@ -1021,6 +1021,7 @@
     const visible = () => !document.hidden && !workspace.hidden;
     let timer;
     let refreshing = false;
+    let refreshOnReturn = false;
     function schedule() {
       clearTimeout(timer);
       if (visible() && !refreshing) timer = setTimeout(poll, 1500);
@@ -1028,18 +1029,22 @@
     async function poll() {
       if (!visible() || refreshing) return;
       refreshing = true;
+      refreshOnReturn = false;
       try { await refreshWorkspace(); }
       catch (failure) {
         console.error(failureMessage, failure);
         setRefreshStatus(status, failureMessage);
       } finally {
         refreshing = false;
-        schedule();
+        if (refreshOnReturn && visible()) void poll();
+        else schedule();
       }
     }
     document.addEventListener('visibilitychange', () => {
       clearTimeout(timer);
-      if (visible()) void poll();
+      if (!visible()) return;
+      if (refreshing) refreshOnReturn = true;
+      else void poll();
     });
     window.addEventListener('hashchange', schedule);
     schedule();
