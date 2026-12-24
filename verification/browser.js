@@ -450,6 +450,10 @@ test('an older archive response cannot replace a newer visible mission list', as
   await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
   await page.getByRole('button', { name: 'View archived missions' }).click();
   await page.getByRole('heading', { name: 'Previous delivery' }).waitFor();
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
   const held = Promise.withResolvers();
   const released = Promise.withResolvers();
   let reads = 0;
@@ -465,6 +469,10 @@ test('an older archive response cannot replace a newer visible mission list', as
     await Promise.race([held.promise, delay(3000, undefined, { ref: false })
       .then(() => assert.fail('The archive recheck did not start'))]);
     archived.push({ id: 'newer', archived: true, status: 'delivered', brief: { objective: 'Newly archived delivery' } });
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
     const card = page.locator('#mission-newer');
     await card.getByRole('heading', { name: 'Newly archived delivery' }).waitFor({ timeout: 3000 });
     await card.locator('summary').first().click();

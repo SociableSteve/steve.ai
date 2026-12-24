@@ -1021,11 +1021,8 @@
       return readMissionList(archived).then(result => {
         if (!lookup.isCurrent() || showingArchived !== archived) return;
         if (result) renderMissionList(result, archived);
-        const found = result && articles.has(link.id);
-        const alternate = missionListReads.get(!archived);
-        const unavailable = !result || (!found && alternate && !alternate.result);
-        setRefreshStatus(missionRefreshStatus, unavailable ? missionRefreshUnavailable : '');
-        if (found) finishMissionLink(link);
+        if (result && articles.has(link.id)) finishMissionLink(link);
+        updateMissionRefreshStatus();
       });
     }
     const version = ++refreshVersion;
@@ -1066,6 +1063,11 @@
     if (!(missionListReads.get(archived)?.version > version)) missionListReads.set(archived, { version, result });
     return missionListReads.get(archived).result;
   }
+  function updateMissionRefreshStatus() {
+    const failed = archived => missionListReads.has(archived) && !missionListReads.get(archived).result;
+    const unavailable = failed(showingArchived) || (linkedMission && failed(!showingArchived));
+    setRefreshStatus(missionRefreshStatus, unavailable ? missionRefreshUnavailable : '');
+  }
   function finishMissionLink(link) {
     linkedMission = undefined;
     const view = articles.get(link.id);
@@ -1080,26 +1082,27 @@
     const first = await initial;
     if (!isCurrent()) return;
     if (first) renderMissionList(first, archived);
-    let unavailable = !first;
+    updateMissionRefreshStatus();
+    let incomplete = !first;
     if (link && !containsLink(first)) {
       const other = await readMissionList(!archived);
       if (!isCurrent()) return;
-      unavailable ||= !other;
+      incomplete ||= !other;
       if (containsLink(other)) {
         renderMissionList(other, !archived);
-        unavailable = false;
+        incomplete = false;
       } else if (first && other && archived) {
         // The mission may have moved from active to archived between reads.
         const refreshed = await readMissionList(true);
         if (!isCurrent()) return;
         if (refreshed) renderMissionList(refreshed, true);
-        else unavailable = true;
+        else incomplete = true;
       }
     }
-    unavailable ||= !missionListReads.get(showingArchived)?.result;
-    setRefreshStatus(missionRefreshStatus, unavailable ? missionRefreshUnavailable : '');
-    if (link && !unavailable) finishMissionLink(link);
-    if (unavailable && !first) return false;
+    incomplete ||= !missionListReads.get(showingArchived)?.result;
+    if (link && !incomplete) finishMissionLink(link);
+    updateMissionRefreshStatus();
+    if (incomplete && !first) return false;
   }
   function pollVisibleWorkspace(workspace, refreshWorkspace, status, failureMessage) {
     const visible = () => !document.hidden && !workspace.hidden;
