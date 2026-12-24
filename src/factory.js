@@ -1187,10 +1187,27 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         const checkpoint = mission.publicationReviewCheckpoint;
         if (!checkpoint) return;
         const lookupSignal = AbortSignal.any([signal, AbortSignal.timeout(4000)]);
-        let pull = await lookupMissionPull(mission, lookupSignal);
-        for (let attempt = 0; pushed && pull.state === 'OPEN' && pull.headRefOid === checkpoint.original && attempt < 3; attempt++) {
-          await delay(200 * 2 ** attempt, undefined, { signal: lookupSignal });
+        let pull;
+        try {
           pull = await lookupMissionPull(mission, lookupSignal);
+          if (!pushed && pull.state === 'OPEN' && pull.headRefOid === checkpoint.original) {
+            const refs = await runGit(lookupSignal, engineering, 'ls-remote', '--exit-code', '--', remote.remote,
+              `refs/heads/${mission.branch}`);
+            const head = refs.split(/\s/)[0];
+            if (head !== checkpoint.original && head !== checkpoint.replacement) {
+              throw new Error('The remote branch changed while confirming publication');
+            }
+            pushed = head === checkpoint.replacement;
+          }
+          for (let attempt = 0; pushed && pull.state === 'OPEN' && pull.headRefOid === checkpoint.original && attempt < 3; attempt++) {
+            await delay(200 * 2 ** attempt, undefined, { signal: lookupSignal });
+            pull = await lookupMissionPull(mission, lookupSignal);
+          }
+        } catch {
+          signal.throwIfAborted();
+          throw Object.assign(new Error('Could not confirm the PR head for the publication review scan'), {
+            failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
+          });
         }
         if (pull.state !== 'OPEN' || ![checkpoint.original, checkpoint.replacement].includes(pull.headRefOid)) {
           throw Object.assign(new Error('The linked PR changed while confirming published review comments'), {

@@ -57,6 +57,7 @@ async function fixture(t, {
   const engineeringInputs = [];
   const publishedHeads = [];
   const reviewedHeads = [];
+  let replacementLookups = 0;
   const data = join(root, 'factory');
   const repository = 'owner/test';
   let mergedCandidate;
@@ -370,7 +371,10 @@ async function fixture(t, {
           throw new Error('GitHub lookup temporarily unavailable');
         }
         const published = (mergedCandidate ?? publishedCandidate);
-        const head = reviewDuringPush && published ? await git(remote, 'rev-parse', published.branch) : published?.candidate;
+        let head = reviewDuringPush && published ? await git(remote, 'rev-parse', published.branch) : published?.candidate;
+        if (reviewDuringPush && published && head !== published.candidate && ++replacementLookups === 1) {
+          head = published.candidate;
+        }
         return {
           state: mergedCandidate ? 'MERGED' : 'OPEN',
           headRefOid: head,
