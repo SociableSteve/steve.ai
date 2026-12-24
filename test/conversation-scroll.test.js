@@ -4,38 +4,73 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 
 const source = await readFile(new URL('../src/conversation-ui.js', import.meta.url), 'utf8');
+
 class Element {
-  constructor() { this.children = []; this.attributes = {}; this.dataset = {}; this.listeners = {}; this.hidden = false; this.textContent = ''; this.scrollTop = 0; this.scrollHeight = 100; this.clientHeight = 100; }
-  contains(e) { return this===e || this.children.includes(e); }
-  append(child) { this.children.push(child); child.parentNode = this; }
+  constructor(tag = 'div') {
+    this.tagName = tag; this.children = []; this.dataset = {}; this.attributes = {}; this.listeners = {};
+    this.textContent = ''; this.hidden = false; this.scrollTop = 0; this.scrollHeight = 1000;
+    this.clientHeight = 400; this.value = ''; this.parentNode = null;
+  }
+  append(child) { if (typeof child === 'string') child = new Element('#text'); child.parentNode = this; this.children.push(child); }
   replaceChildren() { this.children = []; }
+  setAttribute(key, value) { this.attributes[key] = value; }
+  removeAttribute(key) { delete this.attributes[key]; }
+  getAttribute(key) { return this.attributes[key]; }
   addEventListener(type, fn) { this.listeners[type] = fn; }
-  setAttribute(k, v) { this.attributes[k] = v; }
-  removeAttribute() {}
-  getAttribute(k) { return this.attributes[k] ?? null; }
-  querySelector() { return new Element(); }
+  querySelector() { return new Element('button'); }
+  contains() { return false; }
   focus() {}
 }
-function boot() {
-  const ids = ['conversation-workspace','mission-workspace','conversations-nav','missions-nav','conversation-list','conversation-search','conversation-list-empty','active-conversations-tab','archived-conversations-tab','archive-conversation','new-conversation','thread-title','rename-conversation','conversation-rename','conversation-name','rename-error','thread-target','conversation-log','thread-content','thread-empty','transcript','thread-state','conversation-refresh-status','conversation-error','conversation-form','conversation-input','conversation-send','stop-conversation-reply','new-reply-action','jump-to-reply','conversation-list','cancel-rename'];
-  const elements = new Map(ids.map(id => [id, new Element()]));
-  elements.get('conversation-search').value=''; elements.get('conversation-input').value='';
-  elements.get('conversation-rename').querySelector = () => new Element();
-  const doc = { getElementById: id => elements.get(id), createElement: () => new Element(), activeElement: null, addEventListener() {} };
-  const context = { document: doc, window: { addEventListener() {} }, location: { hash: '' }, sessionStorage: { getItem:()=>null,setItem(){},removeItem(){} }, crypto:{randomUUID:()=> 'x'}, URL,URLSearchParams,Map,Set,Promise,JSON,Boolean,encodeURIComponent,console,AbortController,setTimeout:()=>0,clearTimeout(){},missionRefreshStatus:new Element(), missionRefreshUnavailable:'', globalThis:null, fetch: async url => ({ok:true,json:async()=> url==='/api/conversations'?[]:{id:'t',title:'T',messages:[],status:'idle'}}), add(parent,tag,text){const e=new Element();e.tagName=tag;if(text)e.textContent=text;parent.append(e);return e;}, requestSignal:()=>undefined, setMissionLink(){}, renderMissionList(){}, refresh:async()=>{},setRefreshStatus(){},pollVisibleWorkspace(){} };
-  context.globalThis=context; vm.createContext(context); vm.runInContext(source,context);
-  return elements;
-}
-test('new messages follow the bottom but preserve a scrolled-up reading position', async () => {
-  const elements=boot(), content=elements.get('thread-content');
-  await new Promise(resolve=>setImmediate(resolve));
-  content.scrollHeight=500; content.clientHeight=100; content.scrollTop=400;
-  elements.get('transcript').scrollHeight=500;
-  // Exercise the production scroll-position rule via the listener attached to the content area.
-  content.scrollTop=400; content.listeners.scroll();
-  assert.equal(elements.get('new-reply-action').hidden,true);
-  // A message render triggered by incoming updates must retain a reader's non-bottom position.
-  assert.match(source,/if \(changedThread \|\| nearBottom\) showLatestMessage\(\)/);
-  content.scrollTop=100; content.listeners.scroll();
-  assert.equal(elements.get('new-reply-action').hidden,true);
+const element = tag => new Element(tag);
+
+test('production conversation rendering follows incoming messages at bottom and preserves reader position near the threshold', async () => {
+  const ids = [...source.matchAll(/byId\('([^']+)'\)/g)].map(match => match[1]);
+  const elements = new Map(ids.map(id => [id, element(id.includes('form') ? 'form' : 'div')]));
+  elements.get('conversation-workspace').hidden = false;
+  elements.get('conversation-rename').hidden = true;
+  elements.get('conversation-search').value = '';
+  const content = elements.get('thread-content');
+  content.scrollHeight = 1000; content.clientHeight = 400;
+  const thread = { id: 'conversation', title: 'A thread', status: 'idle', messages: [
+    { role: 'Human', text: 'Initial message' }
+  ], missions: [] };
+  const context = {
+    document: { getElementById: id => elements.get(id), createElement: element, activeElement: element('body') },
+    window: { addEventListener() {} }, location: { hash: '#conversation/conversation' },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} }, crypto: { randomUUID: () => 'uuid' },
+    URL, URLSearchParams, Map, Set, Promise, JSON, Boolean, encodeURIComponent, AbortController,
+    fetch: async url => ({ ok: true, json: async () => url === '/api/conversations' ? [thread] : thread }),
+    setTimeout() { return 1; }, clearTimeout() {}, console,
+    add: (parent, tag, text) => { const child = element(tag); if (text !== undefined) child.textContent = text; parent.append(child); return child; },
+    requestSignal: () => undefined, setMissionLink() {}, renderMissionList() {}, refresh: async () => {},
+    missionRefreshStatus: element('p'), setRefreshStatus() {}, pollVisibleWorkspace() {}, globalThis: null
+  };
+  context.globalThis = context;
+  vm.createContext(context);
+  vm.runInContext(source.replace('  void route();', '  globalThis.testRender = renderConversation;'), context);
+  await new Promise(resolve => setImmediate(resolve));
+  const render = context.testRender;
+  const renderIncoming = (text) => {
+    thread.messages.push({ role: 'Product Owner', text });
+    render({ ...thread, messages: [...thread.messages] });
+  };
+
+  content.scrollHeight = 1000; content.clientHeight = 400; content.scrollTop = 600;
+  renderIncoming('At bottom');
+  assert.equal(content.scrollTop, 1000);
+  assert.equal(elements.get('transcript').children.length, 2);
+
+  for (const { distance, shouldFollow } of [
+    { distance: 0, shouldFollow: true },
+    { distance: 1, shouldFollow: true },
+    { distance: 119, shouldFollow: false },
+    { distance: 120, shouldFollow: false },
+    { distance: 121, shouldFollow: false }
+  ]) {
+    content.scrollHeight = 2000; content.clientHeight = 400;
+    content.scrollTop = 2000 - 400 - distance;
+    const before = content.scrollTop;
+    renderIncoming(`Distance ${distance}`);
+    assert.equal(content.scrollTop, shouldFollow ? 2000 : before, `distance ${distance}`);
+  }
 });

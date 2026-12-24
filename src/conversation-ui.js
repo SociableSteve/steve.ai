@@ -206,7 +206,7 @@
     if (!log.hidden) log.href = `/api/conversations/${encodeURIComponent(thread.id)}/log`;
     else log.removeAttribute('href');
   }
-  const nearLatestMessage = () => content.scrollHeight - content.scrollTop - content.clientHeight < 120;
+  const nearLatestMessage = () => content.scrollHeight - content.scrollTop - content.clientHeight <= 1;
   function showLatestMessage() {
     content.scrollTop = content.scrollHeight;
     newReplyAction.hidden = true;
