@@ -321,6 +321,55 @@ test('mission filters narrow the list and direct links reveal a filtered mission
   assert.equal(await page.locator('#mission-building > details').evaluate(details => details.open), true);
 });
 
+test('temporary workspace refresh failures keep the transcript, diagnostics and mission cards visible', async t => {
+  const thread = {
+    id: 'release', title: 'Release thread', status: 'blocked',
+    messages: [{ role: 'Human', text: 'Check the current release' }],
+    error: { message: 'The provider rejected this request.', failure: {
+      kind: 'provider-policy', requestId: 'req_keep_visible'
+    } }
+  };
+  const threads = [thread];
+  const mission = { id: 'build', status: 'implementation', brief: { objective: 'Build the report' } };
+  const server = web({
+    listSummaries: () => [mission],
+    conversation: {
+      list: () => threads,
+      get: (_id, after) => ({ ...thread, messages: thread.messages.slice(after) })
+    }
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}/#conversation/release`);
+  await page.getByText('req_keep_visible', { exact: true }).waitFor();
+  const conversationOutage = page.getByText('Live conversation updates are unavailable. Retrying…');
+  const failRefresh = route => route.abort();
+  await page.route('**/api/conversations/release?after=1', failRefresh);
+  threads.push({ id: 'next', title: 'Another conversation', status: 'ready' });
+  await conversationOutage.waitFor();
+  await page.getByRole('link', { name: 'Another conversation' }).waitFor();
+  assert.equal(await page.getByText('Check the current release', { exact: true }).isVisible(), true);
+  assert.equal(await page.getByText('req_keep_visible', { exact: true }).isVisible(), true);
+  await page.unroute('**/api/conversations/release?after=1', failRefresh);
+  await conversationOutage.waitFor({ state: 'hidden' });
+
+  await page.getByRole('link', { name: 'Missions', exact: true }).click();
+  await page.getByRole('heading', { name: 'Build the report' }).waitFor();
+  await page.route('**/api/missions', failRefresh);
+  const missionOutage = page.getByText('Live mission updates are unavailable. Retrying…');
+  await missionOutage.waitFor();
+  await page.getByRole('searchbox', { name: 'Search missions' }).fill('report');
+  assert.equal(await missionOutage.isVisible(), true);
+  assert.equal(await page.getByRole('heading', { name: 'Build the report' }).isVisible(), true);
+  await page.unroute('**/api/missions', failRefresh);
+  mission.status = 'delivered';
+  await missionOutage.waitFor({ state: 'hidden' });
+  await page.locator('#mission-build[data-tone="complete"]').waitFor();
+});
+
 test('a conversation can be renamed and retains its transcript', async t => {
   const thread = {
     id: 'release', title: 'First message', status: 'ready',
@@ -390,10 +439,14 @@ test('an authenticated browser can download the full conversation evidence', asy
     messages: [{ role: 'Human', text: 'Check the report.' }]
   };
   let detailUnavailable = false;
+  let listUnavailable = false;
   const event = { role: 'Product Owner', message: 'Shell command', evidence: { output: 'Report evidence' } };
   const server = web({
     conversation: {
-      list: () => [thread],
+      list() {
+        if (listUnavailable) throw new Error('Conversation list unavailable');
+        return [thread];
+      },
       get(_id, after) {
         if (detailUnavailable) throw Object.assign(new Error('The previous outcome is unavailable'), { status: 503 });
         return { ...thread, messages: thread.messages.slice(after) };
@@ -415,6 +468,11 @@ test('an authenticated browser can download the full conversation evidence', asy
   const content = JSON.parse(await readFile(await download.path(), 'utf8'));
   assert.deepEqual(content.events, [event]);
   assert.deepEqual(content.messages, thread.messages);
+  listUnavailable = true;
+  await page.reload();
+  await page.getByText('The conversation list could not refresh. Retrying…', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('link', { name: 'Download conversation log', exact: true }).isVisible(), true);
+  listUnavailable = false;
   detailUnavailable = true;
   await page.reload();
   await page.getByText('The previous outcome is unavailable', { exact: true }).waitFor();
