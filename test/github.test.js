@@ -443,6 +443,42 @@ test('the configured assurance workflow dispatches against a matching PR and reu
   assert.equal(calls.filter(args => args[0] === 'workflow').length, 1);
 });
 
+test('assurance preflight and monitoring classify temporary and permanent read errors without dispatching', async () => {
+  const key = 'c'.repeat(64);
+  const proof = { number: 1, branch, candidate, baseCommit: target, key, summary: 'Verified candidate' };
+  for (const [message, expectedReads, deferrable] of [
+    ['HTTP 502: Bad Gateway', 3, true],
+    ['HTTP 429: Too Many Requests', 1, true],
+    ['GraphQL: API rate limit exceeded for user ID 1234.', 1, true],
+    ['Resource not accessible by integration (HTTP 403)', 1, false]
+  ]) {
+    for (const failedRead of ['pr', 'api']) {
+      const original = new Error(message);
+      let reads = 0;
+      const remote = github({
+        repository: 'example/workspace', base: 'main', checks: ['test'],
+        assuranceWorkflow: 'factory-assurance.yml', pollMs: 1, waitMs: 500,
+        async execute(_file, args) {
+          assert.ok(['pr', 'api'].includes(args[0]), 'A failed preflight must never dispatch the workflow');
+          if (args[0] === failedRead) {
+            reads++;
+            throw original;
+          }
+          return JSON.stringify(checked);
+        }
+      });
+      const matches = error => deferrable ? error.failure?.kind === 'github-ci-unavailable' &&
+        error.failure.reason === message && Date.parse(error.failure.until) > Date.now() : error === original;
+      await assert.rejects(remote.publishAssurance(proof, { deferPending: true }), matches);
+      assert.equal(reads, expectedReads);
+      if (failedRead === 'api') {
+        await assert.rejects(remote.checkAssuranceStatus(candidate, key), matches);
+        assert.equal(reads, expectedReads * 2);
+      }
+    }
+  }
+});
+
 test('an observed target advance ends the CI wait so a candidate can be reconciled', async () => {
   const remote = github({
     repository: 'example/workspace', base: 'main', checks: ['test'],
