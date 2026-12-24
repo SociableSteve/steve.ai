@@ -279,13 +279,42 @@ test('startup resumes a verified-safe interruption only after deferred evidence 
   assert.equal(owner.get(first.id).deferredReplyEvent, undefined);
   assert.equal(rows.get(first.id).deferredReplyEvent.replyAttemptId, first.activeReplyAttemptId);
   assert.equal(modelCalls, 0);
-  await owner.close();
   unavailable = false;
-  const recovered = reopen();
-  t.after(() => recovered.close());
-  await until(() => recovered.get(first.id), item => item.status === 'ready');
+  owner.rename(first.id, 'Report notes');
+  await until(() => owner.get(first.id), item => item.status === 'ready');
   assert.equal(evidence[0].replyAttemptId, first.activeReplyAttemptId);
+  assert.equal(owner.get(first.id).title, 'Report notes');
   assert.equal(modelCalls, 1);
+});
+
+test('delayed safe journaling leaves the reply retryable when startup recovery is disabled', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-delayed-journal-'));
+  const store = missionStore(data);
+  const id = '0eec3a8b-fdcf-45d7-92e3-574b4e56961d';
+  const replyAttemptId = 'cdb9a21b-5f86-47cf-b513-15e9118785cf';
+  store.saveConversation({ id, status: 'working', activeReplyAttemptId: replyAttemptId,
+    messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }] });
+  store.saveUnresolvedReply(id, { status: 'interrupted', safeReplyRecovery: true, event: {
+    role: 'Runtime', at: new Date().toISOString(), message: 'Product Owner reply interrupted', replyAttemptId,
+    evidence: { message: 'The factory stopped.' }
+  } });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  let readable = false;
+  const owner = conversations({ store: { ...store, readConversation(id) {
+    if (!readable) throw new Error('Temporary unavailable storage');
+    return store.readConversation(id);
+  } }, repository: 'example/workspace', base: 'main', recoverOnStartup: false, listMissions: () => [],
+  agent() { assert.fail('Startup recovery is disabled'); } });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { recursive: true, force: true });
+  });
+  readable = true;
+  t.mock.timers.tick(5001);
+  assert.equal(owner.get(id).status, 'interrupted');
+  assert.equal(store.readConversation(id).safeReplyRecovery, undefined);
+  assert.deepEqual(store.unresolvedReplies(), []);
 });
 
 async function fixture(t, agent, setupRemote, limits = {}) {
