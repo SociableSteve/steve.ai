@@ -137,10 +137,10 @@ export function missionStore(data, prices = modelPrices()) {
   }
   const events = (id, after = 0) => eventsAfter.all(id, after).map(row => priced(parse(row)));
   const hydrate = mission => ({ ...mission, events: events(mission.id) });
-  function eventSnapshot(id, last, selectBatch) {
+  function eventSnapshot(id, last, selectBatch, readEvent = parse) {
     const through = last.get(id).sequence ?? 0;
     const batch = after => selectBatch.all(id, after, through)
-      .map(row => ({ sequence: row.sequence, event: priced(parse(row)) }));
+      .map(row => ({ sequence: row.sequence, event: readEvent(row) }));
     const first = batch(0);
     return (function* () {
       let rows = first;
@@ -301,16 +301,17 @@ export function missionStore(data, prices = modelPrices()) {
         if (!staged.length) return [id, readOutcome(canonical)];
         stagedOutcomeFiles.set(id, staged);
         const records = names.map(name => ({ name, outcome: readOutcome(join(location, name)) }));
-        let active, remaining;
+        let active, settled, remaining;
         try {
           const row = getConversation.get(id);
           const conversation = row && parse(row);
           active = conversation?.activeReplyAttemptId;
+          settled = conversation?.status === 'ready' && !active;
           const deferred = conversation?.deferredReplyEvent?.eventId;
           remaining = records.filter(({ outcome }) => !outcome.event.eventId ||
             outcome.event.eventId !== deferred && !hasConversationEvent.get(id, outcome.event.eventId));
         } catch { return [id, { stageValidationPending: true }]; }
-        if (!remaining.length) {
+        if (settled || !remaining.length) {
           removeUnresolvedReply(id);
           return;
         }
@@ -383,7 +384,8 @@ export function missionStore(data, prices = modelPrices()) {
     },
     exportMission(id) {
       const row = get.get(id);
-      return row && { metadata: parse(row), events: eventSnapshot(id, lastMissionEvent, missionEventBatch) };
+      return row && { metadata: parse(row),
+        events: eventSnapshot(id, lastMissionEvent, missionEventBatch, event => priced(parse(event))) };
     },
     save,
     append(mission, events, conversation) {
