@@ -465,13 +465,14 @@
   }
   function providerRejection(failure) {
     if (!failure || !(failure.kind?.startsWith('provider-') || failure.rejectionUnclassified ||
-        failure.kind === 'model-transport' && failure.clientRequestId ||
+        failure.clientRequestId ||
         failure.kind === 'transient' && failure.httpStatus)) return null;
     const heading = failure.kind === 'provider-policy' ? 'Provider policy rejection' :
       failure.rejectionUnclassified ? 'Unclassified provider rejection' :
       failure.kind === 'model-transport' ? 'Provider connection failed' :
       failure.kind === 'transient' ? 'Temporary provider failure' :
-      failure.kind === 'provider-quota' ? 'Provider quota exhausted' : 'Provider request rejected';
+      failure.kind === 'provider-quota' ? 'Provider quota exhausted' :
+      failure.kind?.startsWith('provider-') ? 'Provider request rejected' : 'Model execution details';
     const advice = failure.kind === 'provider-policy'
       ? 'The provider did not identify the exact trigger. Use the available request IDs and timestamp when asking OpenAI to investigate.'
       : failure.rejectionUnclassified ? 'The provider response did not contain enough information to classify the rejection.'

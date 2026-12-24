@@ -171,6 +171,30 @@ test('a queued provider cooldown shows the retry time on the mission card', asyn
   await card.getByText(`The model provider paused requests. Delivery resumes after ${formatted}`, { exact: true }).waitFor();
 });
 
+test('a mission can copy a client identifier when the model response could not be decoded', async t => {
+  const clientRequestId = 'bf29eb68-bc64-47a4-8fc2-c7aff792df25';
+  const server = web({
+    listSummaries: () => [{
+      id: 'bad-envelope', status: 'blocked', brief: { objective: 'Check delivery health' },
+      blocker: {
+        during: 'implementation', reason: 'Model API returned an invalid JSON envelope',
+        failure: { kind: 'model-response', model: 'gpt-6-luna', clientRequestId }
+      }
+    }]
+  }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ permissions: ['clipboard-read', 'clipboard-write'] });
+  await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
+  await page.getByRole('heading', { name: 'Model execution details' }).waitFor();
+  await page.getByRole('button', { name: 'Copy diagnostic details' }).click();
+  await page.getByText('Copied.').waitFor();
+  const clipboard = await page.evaluate(() => navigator.clipboard.readText());
+  assert.ok(clipboard.includes('Client request ID ' + clientRequestId));
+});
+
 test('the mission card identifies checks that are still pending', async t => {
   const server = web({
     listVisible: () => [{
