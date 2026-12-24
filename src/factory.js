@@ -1218,16 +1218,19 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
   }
   async function reconcileDeployment(snapshot, signal) {
     const deadline = Date.parse(snapshot.deployment.until);
+    const finalObservation = deadline <= Date.now();
     let outcome;
     let lookupError;
     if (snapshot.target?.repository !== repository || snapshot.target?.base !== base) {
       outcome = { state: 'unconfirmed', reason: 'The configured GitHub target changed.' };
     } else if (!remote.lookupDeployment || snapshot.deployment.environment !== remote.deploymentEnvironment) {
       outcome = { state: 'unconfirmed', reason: 'The configured GitHub deployment environment changed.' };
-    } else if (deadline > Date.now()) {
+    } else if (Number.isFinite(deadline)) {
       try {
+        const timeout = finalObservation ? 2000 : Math.max(1, Math.min(10_000, deadline - Date.now()));
         outcome = await remote.lookupDeployment(snapshot.mergeCommit, {
-          signal: AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, Math.min(10_000, deadline - Date.now())))])
+          signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
+          ...(finalObservation && { before: snapshot.deployment.until })
         });
       } catch (error) {
         lookupError = error;
@@ -1238,7 +1241,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     const waiting = mission?.deployment;
     if (mission?.mergeCommit !== snapshot.mergeCommit || waiting?.state !== 'pending' ||
         waiting.until !== snapshot.deployment.until) return;
-    if (!outcome && !(deadline > Date.now())) {
+    if (!outcome && (finalObservation || !Number.isFinite(deadline))) {
       outcome = { state: 'unconfirmed', reason: 'GitHub did not confirm deployment within the configured wait.' };
     }
     if (outcome) {

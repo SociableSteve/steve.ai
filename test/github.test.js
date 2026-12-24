@@ -96,6 +96,32 @@ test('deployment observation reads only the configured environment and exact mer
   ]);
 });
 
+test('deployment history can recover a success before the deadline across later attempts', async () => {
+  const before = '2026-12-24T09:00:00Z';
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], deploymentEnvironment: 'staging',
+    async execute(_file, args) {
+      if (args[1].includes('deployments?')) return JSON.stringify([
+        { id: 16, created_at: '2026-12-24T09:01:00Z' },
+        { id: 15, created_at: '2026-12-24T08:59:00Z' },
+        { id: 14, created_at: '2026-12-24T08:58:00Z' }
+      ]);
+      if (args[1].endsWith('15/statuses')) return JSON.stringify([
+        { state: 'success', created_at: '2026-12-24T09:01:00Z' },
+        { state: 'queued', created_at: '2026-12-24T08:59:00Z' }
+      ]);
+      assert.ok(args[1].endsWith('14/statuses'));
+      return JSON.stringify([
+        { state: 'inactive', created_at: '2026-12-24T09:02:00Z' },
+        { state: 'success', created_at: '2026-12-24T08:58:30Z', environment_url: 'https://staging.example.com' }
+      ]);
+    }
+  });
+  assert.deepEqual(await remote.lookupDeployment(target, { before }), {
+    state: 'success', githubState: 'success', url: 'https://staging.example.com'
+  });
+});
+
 test('GitHub billing blocks a required hosted job only when it never started', async () => {
   const jobId = 42;
   const detailsUrl = `https://github.com/example/workspace/actions/runs/120/job/${jobId}`;

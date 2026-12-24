@@ -547,6 +547,16 @@ test('a stalled deployment lookup does not consume another deployment deadline',
   assert.equal(f.factory.detail(first).deployment.state, 'pending');
 });
 
+test('startup after the wait recovers a deployment that succeeded within the deadline', async t => {
+  const f = await fixture(t, { observeDeployment: true, deploymentWaitMs: 350 });
+  const id = await submit(f.url);
+  const merged = await waitFor(f.factory, id, ['delivered']);
+  f.confirmDeployment(merged.mergeCommit);
+  const reopened = await f.restartAfterShutdown({ downtimeMs: 400 });
+  assert.ok(Date.parse(merged.deployment.until) < Date.now());
+  await waitFor(reopened, id, ['delivered'], mission => mission.deployment.state === 'success');
+});
+
 test('a deployment wait expires or ends when the configured environment changes', async t => {
   for (const environmentChanges of [false, true]) {
     const f = await fixture(t, { observeDeployment: true, deploymentWaitMs: environmentChanges ? 3000 : 120 });

@@ -123,14 +123,19 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     return true;
   }
 
-  async function lookupDeployment(mergeCommit, { signal } = {}) {
+  async function lookupDeployment(mergeCommit, { signal, before } = {}) {
     const query = new URLSearchParams({ sha: mergeCommit, environment: deploymentEnvironment });
     const deployments = await read(() => api(`deployments?${query}`, signal), signal);
-    if (!deployments.length) return;
-    const [status] = await read(() => api(`deployments/${deployments[0].id}/statuses`, signal), signal);
-    if (!['success', 'failure', 'error', 'inactive'].includes(status?.state)) return;
-    const state = status.state === 'inactive' ? 'unconfirmed' : status.state === 'success' ? 'success' : 'failed';
-    return { state, githubState: status.state, url: status.log_url || status.environment_url };
+    const cutoff = Date.parse(before);
+    const eligible = before ? deployments.filter(deployment => Date.parse(deployment.created_at) <= cutoff) : deployments.slice(0, 1);
+    for (const deployment of eligible) {
+      const statuses = await read(() => api(`deployments/${deployment.id}/statuses`, signal), signal);
+      const status = before ? statuses.find(status => Date.parse(status.created_at) <= cutoff &&
+        ['success', 'failure', 'error'].includes(status.state)) : statuses[0];
+      if (!['success', 'failure', 'error', 'inactive'].includes(status?.state)) continue;
+      const state = status.state === 'inactive' ? 'unconfirmed' : status.state === 'success' ? 'success' : 'failed';
+      return { state, githubState: status.state, url: status.log_url || status.environment_url };
+    }
   }
 
   return {
