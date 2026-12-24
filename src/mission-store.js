@@ -226,6 +226,7 @@ export function missionStore(data, prices = modelPrices()) {
     return join(location, name);
   }
   const stagedOutcomeFiles = new Map();
+  const stagedWrites = new Map();
   function syncOutcomeDirectory() {
     const directory = openSync(location, 'r');
     try { fsyncSync(directory); }
@@ -234,17 +235,27 @@ export function missionStore(data, prices = modelPrices()) {
 
   function saveUnresolvedReply(id, outcome) {
     const path = outcomePath(id);
-    const temporary = path + '.' + randomUUID();
-    let flushed = false;
+    const identity = outcome.event.eventId ?? outcome.event.replyAttemptId;
+    const previous = stagedWrites.get(id);
+    const reusable = previous && previous.identity === identity;
+    const temporary = reusable ? previous.path : path + '.' + randomUUID();
+    let flushed = reusable;
     try {
-      writeFileSync(temporary, JSON.stringify(outcome), { mode: 0o600, flag: 'wx', flush: true });
-      flushed = true;
-      const staged = stagedOutcomeFiles.get(id) ?? [];
-      stagedOutcomeFiles.set(id, [...staged, basename(temporary)]);
+      if (!reusable) {
+        writeFileSync(temporary, JSON.stringify(outcome), { mode: 0o600, flag: 'wx', flush: true });
+        flushed = true;
+        stagedWrites.set(id, { identity, path: temporary });
+        const staged = stagedOutcomeFiles.get(id) ?? [];
+        stagedOutcomeFiles.set(id, [...staged, basename(temporary)]);
+      }
       syncOutcomeDirectory();
       renameSync(temporary, path);
-      stagedOutcomeFiles.set(id, staged);
+      stagedWrites.delete(id);
+      stagedOutcomeFiles.set(id, (stagedOutcomeFiles.get(id) ?? []).filter(name => name !== basename(temporary)));
       syncOutcomeDirectory();
+    } catch (error) {
+      if (flushed) error.journalRetained = true;
+      throw error;
     } finally {
       if (!flushed) rmSync(temporary, { force: true });
     }
@@ -290,21 +301,21 @@ export function missionStore(data, prices = modelPrices()) {
         if (!staged.length) return [id, readOutcome(canonical)];
         stagedOutcomeFiles.set(id, staged);
         const records = names.map(name => ({ name, outcome: readOutcome(join(location, name)) }));
-        let active, deferred, committed;
+        let active, remaining;
         try {
           const row = getConversation.get(id);
           const conversation = row && parse(row);
           active = conversation?.activeReplyAttemptId;
-          deferred = conversation?.deferredReplyEvent?.eventId;
-          committed = records.every(({ outcome }) => outcome.event.eventId &&
-            (outcome.event.eventId === deferred || hasConversationEvent.get(id, outcome.event.eventId)));
+          const deferred = conversation?.deferredReplyEvent?.eventId;
+          remaining = records.filter(({ outcome }) => !outcome.event.eventId ||
+            outcome.event.eventId !== deferred && !hasConversationEvent.get(id, outcome.event.eventId));
         } catch { return [id, { stageValidationPending: true }]; }
-        if (committed) {
+        if (!remaining.length) {
           removeUnresolvedReply(id);
           return;
         }
-        const matching = records.filter(({ outcome }) => outcome.event.replyAttemptId === active).map(({ outcome }) => outcome);
-        if (!matching.length || records.some(({ name, outcome }) => stagedOutcomeName.test(name) && outcome.event.replyAttemptId !== active) ||
+        const matching = remaining.filter(({ outcome }) => outcome.event.replyAttemptId === active).map(({ outcome }) => outcome);
+        if (!matching.length || remaining.some(({ name, outcome }) => stagedOutcomeName.test(name) && outcome.event.replyAttemptId !== active) ||
             new Set(matching.map(outcome => JSON.stringify(outcome))).size !== 1) {
           throw new Error('Staged conversation outcome does not identify a single active reply');
         }
@@ -317,9 +328,10 @@ export function missionStore(data, prices = modelPrices()) {
   }
 
   function removeUnresolvedReply(id) {
-    rmSync(outcomePath(id), { force: true });
     for (const name of stagedOutcomeFiles.get(id) ?? []) rmSync(join(location, name), { force: true });
     stagedOutcomeFiles.delete(id);
+    stagedWrites.delete(id);
+    rmSync(outcomePath(id), { force: true });
   }
 
   return {

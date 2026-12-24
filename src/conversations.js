@@ -67,12 +67,17 @@ function reviewRequired(failure) {
   return failure?.kind === 'provider-policy' || failure?.rejectionUnclassified === true;
 }
 
-function diagnostics(failure, at) {
+function diagnostics(failure, at, observedRequest) {
   const { kind, httpStatus, code, requestId, clientRequestId, model, turn, bodyBytes, policySignal, receivedAt, rejectionUnclassified,
     parameter, stage } = failure;
+  const request = failure.requestShape ?? failure.request ?? observedRequest;
+  const requestShape = request && {
+    responseFormat: request.responseFormat, maxCompletionTokens: request.maxCompletionTokens,
+    toolCount: request.toolCount, parallelToolCalls: request.parallelToolCalls, reasoningEffort: request.reasoningEffort
+  };
   return { kind, httpStatus, code, requestId, clientRequestId, model, role: 'Product Owner', parameter, stage,
     turn: turn ?? failure.request?.turn, bodyBytes: bodyBytes ?? failure.request?.bodyBytes,
-    policySignal, receivedAt: receivedAt ?? at, rejectionUnclassified };
+    policySignal, receivedAt: receivedAt ?? at, rejectionUnclassified, requestShape };
 }
 
 function repositoryReferences(message, repository) {
@@ -119,6 +124,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   const unsaved = new Map();
   const uncertainReplies = new Map(store.unresolvedReplies?.());
   const savedJournals = new Map([...uncertainReplies].map(([id, outcome]) => [id, outcome?.event?.replyAttemptId]));
+  const stagedJournals = new Set();
   const reconcileAfter = new Map();
   const interrupted = new Map();
   const evidenceRetries = new Map();
@@ -430,12 +436,13 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     } catch (error) {
       try {
         const observed = turnEvents.findLast(event => event.evidence?.kind === error.failure?.kind &&
-          event.evidence?.requestId === error.failure?.requestId);
+          (error.failure?.clientRequestId ? event.evidence?.clientRequestId === error.failure.clientRequestId :
+            event.evidence?.requestId === error.failure?.requestId));
         const storedFailure = conversation.error?.failure;
         const interruption = requestPending && (conversation.deferredTurnEvents?.findLast(event =>
           event.message === 'Model transport failed') ?? turnEvents.findLast(event => event.message === 'Model request interrupted'));
         const failure = reviewRequired(error.failure) || (!storedFailure && error.failure)
-          ? diagnostics(error.failure, observed?.at ?? storedFailure?.receivedAt) : storedFailure ??
+          ? diagnostics(error.failure, observed?.at ?? storedFailure?.receivedAt, observed?.evidence?.request) : storedFailure ??
             (interruption && diagnostics({ ...interruption.evidence, kind: 'model-transport' }, interruption.at) || undefined);
         const requiresReview = reviewRequired(failure);
         const cancelled = conversation.cancelRequested === true;
@@ -593,6 +600,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       store.saveUnresolvedReply(id, outcome);
       savedJournals.set(id, attemptId);
     } catch (error) {
+      if (error.journalRetained) stagedJournals.add(id);
       console.error(`Could not retain conversation outcome ${id}: ${error.message}`);
     }
   }
@@ -618,8 +626,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         uncertainReplies.delete(id);
         reconcileAfter.delete(id);
         clearReplyJournal(id);
-        if (!initializing && !closed && saved && !pending.has(id) && !saved.deferredReplyEvent &&
-            (saved.status === 'working' || saved.providerEvidencePending)) recoverInterrupted(saved);
+        finishReconciledReply(saved);
         return true;
       }
       uncertainReplies.set(id, outcome);
@@ -643,17 +650,23 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     uncertainReplies.delete(id);
     reconcileAfter.delete(id);
     clearReplyJournal(id);
-    if (saved && !closed && !initializing && !pending.has(id) && !saved.deferredReplyEvent && !saved.safeReplyRecovery &&
-        (saved.status === 'working' || saved.providerEvidencePending)) recoverInterrupted(saved);
-    else if (saved) finishDelayedRecovery(saved);
+    finishReconciledReply(saved);
     return true;
   }
 
+  function finishReconciledReply(saved) {
+    if (!saved || initializing || closed || pending.has(saved.id)) return;
+    if (saved.deferredReplyEvent && !saveReplyEvent(saved, saved.deferredReplyEvent)) return;
+    if (saved.safeReplyRecovery) finishDelayedRecovery(saved);
+    else if (saved.status === 'working' || saved.providerEvidencePending) recoverInterrupted(saved);
+  }
+
   function clearReplyJournal(id) {
-    if (!savedJournals.has(id)) return;
+    if (!savedJournals.has(id) && !stagedJournals.has(id)) return;
     try {
       store.removeUnresolvedReply(id);
       savedJournals.delete(id);
+      stagedJournals.delete(id);
     } catch (error) {
       console.error(`Could not remove resolved conversation outcome ${id}: ${error.message}`);
     }
