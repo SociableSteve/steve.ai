@@ -2,9 +2,9 @@ import { randomUUID, createHash } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { gitTransport } from './git-transport.js';
 import { missionOutcome } from './mission-outcome.js';
 import { isActivity, missionStore } from './mission-store.js';
-import { run } from './process.js';
 import { conversations, validBrief } from './conversations.js';
 import { defaultModel } from './models.js';
 import { engineeringDefaults, publicationGuidance, repositoryGuidance, repositoryGuidanceInstructions } from './repository-guidance.js';
@@ -20,21 +20,14 @@ const recordedProductDecisions = mission => mission.events.filter(event => event
   event.message === 'Recorded product guidance').map(event => event.evidence);
 const requiresReview = failure => failure?.kind === 'provider-policy' || failure?.rejectionUnclassified === true;
 const stopRecovery = failure => requiresReview(failure) || failure?.retryDeferred ||
-  ['provider-request', 'provider-quota', 'github-review-required', 'assurance-no-progress'].includes(failure?.kind);
-const cleanGitEnv = {
-  ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
-  GIT_TERMINAL_PROMPT: '0'
-};
-const runGit = (signal, directory, ...args) => run('git', [
-  '-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=!gh auth git-credential', ...args
-], { cwd: directory, env: cleanGitEnv, signal });
-
-async function cloneBranch(signal, directory, workspace, remote, base) {
+  ['provider-request', 'provider-quota', 'github-review-required', 'github-git-authentication',
+    'assurance-no-progress'].includes(failure?.kind);
+async function cloneBranch(runGit, signal, directory, workspace, remote, base) {
   const args = ['clone', '--no-tags', '--single-branch', '--branch', base, '--', remote, workspace];
   try { await runGit(signal, directory, ...args); }
   catch (error) {
     signal.throwIfAborted();
-    if (existsSync(workspace) || !/Invalid username or token|Authentication failed/i.test(error.message)) throw error;
+    if (existsSync(workspace) || error.failure?.kind !== 'github-git-authentication') throw error;
     // Retry this read once with a different HTTP transport version. The same
     // configured credential and repository are used for both requests.
     await runGit(signal, directory, '-c', 'http.version=HTTP/1.1', ...args);
@@ -51,6 +44,8 @@ export function createFactory({ data, repository, base, agent, remote,
   }
   mkdirSync(data, { recursive: true, mode: 0o700 });
   const store = missionStore(data, prices);
+  const executeGit = gitTransport(remote.remote);
+  const runGit = (signal, directory, ...args) => executeGit(args, { cwd: directory, signal });
   async function lookupMissionPull(mission, signal) {
     const pull = await remote.lookup(mission.pr.number, { signal });
     if (pull.headRefName !== mission.branch || pull.baseRefName !== base || pull.isCrossRepository) {
@@ -258,7 +253,7 @@ An API policy or unclassified rejection always requires review and is never a re
     async function checkout(name) {
       mkdirSync(directory, { recursive: true });
       const workspace = join(directory, name);
-      await cloneBranch(signal, directory, workspace, remote.remote, base);
+      await cloneBranch(runGit, signal, directory, workspace, remote.remote, base);
       await git(workspace, 'remote', 'remove', 'origin');
       return workspace;
     }
@@ -475,6 +470,7 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
       let attempt = mission.deliveryAttempt ?? mission.events.filter(event => event.message === 'Reported delivery outcome').length;
       let assessedThisRun = false;
       let reusePublishedCandidate = false;
+      let reuseVerifiedCandidate = false;
       const failedAssessments = () => resources.failedAssessments.get(mission.candidate) ?? 0;
       function noteAssessment(passed) {
         if (passed) resources.failedAssessments.delete(mission.candidate);
@@ -585,13 +581,16 @@ For an engineering or assurance action, you may optionally include {model, model
               record(mission, 'Runtime', 'Could not refresh GitHub check evidence for the preserved candidate');
             }
           }
-          reusePublishedCandidate = ((parkedReview?.candidate === candidate && parkedReview?.number === mission.pr?.number) ||
-            (mission.recoveredOnStartup === true && previousBlocker?.during === 'ci')) &&
-            !autonomousRecovery && !operatorRequest && Boolean(mission.pr?.number) && !unfinished &&
+          const exactVerifiedCandidate = !autonomousRecovery && !operatorRequest && !unfinished &&
             baseBeforeIntegration === currentBase() && targetTip === currentBase() && evidenceApplies();
-          if (reusePublishedCandidate) {
-            // The verified commit was already published. Recheck the existing PR
-            // and its CI without recommissioning agents for the same evidence.
+          reusePublishedCandidate = exactVerifiedCandidate && Boolean(mission.pr?.number) &&
+            ((parkedReview?.candidate === candidate && parkedReview?.number === mission.pr.number) ||
+              (mission.recoveredOnStartup === true && previousBlocker?.during === 'ci'));
+          reuseVerifiedCandidate = exactVerifiedCandidate && !mission.pr?.number &&
+            ['queued', 'evaluation', 'publication'].includes(previousBlocker?.during) &&
+            previousBlocker?.failure?.kind === 'github-git-authentication';
+          if (reusePublishedCandidate || reuseVerifiedCandidate) {
+            // Keep the exact verification evidence when continuing at publication or CI.
             outcome = history.findLast(item => item?.action === 'ready') ??
               { action: 'ready', summary: 'Continuing previously verified delivery.' };
             assessedThisRun = true;
@@ -819,7 +818,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         mission.acceptance = { briefId: mission.briefId, candidate: mission.candidate, reason: acceptance.reason };
         record(mission, 'Product Owner', 'Accepted the candidate', mission.acceptance);
       }
-      if (!reusePublishedCandidate) await obtainAcceptance();
+      if (!reusePublishedCandidate && !reuseVerifiedCandidate) await obtainAcceptance();
       requireEvidence();
       async function requireCurrentBase() {
         const latest = await git(engineering, 'ls-remote', '--exit-code', remote.remote, `refs/heads/${base}`);
@@ -1153,9 +1152,8 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     const observer = targetObserver = new AbortController();
     try {
       // All missions keyed to this factory share the same target branch.
-      const latest = await run('git', ['-c', 'credential.helper=!gh auth git-credential',
-        'ls-remote', '--exit-code', remote.remote, `refs/heads/${base}`], {
-        env: cleanGitEnv, timeout: 15_000, signal: observer.signal
+      const latest = await executeGit(['ls-remote', '--exit-code', remote.remote, `refs/heads/${base}`], {
+        timeout: 15_000, signal: observer.signal
       });
       if (observer.signal.aborted) return;
       const revision = latest.split(/\s/)[0];
@@ -1351,7 +1349,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       try {
         const pull = mission && await lookupMissionPull(mission, signal);
         const branch = pull?.headRefName ?? base;
-        await cloneBranch(signal, directory, workspace, remote.remote, base);
+        await cloneBranch(runGit, signal, directory, workspace, remote.remote, base);
         const git = (directory, ...args) => runGit(signal, directory, ...args);
         const baseCommit = await git(workspace, 'rev-parse', 'HEAD');
         if (pull) {
