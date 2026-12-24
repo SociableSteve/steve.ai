@@ -3138,3 +3138,24 @@ test('a provider rejection received during shutdown remains blocked after restar
   assert.throws(() => reopened.conversation.retry(thread.id), /requires review/);
   assert.equal(calls, 1);
 });
+
+test('archiving separates a conversation from active listings without losing its messages', async () => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-archive-'));
+  try {
+    const store = missionStore(data);
+    const owner = conversations({ store, repository: 'example/workspace', base: 'main', recoverOnStartup: false,
+      agent: {}, lookupIssue: async () => {}, lookupPull: async () => {} });
+    const thread = owner.create();
+    thread.messages.push({ role: 'Human', text: 'Keep this history' });
+    store.saveConversation(thread);
+    owner.archive(thread.id, true);
+    assert.equal(owner.list().length, 0);
+    assert.equal(owner.list(true)[0].archived, true);
+    assert.equal(owner.get(thread.id).messages[0].text, 'Keep this history');
+    owner.archive(thread.id, false);
+    assert.equal(owner.list()[0].id, thread.id);
+    assert.equal(owner.get(thread.id).messages[0].text, 'Keep this history');
+    await owner.close();
+    store.close();
+  } finally { await rm(data, { recursive: true, force: true }); }
+});

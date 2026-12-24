@@ -7,6 +7,8 @@
   const list = byId('conversation-list');
   const search = byId('conversation-search');
   const listEmpty = byId('conversation-list-empty');
+  const archiveToggle = byId('conversation-archive-toggle');
+  const archiveAction = byId('archive-conversation');
   const createButton = byId('new-conversation');
   const title = byId('thread-title');
   const renameButton = byId('rename-conversation');
@@ -36,6 +38,7 @@
   const missionRefs = new Map();
   let listKey;
   let threads = [];
+  let showingArchived = false;
   let loadVersion = 0;
   let busy = false;
   const stopping = new Set();
@@ -222,6 +225,8 @@
     selected = thread;
     title.textContent = thread?.title ?? (selectedId ? 'Loading conversation…' : 'Product Owner');
     renameButton.hidden = !thread || !renameForm.hidden;
+    archiveAction.hidden = !thread;
+    archiveAction.textContent = thread?.archived ? 'Unarchive conversation' : 'Archive conversation';
     target.hidden = !thread?.target?.repository;
     target.textContent = thread?.target ? `${thread.target.repository} · ${thread.target.base}` : '';
     renderLogLink(thread ?? undefined);
@@ -316,7 +321,7 @@
     const messages = selected?.id === id ? selected.messages : [];
     const offset = messages.length;
     const [summaryResult, threadResult] = await Promise.allSettled([
-      api('/api/conversations'), id ? api(`/api/conversations/${encodeURIComponent(id)}${offset ? '?after=' + offset : ''}`) : null
+      api(`/api/conversations${showingArchived ? '?archived=true' : ''}`), id ? api(`/api/conversations/${encodeURIComponent(id)}${offset ? '?after=' + offset : ''}`) : null
     ]);
     if (version !== loadVersion || conversationWorkspace.hidden) return;
     if (summaryResult.status === 'fulfilled') {
@@ -338,6 +343,18 @@
     if (!message && summaryResult.status === 'rejected') message = 'The conversation list could not refresh. Retrying…';
     setRefreshStatus(refreshStatus, message);
   }
+
+  archiveToggle.addEventListener('click', async () => {
+    showingArchived = !showingArchived;
+    archiveToggle.textContent = showingArchived ? 'Show active conversations' : 'Show archived conversations';
+    listKey = undefined;
+    await load();
+  });
+  archiveAction.addEventListener('click', async () => {
+    if (!selectedId || !selected) return;
+    await api(`/api/conversations/${encodeURIComponent(selectedId)}/${selected.archived ? 'unarchive' : 'archive'}`, {});
+    await load();
+  });
 
   function select(id) {
     if (selectedId === id) return;
