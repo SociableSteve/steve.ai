@@ -51,7 +51,7 @@ export function providerRequestPending({ message, evidence }) {
   if (message === 'Model request started') return true;
   if (['Model request rejected', 'Model response', 'Model response could not be decoded'].includes(message) ||
       (message === 'Model transport failed' && evidence?.stage === 'request' &&
-        ['ECONNREFUSED', 'EAI_AGAIN'].includes(evidence.code))) return false;
+        ['ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND'].includes(evidence.code))) return false;
 }
 
 export function accumulateModelTotals(totals, events) {

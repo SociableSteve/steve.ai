@@ -126,8 +126,11 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     'The unconfirmed provider request outcome requires review';
   let persistenceTimer;
   let closed = false;
+  let initializing = true;
   const matchesTarget = thread => !thread.target ||
     (thread.target.repository === repository && thread.target.base === base);
+  const canRecoverReply = thread => recoverOnStartup && !thread.recoveredOnStartup && !thread.cancelRequested &&
+    !reviewRequired(thread.error?.failure) && matchesTarget(thread) && thread.messages.at(-1)?.role === 'Human';
   function providerOutcomeUnconfirmed(id, attemptId) {
     try { return store.providerReplyPending?.(id, attemptId); }
     catch (error) {
@@ -155,10 +158,8 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
       (!conversation.activeReplyAttemptId || providerOutcomeUnconfirmed(conversation.id, conversation.activeReplyAttemptId)));
     const blocked = reviewRequired(conversation.error?.failure) || requestUnconfirmed;
     const source = conversation.messages.at(-1);
-    const shouldRecover = conversation.status === 'working' && !blocked && !conversation.cancelRequested &&
-      matchesTarget(conversation) && recoverOnStartup && !conversation.recoveredOnStartup &&
-      source?.role === 'Human';
     if (conversation.status !== 'working') continue;
+    const shouldRecover = !blocked && canRecoverReply(conversation);
     if (!shouldRecover) {
       conversation.status = blocked ? 'blocked' : 'interrupted';
       conversation.error ??= { message: requestUnconfirmed ?
@@ -186,6 +187,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     }
     if (shouldRecover) interrupted.push(conversation);
   }
+  initializing = false;
 
   function create(id = randomUUID()) {
     const at = new Date().toISOString();
@@ -241,7 +243,8 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
 
   function rename(id, title) {
     if (closed) throw new Error('The factory is stopping');
-    const conversation = pending.get(id)?.conversation ?? read(id);
+    const saved = pending.get(id)?.conversation ?? read(id);
+    const conversation = pending.get(id)?.conversation ?? saved;
     if (!conversation) throw new Error('Conversation not found');
     if (!matchesTarget(conversation)) throw new Error('This conversation belongs to a different repository or base branch');
     flushReplyEvent(conversation);
@@ -252,6 +255,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     conversation.updatedAt = new Date().toISOString();
     store.saveConversation(conversation);
     unsaved.delete(id);
+    finishDelayedRecovery(conversation);
     return { id, title: name };
   }
 
@@ -449,7 +453,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       }
       return conversation.id;
     }
-    if (pending.has(id)) throw new Error('The Product Owner is still replying in this conversation');
+    if (pending.has(id) || conversation.safeReplyRecovery) throw new Error('The Product Owner is still replying in this conversation');
     if (conversation.status === 'blocked') throw new Error(reviewMessage(conversation.error?.failure));
     flushReplyEvent(conversation);
     if (!conversation.messages.length && !conversation.customTitle) {
@@ -489,7 +493,8 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     const failure = conversation.error?.failure;
     conversation.status = conversation.safeReplyRecovery ? 'working' :
       conversation.status === 'blocked' || reviewRequired(failure) ? 'blocked' :
-      conversation.deferredReplyEvent?.message === 'Product Owner reply interrupted' ? 'interrupted' : 'failed';
+      conversation.status === 'interrupted' || conversation.deferredReplyEvent?.message === 'Product Owner reply interrupted'
+        ? 'interrupted' : 'failed';
     conversation.updatedAt = new Date().toISOString();
     conversation.error = { message: 'The factory could not save the Product Owner reply.', failure };
     delete conversation.activeReplyAttemptId;
@@ -516,13 +521,12 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       }
       for (const [id, conversation] of unsaved) {
         if (conversation.deferredReplyEvent) {
-          if (saveReplyEvent(conversation, conversation.deferredReplyEvent) && conversation.safeReplyRecovery &&
-              recoverOnStartup && !conversation.recoveredOnStartup && matchesTarget(conversation) &&
-              conversation.messages.at(-1)?.role === 'Human') recoverReply(conversation);
+          if (saveReplyEvent(conversation, conversation.deferredReplyEvent)) finishDelayedRecovery(conversation);
         } else {
           try {
             store.saveConversation(conversation);
             unsaved.delete(id);
+            finishDelayedRecovery(conversation);
           } catch { /* Retry when storage is available. */ }
         }
       }
@@ -560,10 +564,12 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       delete failed.activeReplyAttemptId;
       delete failed.cancelRequested;
       if (!saveReplyEvent(failed, event)) return postpone();
+      saved = failed;
     }
     uncertainReplies.delete(id);
     reconcileAfter.delete(id);
     clearReplyJournal(id);
+    if (saved) finishDelayedRecovery(saved);
     return true;
   }
 
@@ -643,6 +649,19 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     if (closed) return;
     conversation.recoveredOnStartup = true;
     try { start(conversation); }
+    catch (error) { reportPersistenceFailure(conversation, error); }
+  }
+  function finishDelayedRecovery(conversation) {
+    if (closed || initializing || !conversation.safeReplyRecovery || conversation.deferredReplyEvent ||
+        pending.has(conversation.id)) return;
+    if (canRecoverReply(conversation)) {
+      recoverReply(conversation);
+      return;
+    }
+    delete conversation.safeReplyRecovery;
+    conversation.status = 'interrupted';
+    conversation.error = { message: 'The factory restarted before the Product Owner replied.' };
+    try { store.saveConversation(conversation); }
     catch (error) { reportPersistenceFailure(conversation, error); }
   }
   if (interrupted.length) queueMicrotask(() => interrupted.forEach(recoverReply));
