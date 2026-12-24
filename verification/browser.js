@@ -391,6 +391,8 @@ test('a missing mission link preserves the current list and a temporary outage r
   await slowPage.goto(base + '/#mission-past');
   try {
     await slowPage.getByRole('heading', { name: 'Current delivery' }).waitFor({ timeout: 1000 });
+    await slowPage.route('**/api/missions', route => route.abort(), { times: 1 });
+    await slowPage.getByText('Live mission updates are unavailable. Retrying…').waitFor({ timeout: 3000 });
     current.brief.objective = 'Updated live delivery';
     await slowPage.getByRole('heading', { name: 'Updated live delivery' }).waitFor({ timeout: 3000 });
     assert.equal(archiveReads, 1);
@@ -431,6 +433,43 @@ test('archiving a mission refreshes the displayed list during a pending deep-lin
     await page.locator('#mission-past > details[open]').waitFor({ timeout: 3000 });
     await card.getByText('Archived mission', { exact: true }).waitFor();
   } finally { release.resolve(); }
+});
+
+test('an older archive response cannot replace a newer visible mission list', async t => {
+  const archived = [{ id: 'previous', archived: true, status: 'delivered', brief: { objective: 'Previous delivery' } }];
+  const server = web({
+    listSummaries: archive => archive ? archived : [],
+    history: id => ({ id, events: [] })
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
+  await page.getByRole('button', { name: 'View archived missions' }).click();
+  await page.getByRole('heading', { name: 'Previous delivery' }).waitFor();
+  const held = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  let reads = 0;
+  await page.route('**/api/missions?archived=true', async route => {
+    if (++reads !== 2) { await route.continue(); return; }
+    const response = await route.fetch();
+    held.resolve();
+    await released.promise;
+    await route.fulfill({ response });
+  });
+  try {
+    await page.evaluate(() => { location.hash = '#mission-missing'; });
+    await held.promise;
+    archived.push({ id: 'newer', archived: true, status: 'delivered', brief: { objective: 'Newly archived delivery' } });
+    const card = page.locator('#mission-newer');
+    await card.getByRole('heading', { name: 'Newly archived delivery' }).waitFor({ timeout: 3000 });
+    await card.locator('summary').first().click();
+    released.resolve();
+    await page.getByText('This mission could not be found.').waitFor();
+    assert.equal(await card.locator('details').first().evaluate(details => details.open), true);
+  } finally { released.resolve(); }
 });
 
 test('temporary workspace refresh failures keep the transcript, diagnostics and mission cards visible', async t => {

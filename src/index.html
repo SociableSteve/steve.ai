@@ -295,6 +295,9 @@
   let refreshVersion = 0;
   let linkedMission;
   let missionLookup;
+  let missionListReadVersion = 0;
+  const missionListReads = new Map();
+  const missionRefreshUnavailable = 'Live mission updates are unavailable. Retrying…';
   const activeStatuses = new Set(['queued', 'briefing', 'inspection', 'planning', 'engineering',
     'implementation', 'evaluation', 'assurance', 'publication', 'ci', 'merge', 'deployment', 'recovering']);
   function setArchiveView(archived) {
@@ -1016,10 +1019,11 @@
       const lookup = missionLookup;
       if (lookup.firstPending) return lookup.first;
       return readMissionList(archived).then(result => {
-        if (!lookup.isCurrent() || showingArchived !== archived || !result) return;
+        if (!lookup.isCurrent() || showingArchived !== archived) return;
+        setRefreshStatus(missionRefreshStatus, result ? '' : missionRefreshUnavailable);
+        if (!result) return;
         renderMissionList(result, archived);
         if (articles.has(link.id)) {
-          setRefreshStatus(missionRefreshStatus, '');
           finishMissionLink(link);
         }
       });
@@ -1037,7 +1041,7 @@
     if (!reuseLookup) return completion;
     void completion.catch(error => {
       console.error('Could not resolve the mission link:', error);
-      if (isCurrent()) setRefreshStatus(missionRefreshStatus, 'Live mission updates are unavailable. Retrying…');
+      if (isCurrent()) setRefreshStatus(missionRefreshStatus, missionRefreshUnavailable);
     });
     return lookup.first;
   }
@@ -1055,8 +1059,12 @@
     applyMissionFilters();
   }
   async function readMissionList(archived) {
-    try { return await fetchMissions(archived); }
-    catch { return undefined; }
+    const version = ++missionListReadVersion;
+    let result;
+    try { result = await fetchMissions(archived); }
+    catch { /* Retain the newest read status for this list. */ }
+    if (!(missionListReads.get(archived)?.version > version)) missionListReads.set(archived, { version, result });
+    return missionListReads.get(archived).result;
   }
   function finishMissionLink(link) {
     linkedMission = undefined;
@@ -1088,7 +1096,8 @@
         else unavailable = true;
       }
     }
-    setRefreshStatus(missionRefreshStatus, unavailable ? 'Live mission updates are unavailable. Retrying…' : '');
+    unavailable ||= !missionListReads.get(showingArchived)?.result;
+    setRefreshStatus(missionRefreshStatus, unavailable ? missionRefreshUnavailable : '');
     if (link && !unavailable) finishMissionLink(link);
     if (unavailable && !first) return false;
   }
