@@ -36,7 +36,7 @@ async function fixture(t, {
   qaFollowUpModel, maxModelCalls, maxRunMs, maxConcurrentMissions, slowBriefing = false, lostMergeResponse = false,
   loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
   repositoryGuidance, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false,
-  checkProgressUpdates, needsTargetProtection = false, ciWaitMs = 3000, observeDeployment = false, deploymentWaitMs = 3000
+  checkProgressUpdates, needsTargetProtection = false, ciWaitMs = 3000, observeDeployment = false, deploymentWaitMs = 3000, reviewPollMs = 50
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
@@ -66,11 +66,11 @@ async function fixture(t, {
   let checksReleased = false;
   let lostLookup = false;
   let checkLookupUnavailable = false;
-  let deploymentResult;
+  const deploymentResults = new Map();
   let deploymentEnvironment = 'staging';
   let target = initial;
   const options = {
-    data, repository, base: 'main', maxModelCalls, maxRunMs, maxConcurrentMissions, escalationModels, reviewPollMs: 50,
+    data, repository, base: 'main', maxModelCalls, maxRunMs, maxConcurrentMissions, escalationModels, reviewPollMs,
     agent: async (role, instructions, input, { directory, readOnly, record, beforeModel, signal, modelOverride }) => {
       beforeModel();
       calls.push(role);
@@ -206,6 +206,7 @@ async function fixture(t, {
         if (!unchanged) {
           const stillDefective = defective && !(repair && input.previousAssurance);
           await writeFile(join(directory, 'answer.txt'), stillDefective ? '0\n' : '43\n');
+          if (observeDeployment) await writeFile(join(directory, 'delivery.txt'), String(engineeringInputs.length));
         }
         return { summary: 'Set the answer', verification: 'Read the new value', gaps: [] };
       }
@@ -239,7 +240,7 @@ async function fixture(t, {
       }
       if (target !== initial) {
         await git(directory, 'merge-base', '--is-ancestor', target, input.candidate);
-        assert.equal(await readFile(join(directory, 'target.txt'), 'utf8'), 'Updated target\n');
+        if (!observeDeployment) assert.equal(await readFile(join(directory, 'target.txt'), 'utf8'), 'Updated target\n');
       }
       const answer = (await readFile(join(directory, 'answer.txt'), 'utf8')).trim();
       if (advanceDuringQa && qaDirectories.length === 1) {
@@ -333,6 +334,7 @@ async function fixture(t, {
           } });
         }
         await git(remote, 'update-ref', 'refs/heads/main', candidate, target);
+        if (observeDeployment) target = candidate;
         if (lostMergeResponse) {
           const branch = await git(remote, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/factory');
           mergedCandidate = { branch, candidate };
@@ -345,8 +347,7 @@ async function fixture(t, {
       ...(observeDeployment && {
         deploymentWaitMs,
         async lookupDeployment(commit) {
-          assert.equal(commit, await git(remote, 'rev-parse', 'main'));
-          return deploymentResult;
+          return deploymentResults.get(commit);
         }
       })
     }
@@ -390,7 +391,7 @@ async function fixture(t, {
     protectTarget() { targetProtected = true; },
     passChecks() { checksReleased = true; },
     setCheckLookupUnavailable(unavailable) { checkLookupUnavailable = unavailable; },
-    confirmDeployment() { deploymentResult = { state: 'success', githubState: 'success' }; },
+    confirmDeployment(commit, state = 'success') { deploymentResults.set(commit, { state }); },
     changeDeploymentEnvironment() { deploymentEnvironment = 'production'; },
     failReviewChecks() { failingReviewChecks = true; } };
 }
@@ -430,15 +431,28 @@ test('a pending deployment releases its delivery slot and observes the same merg
   const merged = await waitFor(f.factory, id, ['delivered']);
   assert.equal(merged.deployment.state, 'pending');
   assert.equal(merged.deployment.environment, 'staging');
-  const question = await submit(f.url, 'What does this repo do?');
-  await waitFor(f.factory, question, ['answered']);
+  const secondId = await submit(f.url);
+  const second = await waitFor(f.factory, secondId, ['delivered']);
+  assert.notEqual(second.mergeCommit, merged.mergeCommit);
   const reopened = await f.restartAfterShutdown();
   assert.equal(reopened.detail(id).deployment.state, 'pending');
-  f.confirmDeployment();
+  assert.equal(reopened.detail(secondId).deployment.state, 'pending');
+  f.confirmDeployment(merged.mergeCommit);
+  f.confirmDeployment(second.mergeCommit, 'failed');
   const delivered = await waitFor(reopened, id, ['delivered'], mission => mission.deployment.state === 'success');
+  const failed = await waitFor(reopened, secondId, ['delivered'], mission => mission.deployment.state === 'failed');
   assert.equal(delivered.mergeCommit, merged.mergeCommit);
-  assert.equal(f.calls.filter(role => role === 'Merge').length, 1);
-  assert.equal(f.calls.filter(role => role === 'Engineering').length, 1);
+  assert.equal(failed.mergeCommit, second.mergeCommit);
+  assert.equal(f.calls.filter(role => role === 'Merge').length, 2);
+  assert.equal(f.calls.filter(role => role === 'Engineering').length, 2);
+});
+
+test('a deployment is observed even when its wait is shorter than the review poll', async t => {
+  const f = await fixture(t, { observeDeployment: true, deploymentWaitMs: 500, reviewPollMs: 30_000 });
+  const merged = await waitFor(f.factory, await submit(f.url), ['delivered']);
+  f.confirmDeployment(merged.mergeCommit);
+  const reopened = await f.restartAfterShutdown();
+  await waitFor(reopened, merged.id, ['delivered'], mission => mission.deployment.state === 'success');
 });
 
 test('a deployment wait expires or ends when the configured environment changes', async t => {

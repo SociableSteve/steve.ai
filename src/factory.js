@@ -374,7 +374,7 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
             until: new Date(Date.now() + (remote.deploymentWaitMs ?? maxRunMs)).toISOString()
           };
           phase(mission, 'delivered', 'Runtime', 'Waiting for GitHub deployment', { commit: mission.mergeCommit, ...mission.deployment });
-          scheduleGitHubPoll();
+          scheduleGitHubPoll(true);
           return;
         }
         try {
@@ -1069,6 +1069,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
   const activeMissions = new Map();
   const runners = new Map();
   let githubPollTimer;
+  let deploymentPollRequested = false;
   let githubPollTask;
   let githubPollController;
   function pendingReviews() {
@@ -1226,11 +1227,20 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       }
     }
   }
-  function scheduleGitHubPoll() {
-    if (closing || githubPollTimer || githubPollTask ||
-        !(remote.lookup && pendingReviews().length || pendingDeployments().length)) return;
+  function scheduleGitHubPoll(deploymentStarted = false) {
+    deploymentPollRequested ||= deploymentStarted;
+    if (closing || githubPollTask || (githubPollTimer && !deploymentStarted)) return;
+    const deployments = pendingDeployments();
+    if (!(remote.lookup && pendingReviews().length || deployments.length)) return;
+    if (githubPollTimer) clearTimeout(githubPollTimer);
+    const now = Date.now();
+    const delayMs = deploymentPollRequested ? 0 : deployments.reduce((next, mission) => {
+      const deadline = Date.parse(mission.deployment.until);
+      return Math.min(next, Number.isFinite(deadline) ? Math.max(0, deadline - now) : 0);
+    }, reviewPollMs);
     githubPollTimer = setTimeout(() => {
       githubPollTimer = undefined;
+      deploymentPollRequested = false;
       githubPollController = new AbortController();
       const { signal } = githubPollController;
       githubPollTask = Promise.allSettled([
@@ -1246,7 +1256,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         githubPollTask = undefined;
         scheduleGitHubPoll();
       });
-    }, reviewPollMs);
+    }, delayMs);
     githubPollTimer.unref();
   }
   const waitingMissions = new Map();
@@ -1574,7 +1584,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     const queuedOrder = mission => mission.queueOrder ?? (Date.parse(mission.createdAt) || 0);
     for (const mission of queuedAtStartup.sort((left, right) => queuedOrder(left) - queuedOrder(right))) start(mission);
   });
-  scheduleGitHubPoll();
+  scheduleGitHubPoll(pendingDeployments().length > 0);
   let shutdownTask;
   function shutdown() {
     if (shutdownTask) return shutdownTask;
