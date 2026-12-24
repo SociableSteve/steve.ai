@@ -520,15 +520,22 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         }
         let assuranceRead = false;
         let assurance;
+        const readAssurance = () => reviewRecheck || reviewAddressed
+          ? withReviewBudget(number, deadline, signal, reviewSignal => assuranceRun(candidate, assuranceKey, reviewSignal))
+          : assuranceRun(candidate, assuranceKey, signal);
         const assuranceFailures = assuranceKey ? failedChecks(rawRollup, requiredChecks)
           .filter(check => check.name === assuranceCheck) : [];
         if (assuranceFailures.length && (failed.length || !feedback || reviewAddressed)) {
           try {
-            assurance = await assuranceRun(candidate, assuranceKey, signal);
+            assurance = await readAssurance();
             assuranceRead = true;
           } catch (error) {
             signal?.throwIfAborted();
-            if (!failed.length) throw error;
+            if (!failed.length) {
+              if (!reviewAddressed || error.failure?.kind !== 'github-review-recheck-timeout') throw error;
+              reportCheckProgress();
+              break;
+            }
           }
         }
         if (failed.length || (assuranceRead && !assurance)) {
@@ -570,9 +577,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         // collecting any known blocking review evidence.
         if (assuranceKey) {
           try {
-            const run = assuranceRead ? assurance : reviewRecheck || reviewAddressed
-              ? await withReviewBudget(number, deadline, signal, reviewSignal => assuranceRun(candidate, assuranceKey, reviewSignal))
-              : await assuranceRun(candidate, assuranceKey, signal);
+            const run = assuranceRead ? assurance : await readAssurance();
             if (run) rollup.push({ name: assuranceCheck, state: 'SUCCESS', url: run.details_url });
           } catch (error) {
             if (!reviewAddressed || error.failure?.kind !== 'github-review-recheck-timeout') throw error;

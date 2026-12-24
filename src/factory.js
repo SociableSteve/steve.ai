@@ -1183,6 +1183,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             phase(mission, 'satisfied', 'Runtime', 'Verified that the configured base already satisfies the brief');
             return;
           }
+          let checkedPublishedHead;
           if (mission.reviewRemediation) {
             const review = mission.reviewRemediation;
             const published = review.publishedCandidate ?? review.originalCandidate;
@@ -1194,23 +1195,33 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             if (snapshot.changed || digest(snapshot.revisions ?? []) !== digest(review.feedback.revisions)) {
               return await continueWithAssurance('Recheck GitHub review feedback before publishing the verified candidate.');
             }
-          } else if (mission.retiredReview) {
+            checkedPublishedHead = published;
+          } else if (mission.pr?.number && remote.lookup) {
             const retired = mission.retiredReview;
             const pull = await lookupMissionPull(mission, AbortSignal.any([signal, AbortSignal.timeout(4000)]));
-            if (pull.state !== 'OPEN' || (pull.number !== undefined && pull.number !== retired.number) ||
-                (pull.headRefOid !== retired.candidate && pull.headRefOid !== mission.candidate)) {
-              throw Object.assign(new Error('The previously reviewed pull request no longer matches the expected open head'), {
+            if (pull.state !== 'OPEN' || (pull.number !== undefined && pull.number !== mission.pr.number) ||
+                (retired && pull.headRefOid !== retired.candidate && pull.headRefOid !== mission.candidate)) {
+              throw Object.assign(new Error('The linked pull request no longer matches the expected open head'), {
                 failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
               });
             }
             if (pull.reviewDecision === 'CHANGES_REQUESTED') {
-              mission.pendingReview = { number: retired.number, candidate: pull.headRefOid };
+              mission.pendingReview = { number: mission.pr.number, candidate: pull.headRefOid };
               return await continueWithAssurance('Assess newly active GitHub feedback before publishing the candidate.');
             }
+            checkedPublishedHead = pull.headRefOid;
+          }
+          const ref = `refs/heads/${mission.branch}`;
+          const lease = [];
+          if (checkedPublishedHead) {
+            if (!/^[a-f0-9]{40}$/i.test(checkedPublishedHead)) throw new Error('Invalid verified pull request head');
+            // Verify ancestry before pinning the ref so the conditional push stays fast-forward.
+            await git(engineering, 'merge-base', '--is-ancestor', checkedPublishedHead, mission.candidate);
+            lease.push(`--force-with-lease=${ref}:${checkedPublishedHead}`);
           }
           checkTime();
           phase(mission, 'publication', 'Runtime', 'Publishing the independently verified candidate');
-          await git(engineering, 'push', '--', remote.remote, `${mission.candidate}:refs/heads/${mission.branch}`);
+          await git(engineering, 'push', ...lease, '--', remote.remote, `${mission.candidate}:${ref}`);
           if (mission.retiredReview) {
             mission.retiredReview = { number: mission.pr.number, candidate: mission.candidate };
             save(mission);
@@ -1597,8 +1608,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
           }
           return;
         }
-        if (!['github-ci-failed', 'github-actions-billing', 'github-review-required', 'github-review-changes',
-          'github-review-feedback-unavailable'].includes(failure?.kind)) {
+        if (!['github-ci-failed', 'github-actions-billing', 'github-review-required', 'github-review-changes'].includes(failure?.kind)) {
           flagReviewLookup(snapshot, error.message);
           return;
         }
