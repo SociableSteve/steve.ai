@@ -239,11 +239,11 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         if (failed.length) {
           const displayed = failed.slice(0, 4);
           const requiredFailures = failed.filter(check => requiredChecks.includes(check.name));
-          const annotated = new Map([...new Set([...displayed, ...requiredFailures])]
-            .map(check => [check, addAnnotations(check, signal)]));
-          const checks = await Promise.all(displayed.map(check => annotated.get(check)));
+          const annotated = new Map(await Promise.all([...new Set([...displayed, ...requiredFailures])]
+            .map(async check => [check, await addAnnotations(check, signal)])));
+          const checks = displayed.map(check => annotated.get(check));
           const billing = (await Promise.all(requiredFailures.map(async check => {
-            const detail = await annotated.get(check);
+            const detail = annotated.get(check);
             if (await actionsBillingBlocked(detail, signal)) return detail;
           }))).filter(Boolean);
           if (billing.length) {
