@@ -82,10 +82,11 @@ test('interrupted Product Owner shell work remains visible in the execution reco
   assert.ok(!events.some(event => event.message === 'Shell command'));
 });
 
-test('an opted-in request start contains only the model and turn and precedes fetch', async t => {
+test('an opted-in request start records the model, turn and client identifier before fetch', async t => {
   const started = [];
-  t.mock.method(globalThis, 'fetch', async () => {
-    assert.deepEqual(started, [{ model: 'gpt-6-luna', turn: 1 }]);
+  t.mock.method(globalThis, 'fetch', async (_url, { headers }) => {
+    assert.deepEqual(started, [{ model: 'gpt-6-luna', turn: 1, clientRequestId: new Headers(headers).get('x-client-request-id') }]);
+    assert.match(started[0].clientRequestId, /^[0-9a-f-]{36}$/);
     return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
   });
   const agent = createAgents({ apiKey: 'test-key', model: 'gpt-6-luna' });
