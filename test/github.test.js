@@ -59,7 +59,7 @@ test('publication comment snapshots filter by original commit and retain review 
     async execute(_file, args) {
       assert.deepEqual(args.slice(0, 2), ['api', 'graphql']);
       const pullRequest = { ...checked,
-        latestOpinionatedReviews: { nodes: [{ state: 'CHANGES_REQUESTED', author: { login: 'reviewer' } }],
+        latestOpinionatedReviews: { nodes: [{ id: 'review', state: 'CHANGES_REQUESTED', author: { login: 'reviewer' } }],
           pageInfo: { hasNextPage: false } },
         reviewThreads: { nodes: [{ path: 'answer.txt', isOutdated: true, isResolved: false,
           comments: { nodes: [comment, { ...comment, id: 'unrelated', originalCommit: { oid: candidate } }],
@@ -69,8 +69,8 @@ test('publication comment snapshots filter by original commit and retain review 
     }
   });
   assert.deepEqual(await remote.publicationComments(1, branch, candidate, target), {
-    reviewers: ['reviewer'], comments: [{ id: 'new', url: comment.url, path: 'answer.txt',
-      reviewer: 'reviewer', state: 'CHANGES_REQUESTED', outdated: true, resolved: false }]
+    reviewers: ['reviewer'], reviewRevisions: ['review:'], comments: [{ id: 'new', url: comment.url, path: 'answer.txt',
+      reviewer: 'reviewer', revision: 'new:', state: 'CHANGES_REQUESTED', outdated: true, resolved: false }]
   });
 });
 

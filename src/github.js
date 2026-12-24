@@ -363,10 +363,10 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       const query = `query($owner:String!,$name:String!,$number:Int!,$after:String){
         repository(owner:$owner,name:$name){pullRequest(number:$number){
           headRefOid headRefName baseRefName isCrossRepository state
-          latestOpinionatedReviews(first:100){nodes{state author{login}} pageInfo{hasNextPage}}
+          latestOpinionatedReviews(first:100){nodes{id lastEditedAt state author{login}} pageInfo{hasNextPage}}
           reviewThreads(first:40,after:$after){pageInfo{hasNextPage endCursor} nodes{
             isResolved isOutdated path comments(last:20){pageInfo{hasPreviousPage} nodes{
-              id url author{login} originalCommit{oid} pullRequestReview{state}
+              id lastEditedAt url author{login} originalCommit{oid} pullRequestReview{state}
             }}
           }}
         }}
@@ -374,26 +374,31 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       return withReviewBudget(number, Date.now() + Math.min(waitMs, 10_000), signal, async reviewSignal => {
         const comments = [];
         let reviewers;
+        let reviewRevisions;
         let cursor;
+        const revision = item => `${item.id}:${item.lastEditedAt ?? ''}`;
         for (let page = 0; page < 3; page++) {
           const response = await read(() => gh(['api', 'graphql', '-f', `query=${query}`, '-f', `owner=${owner}`,
             '-f', `name=${name}`, '-F', `number=${number}`, ...(cursor ? ['-f', `after=${cursor}`] : [])], reviewSignal), reviewSignal);
           const pull = response.data?.repository?.pullRequest;
           if (!pull || response.errors?.length || !matchesCandidate(pull, branch, candidate) ||
               pull.latestOpinionatedReviews.pageInfo.hasNextPage) return;
-          const currentReviewers = pull.latestOpinionatedReviews.nodes.filter(review => review.state === 'CHANGES_REQUESTED')
-            .map(review => review.author?.login).filter(Boolean).sort();
-          if (reviewers && JSON.stringify(reviewers) !== JSON.stringify(currentReviewers)) return;
-          reviewers = currentReviewers;
+          const blocking = pull.latestOpinionatedReviews.nodes.filter(review => review.state === 'CHANGES_REQUESTED');
+          const currentRevisions = blocking.map(revision).sort();
+          if (reviewRevisions && JSON.stringify(reviewRevisions) !== JSON.stringify(currentRevisions)) return;
+          reviewRevisions = currentRevisions;
+          reviewers = blocking.map(review => review.author?.login).filter(Boolean);
           for (const thread of pull.reviewThreads.nodes) {
+            if (thread.isResolved) continue;
             if (thread.comments.pageInfo.hasPreviousPage) return;
             for (const comment of thread.comments.nodes) {
               if (comment.originalCommit?.oid !== original) continue;
               comments.push({ id: comment.id, url: comment.url, path: thread.path, reviewer: comment.author?.login,
-                state: comment.pullRequestReview?.state, outdated: thread.isOutdated, resolved: thread.isResolved });
+                revision: revision(comment), state: comment.pullRequestReview?.state,
+                outdated: thread.isOutdated, resolved: thread.isResolved });
             }
           }
-          if (!pull.reviewThreads.pageInfo.hasNextPage) return { comments, reviewers };
+          if (!pull.reviewThreads.pageInfo.hasNextPage) return { comments, reviewers, reviewRevisions };
           cursor = pull.reviewThreads.pageInfo.endCursor;
           if (!cursor) return;
         }
