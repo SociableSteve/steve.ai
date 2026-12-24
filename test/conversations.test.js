@@ -287,6 +287,59 @@ test('startup resumes a verified-safe interruption only after deferred evidence 
   assert.equal(modelCalls, 1);
 });
 
+test('stopping delayed recovery keeps its deferred evidence and suppresses the reply', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-stop-delayed-reply-'));
+  const store = missionStore(data);
+  t.mock.method(console, 'error', () => {});
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const id = '0eec3a8b-fdcf-45d7-92e3-574b4e56961d';
+  store.saveConversation({ id, status: 'working', activeReplyAttemptId: 'interrupted-attempt',
+    messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }] });
+  let writable = false;
+  let calls = 0;
+  const owner = conversations({ store: { ...store, appendConversationEvent(...args) {
+    if (!writable) throw new Error('Temporary unavailable storage');
+    return store.appendConversationEvent(...args);
+  } }, repository: 'example/workspace', base: 'main', recoverOnStartup: true, listMissions: () => [],
+  canResumeMission: () => false, maxRunMs: 1000,
+  async agent() { calls++; return { action: 'reply', text: 'Unexpected automatic reply' }; } });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { recursive: true, force: true });
+  });
+  assert.equal(owner.get(id).status, 'working');
+  owner.cancel(id);
+  assert.equal(owner.get(id).status, 'interrupted');
+  writable = true;
+  t.mock.timers.tick(5001);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 0);
+  assert.equal(owner.get(id).error.message, 'The Product Owner reply was stopped.');
+  assert.equal([...store.conversationEvents(id)][0].replyAttemptId, 'interrupted-attempt');
+});
+
+test('an immediate rename during startup recovery preserves the title and sends one reply', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-rename-recovering-reply-'));
+  const store = missionStore(data);
+  const id = '0eec3a8b-fdcf-45d7-92e3-574b4e56961d';
+  store.saveConversation({ id, status: 'working', safeReplyRecovery: true, title: 'Old report',
+    messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }] });
+  let calls = 0;
+  const owner = conversations({ store, repository: 'example/workspace', base: 'main', recoverOnStartup: true,
+    listMissions: () => [], canResumeMission: () => false, maxRunMs: 1000,
+    async agent() { calls++; return { action: 'reply', text: 'The report is ready.' }; } });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { recursive: true, force: true });
+  });
+  owner.rename(id, 'New report');
+  const thread = await until(() => owner.get(id), result => result.status === 'ready');
+  assert.equal(calls, 1);
+  assert.equal(thread.title, 'New report');
+});
+
 test('delayed safe journaling leaves the reply retryable when startup recovery is disabled', async t => {
   const data = await mkdtemp(join(tmpdir(), 'steve-conversation-delayed-journal-'));
   const store = missionStore(data);
