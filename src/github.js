@@ -148,12 +148,15 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       ], signal)).pathname.split('/').at(-1));
       return view(number, { signal });
     },
-    async waitForChecks(number, branch, candidate, { signal, onReviewWait, deferReview, targetAdvanced, assuranceKey } = {}) {
+    async waitForChecks(number, branch, candidate, {
+      signal, onReviewWait, onCheckProgress, deferReview, targetAdvanced, assuranceKey
+    } = {}) {
       if (assuranceWorkflow && !assuranceKey) throw new Error('Missing the required assurance key');
       const requiredChecks = assuranceKey && !checks.includes(assuranceCheck) ? [...checks, assuranceCheck] : checks;
       const deadline = Date.now() + waitMs;
       let rollup;
       let missing;
+      let pending;
       let reviewRequired;
       let reportedReviewWait = false;
       do {
@@ -175,12 +178,14 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           const run = await assuranceRun(candidate, assuranceKey, signal);
           if (run) rollup.push({ name: assuranceCheck, state: 'SUCCESS', url: run.details_url });
         }
+        missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
+        pending = [...new Set([...missing, ...rollup.filter(check => !successful.has(check.state)).map(check => check.name)])];
+        onCheckProgress?.({ pendingCount: pending.length, pending: pending.slice(0, 3) });
         const failed = failedChecks(rollup);
         if (failed.length) {
           const checks = await Promise.all(failed.slice(0, 4).map(check => addAnnotations(check, signal)));
           throw failure('github-ci-failed', `CI failed: ${failed.map(check => check.name).join(', ')}`, { checks });
         }
-        missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
         if (!missing.length && rollup.every(check => successful.has(check.state))) {
           if (!reviewRequired) return rollup;
           if (deferReview) throw failure('github-review-required', 'GitHub still requires a PR review', { number });
@@ -192,7 +197,6 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       if (reviewRequired && !missing.length && rollup.every(check => successful.has(check.state))) {
         throw failure('github-review-required', 'GitHub still requires a PR review', { number });
       }
-      const pending = [...new Set([...missing, ...rollup.filter(check => !successful.has(check.state)).map(check => check.name)])];
       throw failure('github-ci-timeout', `Timed out waiting for CI checks: ${pending.join(', ')}`, { checks: rollup, pending });
     },
     async merge(number, candidate, expectedBase, { reconciledActiveTarget = false, assuranceKey, signal } = {}) {
