@@ -34,6 +34,46 @@ test('a lost PR creation response is recovered through a fresh read without crea
   assert.deepEqual(calls, ['list', 'create', 'list', 'list', 'view']);
 });
 
+test('publication replay can locate an open PR on the mission branch before pushing', async () => {
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'],
+    async execute(_file, args) {
+      if (args[1] === 'list') return JSON.stringify([
+        { ...checked, number: 8, isCrossRepository: true },
+        { ...checked, number: 9, state: 'CLOSED' },
+        checked
+      ]);
+      assert.equal(args[1], 'view');
+      assert.equal(args[2], '1');
+      return JSON.stringify({ ...checked, reviewDecision: 'CHANGES_REQUESTED' });
+    }
+  });
+  assert.equal((await remote.findMissionPull(branch)).reviewDecision, 'CHANGES_REQUESTED');
+});
+
+test('publication comment snapshots filter by original commit and retain review state and links', async () => {
+  const comment = { id: 'new', url: 'https://github.com/example/workspace/pull/1#discussion_r1',
+    originalCommit: { oid: target }, author: { login: 'reviewer' }, pullRequestReview: { state: 'CHANGES_REQUESTED' } };
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'],
+    async execute(_file, args) {
+      assert.deepEqual(args.slice(0, 2), ['api', 'graphql']);
+      const pullRequest = { ...checked,
+        latestOpinionatedReviews: { nodes: [{ state: 'CHANGES_REQUESTED', author: { login: 'reviewer' } }],
+          pageInfo: { hasNextPage: false } },
+        reviewThreads: { nodes: [{ path: 'answer.txt', isOutdated: true, isResolved: false,
+          comments: { nodes: [comment, { ...comment, id: 'unrelated', originalCommit: { oid: candidate } }],
+            pageInfo: { hasPreviousPage: false } } }], pageInfo: { hasNextPage: false } }
+      };
+      return JSON.stringify({ data: { repository: { pullRequest } } });
+    }
+  });
+  assert.deepEqual(await remote.publicationComments(1, branch, candidate, target), {
+    reviewers: ['reviewer'], comments: [{ id: 'new', url: comment.url, path: 'answer.txt',
+      reviewer: 'reviewer', state: 'CHANGES_REQUESTED', outdated: true, resolved: false }]
+  });
+});
+
 test('an ambiguous PR creation stays unconfirmed when the candidate changes before the fresh read', async () => {
   let creates = 0;
   const publicationError = new Error('Connection reset after PR creation');

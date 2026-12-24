@@ -36,7 +36,8 @@ async function fixture(t, {
   qaFollowUpModel, maxModelCalls, maxRunMs, maxConcurrentMissions, slowBriefing = false, lostMergeResponse = false,
   loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
   repositoryGuidance, requestedChanges, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false, checkProgressUpdates, needsTargetProtection = false, ciWaitMs = 3000,
-  actionsBillingBlocked = false, advanceDuringPublication = false, assurancePreflightOutage = false
+  actionsBillingBlocked = false, advanceDuringPublication = false, assurancePreflightOutage = false,
+  reviewDuringPush = false
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
@@ -356,14 +357,27 @@ async function fixture(t, {
           lostLookup = true;
           throw new Error('GitHub lookup temporarily unavailable');
         }
+        const published = (mergedCandidate ?? publishedCandidate);
+        const head = reviewDuringPush && published ? await git(remote, 'rev-parse', published.branch) : published?.candidate;
         return {
           state: mergedCandidate ? 'MERGED' : 'OPEN',
-          headRefOid: (mergedCandidate ?? publishedCandidate)?.candidate,
-          headRefName: (mergedCandidate ?? publishedCandidate)?.branch,
+          headRefOid: head,
+          headRefName: published?.branch,
           baseRefName: 'main', mergeCommit: { oid: mergedCandidate?.candidate }, reviewDecision, failingReviewChecks
         };
       },
       hasFailedChecks: current => current.failingReviewChecks,
+      ...(reviewDuringPush && {
+        async publicationComments(_number, branch, candidate, original) {
+          assert.equal(await git(remote, 'rev-parse', branch), candidate);
+          const known = { id: 'old', reviewer: 'reviewer', outdated: true, resolved: false };
+          return { reviewers: ['reviewer'], comments: candidate === original ? [known] : [
+            known, { id: 'new', reviewer: 'reviewer', outdated: true, resolved: false, path: 'answer.txt',
+              url: 'https://github.com/owner/test/pull/1#discussion_r1' },
+            { id: 'resolved', reviewer: 'reviewer', outdated: true, resolved: true }
+          ] };
+        }
+      }),
       async refreshReviewFeedback(number, branch, candidate, { timeoutMs } = {}) {
         assert.equal(number, 1);
         assert.deepEqual({ branch, candidate }, publishedCandidate);
@@ -1176,6 +1190,18 @@ test('a target advance during initial publication preserves review feedback on t
   assert.equal(f.reviewedHeads[0], f.publishedHeads[0]);
   assert.ok(f.engineeringInputs.some(({ input }) => input.reviewFeedback?.comments.length));
   assert.notEqual(waiting.candidate, f.publishedHeads[0]);
+});
+
+test('new blocking comments made outdated during a repair push are surfaced before merge', async t => {
+  const f = await fixture(t, { requestedChanges: 'fix', reviewDuringPush: true });
+  const id = await submit(f.url);
+  const blocked = await waitFor(f.factory, id, ['blocked']);
+  assert.match(blocked.blocker.reason, /comments became outdated during publication/);
+  assert.deepEqual(blocked.blocker.failure.comments, [
+    { path: 'answer.txt', url: 'https://github.com/owner/test/pull/1#discussion_r1' }
+  ]);
+  assert.equal(f.calls.filter(role => role === 'CI').length, 1);
+  assert.ok(!f.calls.includes('Merge'));
 });
 
 test('GitHub changes reach Engineering, then the repaired head passes fresh QA and still waits for review', async t => {

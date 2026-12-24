@@ -328,6 +328,17 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     return true;
   }
 
+  const belongsToMission = (pull, branch) =>
+    pull.headRefName === branch && pull.baseRefName === base && pull.isCrossRepository === false;
+  async function missionPulls(branch, signal) {
+    const pulls = await read(() => pr('list', [
+      '--head', branch, '--base', base, '--state', 'all',
+      '--json', 'number,headRefOid,headRefName,baseRefName,isCrossRepository,state'
+    ], signal), signal);
+    return pulls.filter(pull => belongsToMission(pull, branch));
+  }
+  const selectMissionPull = existing => existing.find(pull => pull.state === 'OPEN') ?? existing[0];
+
   return {
     remote: `https://github.com/${repository}.git`,
     ...(assuranceWorkflow && {
@@ -338,6 +349,56 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     lookup: (number, options = {}) => readCheckStatus(() => view(number, options), {
       ...options, deadline: Date.now() + waitMs
     }),
+    async findMissionPull(branch, { signal } = {}) {
+      const known = selectMissionPull(await missionPulls(branch, signal));
+      if (!known) return;
+      const current = await view(known.number, { signal });
+      if (current.number !== known.number || !belongsToMission(current, branch)) {
+        throw failure('github-pr-changed', 'The existing pull request no longer matches the mission branch');
+      }
+      return current;
+    },
+    async publicationComments(number, branch, candidate, original, { signal } = {}) {
+      const [owner, name] = repository.split('/');
+      const query = `query($owner:String!,$name:String!,$number:Int!,$after:String){
+        repository(owner:$owner,name:$name){pullRequest(number:$number){
+          headRefOid headRefName baseRefName isCrossRepository state
+          latestOpinionatedReviews(first:100){nodes{state author{login}} pageInfo{hasNextPage}}
+          reviewThreads(first:40,after:$after){pageInfo{hasNextPage endCursor} nodes{
+            isResolved isOutdated path comments(last:20){pageInfo{hasPreviousPage} nodes{
+              id url author{login} originalCommit{oid} pullRequestReview{state}
+            }}
+          }}
+        }}
+      }`;
+      return withReviewBudget(number, Date.now() + Math.min(waitMs, 10_000), signal, async reviewSignal => {
+        const comments = [];
+        let reviewers;
+        let cursor;
+        for (let page = 0; page < 3; page++) {
+          const response = await read(() => gh(['api', 'graphql', '-f', `query=${query}`, '-f', `owner=${owner}`,
+            '-f', `name=${name}`, '-F', `number=${number}`, ...(cursor ? ['-f', `after=${cursor}`] : [])], reviewSignal), reviewSignal);
+          const pull = response.data?.repository?.pullRequest;
+          if (!pull || response.errors?.length || !matchesCandidate(pull, branch, candidate) ||
+              pull.latestOpinionatedReviews.pageInfo.hasNextPage) return;
+          const currentReviewers = pull.latestOpinionatedReviews.nodes.filter(review => review.state === 'CHANGES_REQUESTED')
+            .map(review => review.author?.login).filter(Boolean).sort();
+          if (reviewers && JSON.stringify(reviewers) !== JSON.stringify(currentReviewers)) return;
+          reviewers = currentReviewers;
+          for (const thread of pull.reviewThreads.nodes) {
+            if (thread.comments.pageInfo.hasPreviousPage) return;
+            for (const comment of thread.comments.nodes) {
+              if (comment.originalCommit?.oid !== original) continue;
+              comments.push({ id: comment.id, url: comment.url, path: thread.path, reviewer: comment.author?.login,
+                state: comment.pullRequestReview?.state, outdated: thread.isOutdated, resolved: thread.isResolved });
+            }
+          }
+          if (!pull.reviewThreads.pageInfo.hasNextPage) return { comments, reviewers };
+          cursor = pull.reviewThreads.pageInfo.endCursor;
+          if (!cursor) return;
+        }
+      });
+    },
     async issue(number, { signal } = {}) {
       if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid issue number');
       const issue = await read(() => gh(['issue', 'view', String(number), '--repo', repository,
@@ -399,14 +460,8 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       return failedChecks(describeChecks(current.statusCheckRollup), checks).some(check => !assuranceKey || check.name !== assuranceCheck);
     },
     async publish({ branch, candidate, brief, id }, { signal } = {}) {
-      const linked = pull => pull.headRefName === branch && pull.baseRefName === base && pull.isCrossRepository === false;
-      const exact = pull => linked(pull) && pull.state === 'OPEN' && pull.headRefOid === candidate;
-      const find = async () => (await read(() => pr('list', [
-        '--head', branch, '--base', base, '--state', 'all',
-        '--json', 'number,headRefOid,headRefName,baseRefName,isCrossRepository,state'
-      ], signal), signal)).filter(linked);
-      const existing = await find();
-      const known = existing.find(pull => pull.state === 'OPEN') ?? existing[0];
+      const exact = pull => belongsToMission(pull, branch) && pull.state === 'OPEN' && pull.headRefOid === candidate;
+      const known = selectMissionPull(await missionPulls(branch, signal));
       if (known) return view(known.number, { signal });
 
       let number;
@@ -422,7 +477,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         signal?.throwIfAborted();
         try {
           for (let attempt = 0; attempt < 3; attempt++) {
-            const found = (await find()).find(exact);
+            const found = (await missionPulls(branch, signal)).find(exact);
             if (found) {
               const confirmed = await view(found.number, { signal });
               signal?.throwIfAborted();

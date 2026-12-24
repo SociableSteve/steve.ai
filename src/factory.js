@@ -1165,7 +1165,42 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
         });
       }
+      async function publicationComments(expected, original) {
+        try {
+          const snapshot = await remote.publicationComments(mission.pr.number, mission.branch, expected, original, { signal });
+          if (snapshot) return snapshot;
+        } catch { signal.throwIfAborted(); }
+        throw Object.assign(new Error('Could not verify review comments across GitHub publication'), {
+          failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
+        });
+      }
+      async function confirmPublicationReview() {
+        const checkpoint = mission.publicationReviewCheckpoint;
+        if (!checkpoint) return;
+        const pull = await lookupMissionPull(mission, signal);
+        if (pull.state !== 'OPEN' || ![checkpoint.original, checkpoint.replacement].includes(pull.headRefOid)) {
+          throw Object.assign(new Error('The linked PR changed while confirming published review comments'), {
+            failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
+          });
+        }
+        if (pull.headRefOid === checkpoint.replacement) {
+          const { comments, reviewers } = await publicationComments(checkpoint.replacement, checkpoint.original);
+          const known = new Set(checkpoint.comments);
+          const blocking = new Set([...checkpoint.reviewers, ...reviewers]);
+          const added = comments.filter(comment => comment.outdated && !comment.resolved && !known.has(comment.id) &&
+            (blocking.has(comment.reviewer) || ['CHANGES_REQUESTED', 'DISMISSED'].includes(comment.state)));
+          if (added.length) {
+            throw Object.assign(new Error('New GitHub review comments became outdated during publication and require assessment'), {
+              failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url,
+                comments: added.slice(0, 8).map(({ path, url }) => ({ path, url })) }
+            });
+          }
+        }
+        delete mission.publicationReviewCheckpoint;
+        save(mission);
+      }
       try {
+        await confirmPublicationReview();
         if (reusePublishedCandidate) {
           delete mission.recovery;
           delete mission.reviewWait;
@@ -1184,6 +1219,13 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             return;
           }
           let checkedPublishedHead;
+          if (!mission.pr?.number && resumed && remote.findMissionPull) {
+            const linked = await remote.findMissionPull(mission.branch, { signal });
+            if (linked) {
+              mission.pr = linked;
+              save(mission);
+            }
+          }
           if (mission.reviewRemediation) {
             const review = mission.reviewRemediation;
             const published = review.publishedCandidate ?? review.originalCandidate;
@@ -1210,6 +1252,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
               return await continueWithAssurance('Assess newly active GitHub feedback before publishing the candidate.');
             }
             checkedPublishedHead = pull.headRefOid;
+            if (!checkedPublishedHead) throw new Error('GitHub did not return the linked pull request head');
           }
           const ref = `refs/heads/${mission.branch}`;
           const lease = [];
@@ -1218,6 +1261,12 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             // Verify ancestry before pinning the ref so the conditional push stays fast-forward.
             await git(engineering, 'merge-base', '--is-ancestor', checkedPublishedHead, mission.candidate);
             lease.push(`--force-with-lease=${ref}:${checkedPublishedHead}`);
+            if (checkedPublishedHead !== mission.candidate && remote.publicationComments) {
+              const { comments, reviewers } = await publicationComments(checkedPublishedHead, checkedPublishedHead);
+              mission.publicationReviewCheckpoint = { original: checkedPublishedHead, replacement: mission.candidate,
+                comments: comments.map(comment => comment.id), reviewers };
+              save(mission);
+            }
           }
           checkTime();
           phase(mission, 'publication', 'Runtime', 'Publishing the independently verified candidate');
@@ -1230,6 +1279,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             mission.reviewRemediation.publishedCandidate = mission.candidate;
             save(mission);
           }
+          await confirmPublicationReview();
           checkTime();
           if (!await requireCurrentBase()) {
             return await continueWithAssurance('The target advanced before PR publication. Integrate and verify again.');
