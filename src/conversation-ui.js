@@ -35,6 +35,7 @@
   let loadVersion = 0;
   let busy = false;
   const stopping = new Set();
+  const sendErrors = new Map();
 
   const conversationHash = id => `#conversation/${encodeURIComponent(id)}`;
   const draftKey = id => `steve.conversation.draft/${encodeURIComponent(id ?? '')}`;
@@ -190,7 +191,7 @@
     status.textContent = thread?.status === 'working' ?
       (thread.cancelRequested ? 'Stopping the reply…' : 'Product Owner is working…') : '';
     empty.hidden = Boolean(thread?.messages.length);
-    renderError(thread?.error?.message, thread?.error?.failure,
+    renderError(thread?.error?.message ?? sendErrors.get(selectedId), thread?.error?.failure,
       ['failed', 'interrupted'].includes(thread?.status));
     updateControls();
     const nearBottom = content.scrollHeight - content.scrollTop - content.clientHeight < 120;
@@ -397,6 +398,7 @@
     const originId = selectedId;
     const value = input.value;
     busy = true;
+    sendErrors.delete(originId);
     renderError('');
     updateControls();
     try {
@@ -418,6 +420,7 @@
         } else await load();
       }
     } catch (error) {
+      sendErrors.set(originId, error.message);
       if (selectedId === originId) renderError(error.message);
     } finally {
       busy = false;

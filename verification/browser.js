@@ -515,7 +515,10 @@ test('a lost first-send response can be retried after reload without duplicating
   const input = page.getByRole('textbox', { name: 'Message the Product Owner' });
   await input.fill(sent);
   await input.press('Control+Enter');
-  await page.locator('#conversation-error').getByText('Failed to fetch').waitFor();
+  const error = page.locator('#conversation-error').getByText('Failed to fetch');
+  await error.waitFor();
+  await page.getByRole('navigation', { name: 'Recent conversations' }).getByRole('link', { name: sent }).waitFor();
+  assert.equal(await error.isVisible(), true, 'a background refresh must preserve the failed-send message');
   await page.reload();
   assert.equal(await input.inputValue(), sent);
   await input.press('Control+Enter');
