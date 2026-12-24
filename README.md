@@ -56,7 +56,7 @@ Engineering defaults to focused test-driven development for behavior changes and
 
 ## Provider rejections
 
-The blocker card shows the provider's status and code, request ID, role, model, turn and policy signal when available. A generic OpenAI policy response may omit the exact trigger. Copy the diagnostic details to follow up with the request ID and timestamp. The **Model request rejected** event also records request size, message sizes by role, and the latest tool result size when available. These measurements do not include the request text or headers.
+The blocker card shows the provider's status and code, request IDs, role, model, turn and policy signal when available. Copy the IDs and timestamp when asking OpenAI to investigate. The client request ID can help when the response omits OpenAI's ID. A generic policy response may omit the exact trigger. The **Model request rejected** event records request size, message sizes by role, and the latest tool result size when available. These measurements exclude request text and headers. [OpenAI request ID documentation](https://developers.openai.com/api/reference/overview/#supplying-your-own-request-id-with-x-client-request-id)
 
 The factory retries classified temporary provider failures within the current turn and existing resource budget. A quota error needs billing or quota review. Policy and unclassified rejections remain blocked for review without automatic replay.
 
