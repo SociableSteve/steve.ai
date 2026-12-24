@@ -60,7 +60,7 @@ export function web(factory, { conversationLogToken, exportDrainMs = 5000, expor
   const exportAuthorization = conversationLogToken &&
     Buffer.from(Buffer.from('operator:' + conversationLogToken).toString('base64'));
   let shutdownTask;
-  const server = createServer(async (request, response) => {
+  async function respond(request, response) {
     const address = response.socket.localPort;
     if (![`127.0.0.1:${address}`, `localhost:${address}`].includes(request.headers.host)) {
       response.writeHead(403).end();
@@ -230,6 +230,16 @@ export function web(factory, { conversationLogToken, exportDrainMs = 5000, expor
     } catch (error) {
       json(error.status ?? 400, { error: error.message });
     }
+  }
+
+  const server = createServer((request, response) => {
+    respond(request, response).catch(error => {
+      console.error(`Factory HTTP response failed: ${error.message}`);
+      if (response.destroyed) return;
+      if (response.headersSent) return response.destroy();
+      response.writeHead(503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+        .end(JSON.stringify({ error: 'The factory could not read the requested data. Please try again.' }));
+    });
   });
   server.shutdown = () => {
     if (shutdownTask) return shutdownTask;
