@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -253,6 +253,36 @@ test('a conversation can be renamed and retains its transcript', async t => {
   await page.getByRole('heading', { name: 'Release planning', exact: true }).waitFor();
   assert.equal(await page.getByRole('link', { name: 'Release planning', exact: true }).count(), 1);
   assert.equal(await page.getByText('Keep this conversation', { exact: true }).count(), 1);
+});
+
+test('an authenticated browser can download the full conversation evidence', async t => {
+  const token = 'fixture-private-export-token';
+  const thread = {
+    id: 'export', status: 'ready', title: 'Report investigation',
+    messages: [{ role: 'Human', text: 'Check the report.' }]
+  };
+  const event = { role: 'Product Owner', message: 'Shell command', evidence: { output: 'Report evidence' } };
+  const server = web({
+    conversation: {
+      list: () => [thread],
+      get: (_id, after) => ({ ...thread, messages: thread.messages.slice(after) }),
+      log: () => ({ thread, events: [event] })
+    }
+  }, { conversationLogToken: token }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ httpCredentials: { username: 'operator', password: token } });
+  await page.goto(`http://127.0.0.1:${server.address().port}/#conversation/export`);
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('link', { name: 'Download conversation log', exact: true }).click()
+  ]);
+  assert.equal(download.suggestedFilename(), 'steve-conversation-export.json');
+  const content = JSON.parse(await readFile(await download.path(), 'utf8'));
+  assert.deepEqual(content.events, [event]);
+  assert.deepEqual(content.messages, thread.messages);
 });
 
 test('each conversation retains its draft across reloads and clears it only after a successful send', async t => {

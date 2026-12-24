@@ -3,6 +3,7 @@ import { marked } from 'marked';
 import { repositoryGuidanceInstructions } from './repository-guidance.js';
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
+const publicThread = ({ activeReplyAttemptId, ...thread }) => thread;
 const uuid = value => typeof value === 'string' &&
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
 
@@ -96,10 +97,15 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   inspect, lookupIssue, commission, listMissions, canResumeMission, resumeMission }) {
   const target = { repository, base };
   const pending = new Map();
+  const unsaved = new Map();
   const interrupted = [];
   let closed = false;
   const matchesTarget = thread => !thread.target ||
     (thread.target.repository === repository && thread.target.base === base);
+  function read(id) {
+    const problem = unsaved.get(id);
+    return problem ? { ...problem, messages: [...problem.messages] } : store.readConversation(id);
+  }
 
   for (const conversation of store.pendingConversations()) {
     const blocked = reviewRequired(conversation.error?.failure);
@@ -127,19 +133,23 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const at = new Date().toISOString();
     if (closed) throw new Error('The factory is stopping');
     if (!uuid(id)) throw new Error('Enter a valid conversation ID');
-    const saved = store.readConversation(id);
+    const saved = read(id);
     if (saved) {
       if (!matchesTarget(saved)) throw new Error('This conversation belongs to a different repository or base branch');
-      return saved;
+      return publicThread(saved);
     }
     const conversation = { id, title: 'New conversation', createdAt: at, updatedAt: at, status: 'ready', target, messages: [] };
     store.saveConversation(conversation);
     return conversation;
   }
 
-  const list = store.conversationSummaries;
+  const list = () => store.conversationSummaries().map(summary => {
+    const problem = unsaved.get(summary.id);
+    return problem ? { ...summary, status: problem.status, updatedAt: problem.updatedAt } : summary;
+  });
   function get(id, after = 0) {
-    const conversation = store.readConversation(id);
+    const saved = read(id);
+    const conversation = saved && publicThread(saved);
     if (!conversation) return;
     const missions = listMissions(id).map(({ id, status, brief, blocker }) =>
       ({ id, status, objective: brief?.objective, blocker: blocker?.reason }));
@@ -153,7 +163,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
 
   function rename(id, title) {
     if (closed) throw new Error('The factory is stopping');
-    const conversation = pending.get(id)?.conversation ?? store.readConversation(id);
+    const conversation = pending.get(id)?.conversation ?? read(id);
     if (!conversation) throw new Error('Conversation not found');
     if (!matchesTarget(conversation)) throw new Error('This conversation belongs to a different repository or base branch');
     const name = typeof title === 'string' ? title.trim().replace(/\s+/g, ' ').toWellFormed() : '';
@@ -162,12 +172,11 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     conversation.customTitle = true;
     conversation.updatedAt = new Date().toISOString();
     store.saveConversation(conversation);
+    unsaved.delete(id);
     return { id, title: name };
   }
 
   async function respond(conversation, controller) {
-    const timer = setTimeout(() => controller.abort(new Error('The Product Owner response reached the time limit.')), maxRunMs);
-    timer.unref();
     const signal = controller.signal;
     const replyAttemptId = conversation.activeReplyAttemptId;
     const sourceMessageId = conversation.messages.at(-1)?.id;
@@ -285,9 +294,6 @@ Inspect relevant files before you respond, and cite their paths and relevant che
         at: conversation.updatedAt, role: 'Runtime', message: 'Product Owner reply failed',
         evidence: conversation.error, replyAttemptId, sourceMessageId
       }, conversation);
-    } finally {
-      clearTimeout(timer);
-      pending.delete(conversation.id);
     }
   }
 
@@ -296,7 +302,7 @@ Inspect relevant files before you respond, and cite their paths and relevant che
     if (!uuid(requestId)) {
       throw new Error('Enter a valid message request ID');
     }
-    const conversation = store.readConversation(id);
+    const conversation = read(id);
     if (!conversation) throw new Error('Conversation not found');
     if (!matchesTarget(conversation)) throw new Error('This conversation belongs to a different repository or base branch');
     const content = request.trim();
@@ -326,14 +332,33 @@ Inspect relevant files before you respond, and cite their paths and relevant che
     conversation.activeReplyAttemptId = randomUUID();
     delete conversation.error;
     store.saveConversation(conversation);
+    unsaved.delete(conversation.id);
     const controller = new AbortController();
-    const task = Promise.resolve().then(() => respond(conversation, controller));
+    const timer = setTimeout(() => controller.abort(new Error('The Product Owner response reached the time limit.')), maxRunMs);
+    timer.unref();
+    const task = Promise.resolve().then(() => respond(conversation, controller))
+      .catch(error => reportPersistenceFailure(conversation, error))
+      .finally(() => {
+        clearTimeout(timer);
+        pending.delete(conversation.id);
+      });
     pending.set(conversation.id, { controller, task, conversation });
     return conversation.id;
   }
 
+  function reportPersistenceFailure(conversation, error) {
+    const failure = conversation.error?.failure;
+    conversation.status = reviewRequired(failure) ? 'blocked' : 'failed';
+    conversation.updatedAt = new Date().toISOString();
+    conversation.error = { message: 'The factory could not save the Product Owner reply.', failure };
+    delete conversation.activeReplyAttemptId;
+    console.error(`Conversation ${conversation.id} could not persist its reply: ${error.message}`);
+    try { store.saveConversation(conversation); }
+    catch { unsaved.set(conversation.id, conversation); }
+  }
+
   function retry(id) {
-    const conversation = store.readConversation(id);
+    const conversation = read(id);
     if (conversation?.status === 'blocked' || reviewRequired(conversation?.error?.failure)) {
       throw new Error('The provider rejection in this conversation requires review');
     }
@@ -350,7 +375,8 @@ Inspect relevant files before you respond, and cite their paths and relevant che
     if (closed) return;
     for (const conversation of interrupted) {
       conversation.recoveredOnStartup = true;
-      start(conversation);
+      try { start(conversation); }
+      catch (error) { reportPersistenceFailure(conversation, error); }
     }
   });
 

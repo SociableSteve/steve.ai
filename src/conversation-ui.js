@@ -142,7 +142,7 @@
     renameButton.hidden = !thread || !renameForm.hidden;
     target.hidden = !thread?.target?.repository;
     target.textContent = thread?.target ? `${thread.target.repository} · ${thread.target.base}` : '';
-    log.hidden = !thread;
+    log.hidden = !thread?.logAvailable;
     if (thread) log.href = `/api/conversations/${encodeURIComponent(thread.id)}/log`;
     else log.removeAttribute('href');
     status.textContent = thread?.status === 'working' ? 'Product Owner is working…' : '';

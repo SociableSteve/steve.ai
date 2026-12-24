@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createFactory } from '../src/factory.js';
+import { conversations } from '../src/conversations.js';
 import { missionStore } from '../src/mission-store.js';
 import { modelPrices } from '../src/models.js';
 import { run } from '../src/process.js';
@@ -28,6 +29,8 @@ const brief = {
   acceptance: ['The documented selection survives reopening'],
   constraints: [], assumptions: []
 };
+const logToken = 'fixture-conversation-log-token';
+const logHeaders = { Authorization: 'Basic ' + Buffer.from('operator:' + logToken).toString('base64') };
 
 test('conversation export drains on shutdown and releases stalled downloads', { timeout: 5000 }, async t => {
   for (const mode of ['complete', 'shutdown-timeout', 'idle-timeout']) {
@@ -56,14 +59,14 @@ test('conversation export drains on shutdown and releases stalled downloads', { 
         closed = true;
       }
     };
-    const server = web(factory, { exportDrainMs: stalled ? 100 : 5000,
+    const server = web(factory, { conversationLogToken: logToken, exportDrainMs: stalled ? 100 : 5000,
       exportIdleMs: mode === 'idle-timeout' ? 100 : 30_000 }).listen(0, '127.0.0.1');
     t.after(() => {
       server.closeAllConnections();
       return server.shutdown();
     });
     await once(server, 'listening');
-    const request = get(`http://127.0.0.1:${server.address().port}/api/conversations/fixture/log`);
+    const request = get(`http://127.0.0.1:${server.address().port}/api/conversations/fixture/log`, { headers: logHeaders });
     t.after(() => request.destroy());
     const [response] = await once(request, 'response');
     assert.equal(response.statusCode, 200);
@@ -117,6 +120,48 @@ test('a factory data directory readable by other local users is rejected before 
   await assert.rejects(readFile(join(root, 'missions.sqlite')), { code: 'ENOENT' });
 });
 
+test('a persistent log write failure isolates the reply and exposes a recoverable error', async t => {
+  const rows = new Map();
+  let failWrites = false;
+  let modelCalls = 0;
+  const consoleError = t.mock.method(console, 'error', () => {});
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', maxRunMs: 1000,
+    listMissions: () => [], canResumeMission: () => false,
+    store: {
+      pendingConversations: () => [],
+      readConversation: id => rows.has(id) ? structuredClone(rows.get(id)) : undefined,
+      conversationSummaries: () => [...rows.values()].map(({ id, status }) => ({ id, status })),
+      saveConversation(thread) {
+        if (failWrites) throw new Error('Database is full');
+        rows.set(thread.id, structuredClone(thread));
+      },
+      appendConversationEvent() {
+        throw new Error('Database is full');
+      }
+    },
+    async agent(_role, _instructions, _input, { record }) {
+      if (++modelCalls === 1) {
+        failWrites = true;
+        record('Model response', {});
+      }
+      return { action: 'reply', text: 'The stored reply succeeded.' };
+    }
+  });
+  t.after(() => owner.close());
+  const thread = owner.create();
+  owner.submit(thread.id, 'Check the report.');
+  const failed = await until(() => owner.get(thread.id), item => item.status === 'failed');
+  assert.match(failed.error.message, /could not save/);
+  assert.equal(failed.messages.length, 1);
+  assert.equal(owner.list()[0].status, 'failed');
+  assert.equal(consoleError.mock.callCount(), 1);
+  failWrites = false;
+  owner.retry(thread.id);
+  const reply = await until(() => owner.get(thread.id), item => item.status === 'ready');
+  assert.equal(reply.messages.at(-1).text, 'The stored reply succeeded.');
+});
+
 async function fixture(t, agent, setupRemote) {
   const root = await mkdtemp(join(tmpdir(), 'steve-conversation-'));
   const seed = join(root, 'seed');
@@ -135,7 +180,7 @@ async function fixture(t, agent, setupRemote) {
     remote
   };
   let factory = createFactory(options);
-  const server = web(factory).listen(0, '127.0.0.1');
+  const server = web(factory, { conversationLogToken: logToken }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   const origin = `http://127.0.0.1:${server.address().port}`;
   let serverOpen = true;
@@ -334,13 +379,17 @@ test('exploratory conversation events are downloadable before and after the repl
   await f.send(thread.id, 'What report is available?');
   const url = `${f.origin}/api/conversations/${thread.id}/log`;
   const getLog = async () => {
-    const response = await fetch(url);
+    const response = await fetch(url, { headers: logHeaders });
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-disposition'), /attachment/);
     return response.json();
   };
   const inProgress = await until(getLog, item => item.events.length > 0);
+  const unauthenticated = await fetch(url);
+  assert.equal(unauthenticated.status, 401);
+  assert.match(unauthenticated.headers.get('www-authenticate'), /^Basic /);
   assert.equal(inProgress.status, 'working');
+  assert.equal(inProgress.activeReplyAttemptId, undefined);
   assert.equal(inProgress.events[0].evidence.usage.total_tokens, 7);
   assert.equal(inProgress.events[0].sourceMessageId, inProgress.messages[0].id);
   assert.ok(inProgress.events[0].replyAttemptId);
@@ -707,7 +756,7 @@ test('retrying a recoverable reply keeps a single copy of the user message', asy
   assert.equal(delta.after, 1);
   assert.equal(delta.messages.length, 1);
   assert.equal(delta.messages[0].text, 'Recovered reply.');
-  const log = await (await fetch(`${f.origin}/api/conversations/${thread.id}/log`)).json();
+  const log = await (await fetch(`${f.origin}/api/conversations/${thread.id}/log`, { headers: logHeaders })).json();
   const [firstAttempt, failure, retry] = log.events;
   assert.equal(log.error, undefined);
   assert.equal(failure.message, 'Product Owner reply failed');

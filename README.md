@@ -74,7 +74,7 @@ Run `npm test`. The integration tests exercise the local HTTP entry point, real 
 
 `GET /api/conversations` lists saved Product Owner conversations. `POST /api/conversations` with a JSON object creates a conversation. `GET /api/conversations/{id}` returns its messages, linked mission statuses and current reply state. Use `?after=N` to fetch messages appended after the first N messages.
 
-`GET /api/conversations/{id}/log` downloads the transcript and recorded Product Owner execution events. **Download conversation log** opens the same export. Existing conversations retain their transcripts. Execution events are recorded going forward.
+`GET /api/conversations/{id}/log` downloads the transcript and recorded Product Owner execution events. Set `FACTORY_CONVERSATION_LOG_TOKEN` to enable this export. It uses HTTP Basic authentication with username `operator` and the configured token as the password. **Download conversation log** opens the same authenticated export. Existing conversations retain their transcripts. Execution events are recorded going forward.
 
 `POST /api/conversations/{id}/messages` accepts a JSON object with a `text` string and queues a Product Owner reply. `POST /api/conversations/{id}/retry` with a JSON object restarts a recoverable reply without duplicating the user's message. Product Owner conversations and missions use the same loopback-only operator API.
 

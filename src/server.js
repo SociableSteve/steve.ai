@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Readable } from 'node:stream';
@@ -53,8 +54,10 @@ async function readJson(request) {
   return payload;
 }
 
-export function web(factory, { exportDrainMs = 5000, exportIdleMs = 30_000 } = {}) {
+export function web(factory, { conversationLogToken, exportDrainMs = 5000, exportIdleMs = 30_000 } = {}) {
   const exports = new Map();
+  const exportAuthorization = conversationLogToken &&
+    Buffer.from('Basic ' + Buffer.from('operator:' + conversationLogToken).toString('base64'));
   let shutdownTask;
   const server = createServer(async (request, response) => {
     const address = response.socket.localPort;
@@ -101,6 +104,12 @@ export function web(factory, { exportDrainMs = 5000, exportIdleMs = 30_000 } = {
       try {
         const id = decodeURIComponent(conversationMatch[1]);
         if (action === 'log') {
+          if (!exportAuthorization) return json(403, { error: 'Conversation exports are disabled until an operator token is configured' });
+          const supplied = Buffer.from(request.headers.authorization ?? '');
+          if (supplied.length !== exportAuthorization.length || !timingSafeEqual(supplied, exportAuthorization)) {
+            response.setHeader('WWW-Authenticate', 'Basic realm="Steve.ai conversation exports", charset="UTF-8"');
+            return json(401, { error: 'Operator authentication is required to download conversation logs' });
+          }
           const log = factory.conversation?.log(id);
           if (!log) return json(404, { error: 'Conversation not found' });
           const name = id.replace(/[^a-z0-9-]/gi, '_').slice(0, 100);
@@ -130,7 +139,8 @@ export function web(factory, { exportDrainMs = 5000, exportIdleMs = 30_000 } = {
         }
         const offset = historyOffset(url);
         const conversation = factory.conversation?.get(id, offset ?? 0);
-        return conversation ? json(200, { ...conversation, ...(offset !== null && { after: offset }) }) :
+        return conversation ? json(200, { ...conversation, logAvailable: Boolean(exportAuthorization),
+          ...(offset !== null && { after: offset }) }) :
           json(404, { error: 'Conversation not found' });
       } catch (error) {
         if (response.headersSent || response.destroyed) return response.destroy();
@@ -275,7 +285,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     recoverOnStartup: env.FACTORY_RECOVER_ON_STARTUP !== 'false'
   });
   const port = Number(env.PORT || 3000);
-  const server = web(factory).listen(port, '127.0.0.1', () => console.log(`steve.ai at http://127.0.0.1:${server.address().port}`));
+  const server = web(factory, { conversationLogToken: env.FACTORY_CONVERSATION_LOG_TOKEN })
+    .listen(port, '127.0.0.1', () => console.log(`steve.ai at http://127.0.0.1:${server.address().port}`));
   process.on('SIGINT', server.shutdown);
   process.on('SIGTERM', server.shutdown);
 }
