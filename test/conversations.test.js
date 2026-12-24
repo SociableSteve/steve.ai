@@ -744,6 +744,68 @@ test('an incomplete outcome journal leaves the active attempt intact and the tra
   assert.equal(await readFile(journalPath, 'utf8'), incomplete);
 });
 
+test('startup reconciles a complete staged outcome and keeps an incomplete journal for review', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-staged-outcome-'));
+  const store = missionStore(data);
+  t.mock.method(console, 'error', () => {});
+  const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  const ambiguous = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54e';
+  const stage = id => join(data, `conversation-outcome-${id}.json.b6c0e72c-d57c-4de0-ae3b-ac11246fc54f`);
+  const replyAttemptId = 'active-attempt';
+  const messages = [{ id: 'source', role: 'Human', text: 'Check the report.' }];
+  for (const thread of [id, ambiguous]) store.saveConversation({ id: thread, status: 'working', activeReplyAttemptId: replyAttemptId, messages });
+  await writeFile(stage(id), JSON.stringify({ status: 'failed', event: {
+    replyAttemptId, role: 'Runtime', at: new Date().toISOString(), message: 'Product Owner reply failed',
+    evidence: { message: 'Recorded in the staged journal' }
+  } }), { mode: 0o600 });
+  const partial = '{"status":"failed"';
+  await writeFile(stage(ambiguous), partial, { mode: 0o600 });
+  const owner = conversations({ store, repository: 'example/workspace', base: 'main', recoverOnStartup: true,
+    listMissions: () => [], agent() { assert.fail('An unresolved journal must never replay the provider'); } });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { recursive: true, force: true });
+  });
+  assert.equal(owner.get(id).status, 'failed');
+  assert.equal([...owner.log(id).events][0].evidence.message, 'Recorded in the staged journal');
+  await assert.rejects(readFile(stage(id)), { code: 'ENOENT' });
+  assert.throws(() => owner.get(ambiguous), { status: 503 });
+  assert.equal(owner.log(ambiguous).thread.outcomeUnresolved, true);
+  assert.equal(await readFile(stage(ambiguous), 'utf8'), partial);
+});
+
+test('a delayed stale journal still protects a newer interrupted provider attempt', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-stale-conversation-outcome-'));
+  const store = missionStore(data);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  const replyAttemptId = 'newer-attempt';
+  store.saveConversation({ id, status: 'working', activeReplyAttemptId: replyAttemptId,
+    messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }] });
+  store.appendConversationEvent(id, { role: 'Product Owner', replyAttemptId, message: 'Model request started',
+    evidence: { clientRequestId: 'newer-request' } });
+  store.saveUnresolvedReply(id, { status: 'failed', event: { replyAttemptId: 'older-attempt',
+    at: new Date().toISOString(), message: 'Product Owner reply failed', evidence: { message: 'Earlier failure' } } });
+  let readable = false;
+  const owner = conversations({ store: { ...store, readConversation(id) {
+    if (!readable) throw new Error('Temporary unavailable storage');
+    return store.readConversation(id);
+  } }, repository: 'example/workspace', base: 'main', recoverOnStartup: true, listMissions: () => [],
+  agent() { assert.fail('The unconfirmed newer request must never replay'); } });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { recursive: true, force: true });
+  });
+  readable = true;
+  t.mock.timers.tick(5001);
+  assert.equal(owner.get(id).status, 'blocked');
+  assert.equal(owner.get(id).error.failure.clientRequestId, 'newer-request');
+  assert.equal([...owner.log(id).events].at(-1).replyAttemptId, replyAttemptId);
+  assert.deepEqual(store.unresolvedReplies(), []);
+});
+
 test('only a decoded response failure or confirmed pre-connection failure closes a started request', async t => {
   const data = await mkdtemp(join(tmpdir(), 'steve-conversation-provider-evidence-'));
   const store = missionStore(data);

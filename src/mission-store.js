@@ -5,6 +5,7 @@ import { dirname, join, parse as parsePath, resolve } from 'node:path';
 import { accumulateAgentTotals, accumulateModelTotals, estimateModelCost, modelPrices, providerRequestPending } from './models.js';
 
 const outcomeName = /^conversation-outcome-([0-9a-f-]{36})\.json$/i;
+const stagedOutcomeName = /^conversation-outcome-([0-9a-f-]{36})\.json\.[0-9a-f-]{36}$/i;
 const quietEvents = new Set(['Model response', 'Reported delivery outcome', 'Recorded product guidance', 'GitHub check progress changed']);
 
 export function isActivity(message) { return !quietEvents.has(message); }
@@ -73,6 +74,8 @@ export function missionStore(data, prices = modelPrices()) {
       ON CONFLICT (conversation_id, json_extract(body, '$.eventId')) DO NOTHING
   `);
   const lastConversationEvent = db.prepare('SELECT max(sequence) AS sequence FROM conversation_event WHERE conversation_id = ?');
+  const hasConversationEvent = db.prepare(
+    "SELECT 1 FROM conversation_event WHERE conversation_id = ? AND json_extract(body, '$.eventId') = ?");
   const conversationEventBatch = db.prepare(`
     SELECT sequence, body FROM conversation_event WHERE conversation_id = ? AND sequence > ? AND sequence <= ?
     ORDER BY sequence LIMIT 32
@@ -192,6 +195,7 @@ export function missionStore(data, prices = modelPrices()) {
     if (!outcomeName.test(name)) throw new Error('Invalid conversation outcome ID');
     return join(location, name);
   }
+  const stagedOutcomeFiles = new Map();
 
   function saveUnresolvedReply(id, outcome) {
     const path = outcomePath(id);
@@ -207,47 +211,75 @@ export function missionStore(data, prices = modelPrices()) {
     }
   }
 
+  function readOutcome(path) {
+    const file = lstatSync(path);
+    if (!file.isFile() || file.nlink !== 1 || (owner !== undefined && (file.uid !== owner || (file.mode & 0o777) !== 0o600))) {
+      throw new Error('Conversation outcome file is not private');
+    }
+    const outcome = JSON.parse(readFileSync(path, 'utf8'));
+    const event = outcome?.event;
+    if (!['blocked', 'failed', 'interrupted'].includes(outcome?.status) ||
+        typeof event?.replyAttemptId !== 'string' || !event.replyAttemptId ||
+        !['Product Owner reply interrupted', 'Product Owner reply failed'].includes(event.message) ||
+        typeof event.at !== 'string' || !Number.isFinite(Date.parse(event.at)) ||
+        typeof event.evidence?.message !== 'string' ||
+        (outcome.safeReplyRecovery !== undefined && (outcome.safeReplyRecovery !== true ||
+          outcome.status !== 'interrupted' || event.message !== 'Product Owner reply interrupted')) ||
+        (outcome.deferredTurnEvents !== undefined && (!Array.isArray(outcome.deferredTurnEvents) ||
+          outcome.deferredTurnEvents.some(entry => !entry || typeof entry.role !== 'string' ||
+            typeof entry.message !== 'string' || typeof entry.at !== 'string' ||
+            !Number.isFinite(Date.parse(entry.at)) || entry.replyAttemptId !== event.replyAttemptId)))) {
+      throw new Error('Conversation outcome file is incomplete');
+    }
+    return outcome;
+  }
+
   function unresolvedReplies() {
-    const results = [];
+    const files = new Map();
     for (const name of readdirSync(location)) {
-      const match = outcomeName.exec(name);
+      const match = outcomeName.exec(name) ?? stagedOutcomeName.exec(name);
       if (!match) continue;
       const id = match[1];
+      if (!files.has(id)) files.set(id, []);
+      files.get(id).push(name);
+    }
+    return [...files].map(([id, names]) => {
       try {
-        const file = lstatSync(outcomePath(id));
-        if (!file.isFile() || file.nlink !== 1 || (owner !== undefined && (file.uid !== owner || (file.mode & 0o777) !== 0o600))) {
-          throw new Error('Conversation outcome file is not private');
+        const canonical = outcomePath(id);
+        const staged = names.filter(name => stagedOutcomeName.test(name));
+        if (!staged.length) return [id, readOutcome(canonical)];
+        stagedOutcomeFiles.set(id, staged);
+        const row = getConversation.get(id);
+        const active = row && parse(row).activeReplyAttemptId;
+        const records = names.map(name => ({ name, outcome: readOutcome(join(location, name)) }));
+        if (records.every(({ outcome }) => outcome.event.eventId && hasConversationEvent.get(id, outcome.event.eventId))) {
+          removeUnresolvedReply(id);
+          return;
         }
-        const outcome = JSON.parse(readFileSync(outcomePath(id), 'utf8'));
-        const event = outcome?.event;
-        if (!['blocked', 'failed', 'interrupted'].includes(outcome?.status) ||
-            typeof event?.replyAttemptId !== 'string' || !event.replyAttemptId ||
-            !['Product Owner reply interrupted', 'Product Owner reply failed'].includes(event.message) ||
-            typeof event.at !== 'string' || !Number.isFinite(Date.parse(event.at)) ||
-            typeof event.evidence?.message !== 'string' ||
-            (outcome.safeReplyRecovery !== undefined && (outcome.safeReplyRecovery !== true ||
-              outcome.status !== 'interrupted' || event.message !== 'Product Owner reply interrupted')) ||
-            (outcome.deferredTurnEvents !== undefined && (!Array.isArray(outcome.deferredTurnEvents) ||
-              outcome.deferredTurnEvents.some(entry => !entry || typeof entry.role !== 'string' ||
-                typeof entry.message !== 'string' || typeof entry.at !== 'string' ||
-                !Number.isFinite(Date.parse(entry.at)) || entry.replyAttemptId !== event.replyAttemptId)))) {
-          throw new Error('Conversation outcome file is incomplete');
+        const matching = records.filter(({ outcome }) => outcome.event.replyAttemptId === active).map(({ outcome }) => outcome);
+        if (!matching.length || records.some(({ name, outcome }) => stagedOutcomeName.test(name) && outcome.event.replyAttemptId !== active) ||
+            new Set(matching.map(outcome => JSON.stringify(outcome))).size !== 1) {
+          throw new Error('Staged conversation outcome does not identify a single active reply');
         }
-        results.push([id, outcome]);
+        return [id, matching[0]];
       } catch (error) {
         console.error(`Could not read conversation outcome ${id}: ${error.message}`);
-        // Keep this conversation out of automatic recovery until its outcome can be checked.
-        results.push([id, undefined]);
+        return [id, undefined];
       }
-    }
-    return results;
+    }).filter(Boolean);
+  }
+
+  function removeUnresolvedReply(id) {
+    rmSync(outcomePath(id), { force: true });
+    for (const name of stagedOutcomeFiles.get(id) ?? []) rmSync(join(location, name), { force: true });
+    stagedOutcomeFiles.delete(id);
   }
 
   return {
     saveConversation,
     saveUnresolvedReply,
     unresolvedReplies,
-    removeUnresolvedReply: id => rmSync(outcomePath(id), { force: true }),
+    removeUnresolvedReply,
     appendConversationEvents,
     appendConversationEvent: (id, event, updatedConversation) => appendConversationEvents(id, [event], updatedConversation),
     conversationEvents(id) {

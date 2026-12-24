@@ -146,7 +146,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
       const outcome = uncertainReplies.get(id);
       const message = outcome?.event?.replyAttemptId ?
         'The factory is checking whether the previous Product Owner reply was saved.' :
-        `Check FACTORY_DATA/conversation-outcome-${id}.json and restart the factory. The previous reply outcome could not be read.`;
+        `Check FACTORY_DATA for files beginning with conversation-outcome-${id}.json and restart the factory. The previous reply outcome could not be read.`;
       throw Object.assign(new Error(message), { status: 503 });
     }
     const problem = unsaved.get(id) ?? evidenceRetries.get(id);
@@ -620,7 +620,9 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     uncertainReplies.delete(id);
     reconcileAfter.delete(id);
     clearReplyJournal(id);
-    if (saved) finishDelayedRecovery(saved);
+    if (saved && !closed && !initializing && !pending.has(id) && !saved.deferredReplyEvent && !saved.safeReplyRecovery &&
+        (saved.status === 'working' || saved.providerEvidencePending)) recoverInterrupted(saved);
+    else if (saved) finishDelayedRecovery(saved);
     return true;
   }
 
