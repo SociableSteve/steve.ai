@@ -2022,17 +2022,29 @@ test('active target reconciliation integrates the newest tip and obtains fresh Q
   assert.equal(mission.assurance.candidate, mission.candidate);
 });
 
-test('completed answered missions archive automatically and remain accessible in archived views', async t => {
-  const f = await fixture(t);
-  const id = f.factory.submit('What does this repo do?');
-  const completed = await waitFor(f.factory, id, ['answered']);
-  assert.equal(completed.archived, true);
-  assert.equal(f.factory.listVisible().some(mission => mission.id === id), false);
-  assert.equal(f.factory.listVisible(true).some(mission => mission.id === id), true);
-  const restored = f.factory.detail(id);
-  assert.equal(restored.archived, true);
-  f.factory.archive(id); // existing archive operation remains idempotent
-});
+for (const [status, options] of [['delivered', {}], ['satisfied', { unchanged: true }]]) {
+  test(`completed ${status} missions archive and remain accessible after restart`, async t => {
+    const f = await fixture(t, options);
+    const id = await submit(f.url);
+    const completed = await waitFor(f.factory, id, [status, 'blocked']);
+    assert.equal(completed.status, status, JSON.stringify(completed.blocker));
+    assert.equal(completed.archived, true);
+    assert.equal(f.factory.listVisible().some(mission => mission.id === id), false);
+    assert.equal(f.factory.listVisible(true).some(mission => mission.id === id), true);
+    const summaries = f.factory.listSummaries(true);
+    assert.ok(summaries.some(mission => mission.id === id && mission.archived === true));
+
+    const restarted = await f.restart();
+    const archivedSummary = restarted.listSummaries(true).find(mission => mission.id === id);
+    assert.equal(archivedSummary?.status, status);
+    assert.equal(archivedSummary?.archived, true);
+    assert.equal(restarted.listVisible().some(mission => mission.id === id), false);
+    assert.equal(restarted.listVisible(true).some(mission => mission.id === id), true);
+    const restoredDetail = restarted.detail(id);
+    assert.equal(restoredDetail?.status, status);
+    assert.equal(restoredDetail?.archived, true);
+  });
+}
 
 test('active missions are not automatically archived', async t => {
   const f = await fixture(t, { slowBriefing: true });
