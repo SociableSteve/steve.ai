@@ -80,4 +80,6 @@ Run `npm test`. The integration tests exercise the local HTTP entry point, real 
 
 A message request can include a lowercase UUIDv4 as the optional `requestId`. Resending the same text with that ID in the same conversation returns the previous acceptance without queuing another reply. Reusing the ID for different text returns HTTP 409. Conversation creation accepts an optional lowercase UUIDv4 `id` and returns the same conversation if the ID already exists for the configured repository and base. The browser keeps these IDs for retries of the same draft in that tab.
 
+To answer a linked mission's delivery question through the conversation API, include its displayed identifiers in `productQuestions` as an array of `{missionId, questionId}` objects. The server only applies an answer to the question that those identifiers represent.
+
 `POST /api/conversations/{id}/title` accepts a `title` up to 64 characters and updates the saved conversation name.

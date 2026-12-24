@@ -574,6 +574,129 @@ test('the Product Owner can resume an older linked mission explicitly requested 
   assert.equal(mission.events.find(event => event.message === 'Resume requested').evidence.operatorRequest, directive);
 });
 
+test('successive product questions retain short answers, recommendations and earlier decisions', async t => {
+  const question = 'Should users keep filters after switching reports?';
+  const followUp = 'Should sorting be shared between reports?';
+  const directQuestion = 'Should empty reports retain the same filter controls?';
+  const answer = 'Yes.';
+  const laterAnswer = 'Use your recommendation.';
+  const recommendation = 'Keep sorting local to each report.';
+  const directAnswer = 'Keep the filters visible on empty reports.';
+  function verifyDecisions(decisions) {
+    assert.equal(decisions.length, 3);
+    assert.equal(decisions[0].question, question);
+    assert.equal(decisions[0].guidance, answer);
+    assert.equal(decisions[0].direction, 'Preserve filters when switching reports.');
+    assert.equal(decisions[1].question, followUp);
+    assert.equal(decisions[1].guidance, laterAnswer);
+    assert.equal(decisions[1].direction, recommendation);
+    assert.ok(decisions[1].context.some(message => message.role === 'Product Owner' && message.text === recommendation));
+    assert.deepEqual(decisions[2], { question: directQuestion, guidance: directAnswer });
+  }
+  let engineeringCalls = 0;
+  let qaCalls = 0;
+  const f = await fixture(t, async (role, instructions, input, { beforeModel }) => {
+    beforeModel();
+    if (role === 'Product Owner' && instructions.includes('primary point of contact')) {
+      const message = input.messages.at(-1).text;
+      if (message === 'What do you recommend for sorting?') return { action: 'reply', text: recommendation };
+      if ([answer, laterAnswer].includes(message)) {
+        const mission = input.missions.find(item => item.productQuestion);
+        assert.equal(mission.productQuestion, message === answer ? question : followUp);
+        assert.deepEqual(mission.brief, brief);
+        if (message === laterAnswer) {
+          assert.deepEqual(mission.productDecisions, [{ question, direction: 'Preserve filters when switching reports.' }]);
+        }
+        return { action: 'answer', text: 'I shared your direction with the pod.', missionId: mission.id,
+          direction: message === answer ? 'Preserve filters when switching reports.' : recommendation };
+      }
+      return { action: 'commission', text: 'I’ve commissioned the filter mission.', brief };
+    }
+    if (role === 'Mission Owner') {
+      if (input.productDecisions?.length === 3) {
+        verifyDecisions(input.productDecisions);
+        return { action: 'ready', summary: 'The confirmed filter behavior is verified' };
+      }
+      if (input.previousAction) return { action: 'product', summary: 'Confirm whether filters are shared across reports.' };
+      return { engineering: 'Check current behavior', assurance: 'Verify filters' };
+    }
+    if (role === 'Engineering') {
+      engineeringCalls++;
+      return { summary: 'The current behavior preserves filters', verification: 'Read README', gaps: [] };
+    }
+    if (role === 'QA') {
+      if (++qaCalls === 2) verifyDecisions(input.productDecisions);
+      return { passed: true, findings: 'Filters stay selected', verification: 'Read README', gaps: [] };
+    }
+    if (instructions.includes('Advise the Mission Owner')) {
+      return { question: [question, followUp, directQuestion][input.productDecisions.length] };
+    }
+    verifyDecisions(input.productDecisions);
+    return { accepted: true, reason: 'The original brief matches the product decision' };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'Please preserve filters when navigating.');
+  const needsAnswer = await until(() => f.detail(thread.id), item => item.missions[0]?.status === 'clarification');
+  const mission = needsAnswer.missions[0];
+  assert.equal(mission.productQuestion, question);
+  const original = f.factory.detail(mission.id).original;
+  assert.ok(original);
+  const summaries = async () => (await fetch(`${f.origin}/api/missions`)).json();
+  const firstQuestionId = (await summaries()).find(item => item.id === mission.id).productQuestionId;
+  assert.equal(mission.productQuestionId, firstQuestionId);
+  const answerAt = (text, questionId) => f.post(`/api/conversations/${thread.id}/messages`, {
+    text, productQuestions: [{ missionId: mission.id, questionId }]
+  });
+  const store = missionStore(f.data);
+  for (let n = 0; n < 13; n++) {
+    store.save({ id: `completed-${n}`, conversationId: thread.id, target: thread.target, status: 'satisfied', brief });
+  }
+  store.close();
+  await answerAt(answer, firstQuestionId);
+  await until(() => f.detail(thread.id), item => item.status === 'ready' &&
+    item.missions.find(item => item.id === mission.id)?.productQuestion === followUp);
+  const nextQuestionId = (await summaries()).find(item => item.id === mission.id).productQuestionId;
+  assert.ok(nextQuestionId);
+  assert.notEqual(nextQuestionId, firstQuestionId);
+  const stale = await fetch(`${f.origin}/api/missions`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: mission.id, text: 'Yes, reply to the old question.', productQuestionId: firstQuestionId })
+  });
+  assert.equal(stale.status, 409);
+  assert.equal(f.factory.detail(mission.id).productQuestion, followUp);
+  await f.send(thread.id, 'What do you recommend for sorting?');
+  await until(() => f.detail(thread.id), item => item.status === 'ready' && item.messages.at(-1).text === recommendation);
+  await answerAt(laterAnswer, firstQuestionId);
+  const staleConversation = await until(() => f.detail(thread.id), item => item.status === 'ready' &&
+    item.messages.at(-1).text.includes('confirm your answer'));
+  assert.equal(staleConversation.missions.find(item => item.id === mission.id).productQuestionId, nextQuestionId);
+  assert.equal(f.factory.detail(mission.id).events.filter(event => event.message === 'Recorded product guidance').length, 1);
+  await answerAt(laterAnswer, nextQuestionId);
+  const needsDirectAnswer = await until(() => f.detail(thread.id), item => item.status === 'ready' &&
+    item.missions.find(item => item.id === mission.id)?.productQuestion === directQuestion);
+  assert.equal(needsDirectAnswer.messages.at(-1).missionId, mission.id);
+  const currentQuestionId = (await summaries()).find(item => item.id === mission.id).productQuestionId;
+  const activeAnswer = await fetch(`${f.origin}/api/missions`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: mission.id, text: directAnswer, productQuestionId: currentQuestionId })
+  });
+  assert.equal(activeAnswer.status, 202);
+  assert.deepEqual(await activeAnswer.json(), { id: mission.id });
+  const complete = await until(() => f.detail(thread.id), item => item.status === 'failed' ||
+    item.missions.find(item => item.id === mission.id)?.status === 'satisfied');
+  assert.equal(complete.status, 'ready', complete.error?.message);
+  assert.equal(complete.missions.length, 14);
+  assert.equal(complete.messages.at(-1).missionId, mission.id);
+  assert.equal(complete.missions.find(item => item.id === mission.id).productQuestion, undefined);
+  const completedMission = f.factory.detail(mission.id);
+  assert.equal(completedMission.original, original);
+  assert.equal(completedMission.messages.at(-1).text, directAnswer);
+  assert.deepEqual(completedMission.events.findLast(event => event.message === 'Recorded product guidance').evidence,
+    { question: directQuestion, guidance: directAnswer });
+  assert.equal(engineeringCalls, 1);
+  assert.equal(qaCalls, 2);
+});
+
 test('a Product Owner resume decision cannot replay a mission blocked by provider policy', async t => {
   const id = 'provider-rejected';
   const f = await fixture(t, async (_role, _instructions, input, { beforeModel }) => {

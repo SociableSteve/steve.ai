@@ -285,6 +285,41 @@ test('an authenticated browser can download the full conversation evidence', asy
   assert.deepEqual(content.messages, thread.messages);
 });
 
+test('a conversational answer sends the question displayed with the linked mission', async t => {
+  const missionId = '694971bc-90e3-4d21-a229-bfb8cf7be42d';
+  const questionId = 'ea98f6ae-397e-4a3d-bf3d-15b7a6e84b4d';
+  const question = 'Should the report keep the current filter?';
+  const thread = {
+    id: 'delivery-question', status: 'ready', title: 'Report delivery',
+    messages: [{ role: 'Product Owner', text: 'I commissioned the report updates.', missionId }],
+    missions: [{ id: missionId, status: 'clarification', objective: 'Update the report', productQuestion: question, productQuestionId: questionId }]
+  };
+  const submitted = Promise.withResolvers();
+  const server = web({
+    conversation: {
+      list: () => [thread],
+      get: (_id, after) => ({ ...thread, messages: thread.messages.slice(after) }),
+      submit(id, text, _requestId, productQuestions) {
+        submitted.resolve({ id, text, productQuestions });
+        return id;
+      }
+    }
+  }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}/#conversation/${thread.id}`);
+  await page.getByText(question, { exact: true }).waitFor();
+  const input = page.getByRole('textbox', { name: 'Message the Product Owner' });
+  await input.fill('Yes.');
+  await input.press('Control+Enter');
+  assert.deepEqual(await submitted.promise, {
+    id: thread.id, text: 'Yes.', productQuestions: [{ missionId, questionId }]
+  });
+});
+
 test('each conversation retains its draft across reloads and clears it only after a successful send', async t => {
   const threads = ['Operations', 'Release'].map(title => ({
     id: title.toLowerCase(), title, status: 'ready', messages: []
