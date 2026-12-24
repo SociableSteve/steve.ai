@@ -1639,6 +1639,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       ...runners.values()]).then(() => store.close());
     return shutdownTask;
   }
-  return { list, listVisible, listSummaries, detail, history: store.history, archive, submit, resume, cancel, conversation,
+  return { list, listVisible, listSummaries, detail, history: store.history, historyPage: store.historyPage,
+    archive, submit, resume, cancel, conversation,
     close: shutdown, shutdown };
 }
