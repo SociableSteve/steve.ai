@@ -294,6 +294,7 @@
   let showingArchived = false;
   let refreshVersion = 0;
   let linkedMission;
+  let openedMissionLink;
   let missionLookup;
   let missionListReadVersion = 0;
   const missionListReads = new Map();
@@ -362,6 +363,7 @@
   }
   function setMissionLink(hash) {
     linkedMission = undefined;
+    openedMissionLink = undefined;
     setRefreshStatus(missionLinkStatus, '');
     if (!hash.startsWith('#mission-')) return;
     try {
@@ -1083,6 +1085,7 @@
     linkedMission = undefined;
     const view = articles.get(link.id);
     if (view) {
+      openedMissionLink = link;
       setRefreshStatus(missionLinkStatus, '');
       revealMission(view.article);
       view.details.open = true;
@@ -1095,6 +1098,13 @@
     if (!isCurrent()) return;
     if (first) renderMissionList(first, archived);
     updateMissionRefreshStatus();
+    if (first && !link && openedMissionLink?.hash === location.hash && !articles.has(openedMissionLink.id)) {
+      linkedMission = openedMissionLink;
+      openedMissionLink = undefined;
+      setRefreshStatus(missionLinkStatus, 'Looking up this mission…');
+      void refresh({ reuseLookup: true });
+      return;
+    }
     let incomplete = !first;
     if (link && !containsLink(first)) {
       const other = await readMissionList(!archived);
