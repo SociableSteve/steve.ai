@@ -261,6 +261,14 @@ test('long run logs render a recent window and search or download the full histo
   assert.equal(await entries.count(), 100);
   assert.match(await entries.first().innerText(), /Turn 203/);
   assert.equal(await history.locator('pre').count(), 0);
+  await page.getByLabel('Search log').fill('hidden earlier evidence');
+  assert.equal(await entries.count(), 1);
+  assert.match(await entries.first().innerText(), /QA · Turn 0/);
+  await entries.first().getByText('Evidence', { exact: true }).click();
+  await entries.first().getByText(/hidden earlier evidence/).waitFor();
+  await page.getByLabel('Search log').fill('');
+  assert.equal(await entries.count(), 100);
+  assert.match(await entries.first().innerText(), /Turn 203/);
   const newest = entries.filter({ hasText: 'Engineering · Turn 203' });
   await newest.getByText('Evidence', { exact: true }).click();
   await newest.locator('pre').waitFor();
@@ -274,11 +282,6 @@ test('long run logs render a recent window and search or download the full histo
   await older.click();
   assert.equal(await entries.count(), 205);
   assert.equal(await older.isVisible(), false);
-  await page.getByLabel('Search log').fill('hidden earlier evidence');
-  assert.equal(await entries.count(), 1);
-  assert.match(await entries.first().innerText(), /QA · Turn 0/);
-  await entries.first().getByText('Evidence', { exact: true }).click();
-  await entries.first().getByText(/hidden earlier evidence/).waitFor();
   const link = page.getByRole('link', { name: 'Download full run log' });
   const download = await page.request.get(new URL(await link.getAttribute('href'), page.url()).href);
   assert.deepEqual((await download.json()).events, events);
