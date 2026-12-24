@@ -152,6 +152,11 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   for (const id of uncertainReplies.keys()) resolveReplyCommit(id);
   for (const conversation of store.pendingConversations()) {
     if (uncertainReplies.has(conversation.id)) continue;
+    if (conversation.status === providerWait && (!recoverOnStartup || !matchesTarget(conversation))) {
+      conversation.status = 'interrupted';
+      conversation.error = { message: 'The factory restarted while the reply waited for the provider.' };
+      delete conversation.providerRetryAt;
+    }
     if (conversation.deferredReplyEvent) {
       if (!saveReplyEvent(conversation, conversation.deferredReplyEvent) || conversation.status !== providerWait) continue;
     }
@@ -422,6 +427,9 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         return;
       }
       const interrupted = !blocked && (closed || cancelled);
+      if (closed && interrupted && !cancelled && conversation.providerRetryBudget) {
+        conversation.providerRetryBudget = { ...conversation.providerRetryBudget, calls, remainingMs: Math.max(0, remainingMs) };
+      }
       const at = new Date().toISOString();
       const evidence = { message: requiresReview ? (conversation.error?.message ?? error.message) :
         requestUnconfirmed ? unconfirmedReply : cancelled ? stoppedReply : signal.aborted ? signal.reason.message : error.message, failure };
@@ -537,10 +545,13 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     const waitingForProvider = conversation.status === providerWait && conversation.deferredReplyEvent?.message === providerWaitEvent;
     if (!waitingForProvider) {
       conversation.status = conversation.status === 'blocked' || reviewRequired(failure) ? 'blocked' :
-        conversation.deferredReplyEvent?.message === 'Product Owner reply interrupted' ? 'interrupted' : 'failed';
+        conversation.status === 'interrupted' || conversation.deferredReplyEvent?.message === 'Product Owner reply interrupted'
+          ? 'interrupted' : 'failed';
     }
     conversation.updatedAt = new Date().toISOString();
-    conversation.error = { message: 'The factory could not save the Product Owner reply.', failure };
+    if (conversation.status !== 'interrupted' || conversation.deferredReplyEvent?.message !== providerWaitEvent) {
+      conversation.error = { message: 'The factory could not save the Product Owner reply.', failure };
+    }
     delete conversation.activeReplyAttemptId;
     console.error(`Conversation ${conversation.id} could not persist its reply: ${error.message}`);
     let durable = false;
@@ -627,7 +638,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     const { deferredReplyEvent, deferredTurnEvents, ...snapshot } = conversation;
     const waitingForProvider = snapshot.status === providerWait && event.message === providerWaitEvent;
     if (waitingForProvider) delete snapshot.error;
-    else if (deferredReplyEvent && snapshot.status !== 'working') snapshot.error = event.evidence;
+    else if (deferredReplyEvent && snapshot.status !== 'working' && event.message !== providerWaitEvent) snapshot.error = event.evidence;
     try {
       if (deferredTurnEvents?.length) store.appendConversationEvents(conversation.id, [...deferredTurnEvents, event], snapshot);
       else store.appendConversationEvent(conversation.id, event, snapshot);
@@ -649,10 +660,10 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       conversation.deferredReplyEvent = event;
       const durable = reportPersistenceFailure(conversation, error);
       if (!durable && event.replyAttemptId) {
-        const outcome = waitingForProvider
-          ? { event: { ...event, message: 'Product Owner reply failed', evidence: {
-            message: 'The factory could not save the provider retry schedule.', failure: event.evidence?.failure
-          } }, status: 'failed', deferredTurnEvents }
+        const outcome = event.message === providerWaitEvent
+          ? { event: { ...event, message: waitingForProvider ? 'Product Owner reply failed' : 'Product Owner reply interrupted', evidence: {
+            message: snapshot.error?.message ?? 'The factory could not save the provider retry schedule.', failure: event.evidence?.failure
+          } }, status: waitingForProvider ? 'failed' : snapshot.status, deferredTurnEvents }
           : { event, status: snapshot.status === 'working' ? 'interrupted' : snapshot.status, deferredTurnEvents };
         journalReplyOutcome(conversation.id, outcome);
       }
