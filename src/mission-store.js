@@ -215,7 +215,10 @@ export function missionStore(data, prices = modelPrices()) {
             !['Product Owner reply interrupted', 'Product Owner reply failed'].includes(event.message) ||
             typeof event.at !== 'string' || !Number.isFinite(Date.parse(event.at)) ||
             typeof event.evidence?.message !== 'string' ||
-            (outcome.deferredTurnEvents !== undefined && !Array.isArray(outcome.deferredTurnEvents))) {
+            (outcome.deferredTurnEvents !== undefined && (!Array.isArray(outcome.deferredTurnEvents) ||
+              outcome.deferredTurnEvents.some(entry => !entry || typeof entry.role !== 'string' ||
+                typeof entry.message !== 'string' || typeof entry.at !== 'string' ||
+                !Number.isFinite(Date.parse(entry.at)) || entry.replyAttemptId !== event.replyAttemptId)))) {
           throw new Error('Conversation outcome file is incomplete');
         }
         results.push([id, outcome]);
@@ -256,8 +259,9 @@ export function missionStore(data, prices = modelPrices()) {
     },
     providerReplyPending(id, attemptId) {
       for (const row of replyAttemptEvents.iterate(id, attemptId)) {
-        const pending = providerRequestPending(parse(row));
-        if (pending !== undefined) return pending;
+        const event = parse(row);
+        const pending = providerRequestPending(event);
+        if (pending !== undefined) return pending ? event : false;
       }
       return false;
     },
