@@ -35,7 +35,8 @@ async function fixture(t, {
   recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [],
   qaFollowUpModel, maxModelCalls, maxRunMs, maxConcurrentMissions, slowBriefing = false, lostMergeResponse = false,
   loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
-  repositoryGuidance, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false, checkProgressUpdates, needsTargetProtection = false, ciWaitMs = 3000,
+  repositoryGuidance, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false,
+  checkProgressUpdates, needsTargetProtection = false, ciWaitMs = 3000, actionsBillingBlocked = false,
   assurancePreflightOutage = false
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
@@ -285,6 +286,9 @@ async function fixture(t, {
       ...(assurancePreflightOutage && {
         async publishAssurance() {
           calls.push('Assurance preflight');
+          if (checksReleased && assurancePreflightOutage === 'permanent') {
+            throw new Error('Resource not accessible by integration (HTTP 403)');
+          }
           if (!checksReleased) throw Object.assign(new Error('GitHub check status unavailable'), { failure: {
             kind: 'github-ci-unavailable', reason: 'HTTP 502: Gateway unavailable',
             until: new Date(Date.now() + ciWaitMs).toISOString()
@@ -293,7 +297,12 @@ async function fixture(t, {
         },
         async checkAssuranceStatus() {
           calls.push('Observe assurance preflight');
-          if (!checksReleased) throw new Error('HTTP 502: Gateway unavailable');
+          if (checksReleased && assurancePreflightOutage === 'permanent') {
+            throw new Error('Resource not accessible by integration (HTTP 403)');
+          }
+          if (!checksReleased) throw Object.assign(new Error('HTTP 502: Gateway unavailable'), { failure: {
+            kind: 'github-ci-unavailable'
+          } });
         }
       }),
       async publish({ branch, candidate, assurance }) {
@@ -309,6 +318,9 @@ async function fixture(t, {
       },
       async waitForChecks(number, branch, candidate, { signal, deferReview, deferPending, onCheckProgress }) {
         calls.push('CI');
+        if (actionsBillingBlocked) throw Object.assign(new Error('GitHub Actions billing blocked a required check'), {
+          failure: { kind: 'github-actions-billing' }
+        });
         for (const pending of checkProgressUpdates ?? []) {
           onCheckProgress({ pendingCount: pending.length, pending });
         }
@@ -400,6 +412,7 @@ async function fixture(t, {
     protectTarget() { targetProtected = true; },
     passChecks() { checksReleased = true; },
     setCheckLookupUnavailable(unavailable) { checkLookupUnavailable = unavailable; },
+    resolveActionsBilling() { actionsBillingBlocked = false; },
     failReviewChecks() { failingReviewChecks = true; } };
 }
 
@@ -430,6 +443,23 @@ test('web request progresses through independent assurance, CI, and merge', asyn
   assert.equal(mission.assurance.briefId, mission.briefId);
   assert.equal(await git(remote, 'rev-parse', 'main'), mission.mergeCommit);
   assert.equal(mission.deployment.state, 'not-configured');
+});
+
+test('resolving GitHub Billing resumes the same verified PR without more model calls', async t => {
+  const f = await fixture(t, { actionsBillingBlocked: true });
+  const id = await submit(f.url);
+  const blocked = await waitFor(f.factory, id, ['blocked']);
+  assert.equal(blocked.blocker.failure.kind, 'github-actions-billing');
+  assert.ok(blocked.pr?.number);
+  assert.equal(blocked.assurance.passed, true);
+  assert.equal(f.calls.filter(role => role === 'Mission Owner').length, 2);
+  f.resolveActionsBilling();
+  f.factory.resume(id);
+  const delivered = await waitFor(f.factory, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(delivered.candidate, blocked.candidate);
+  assert.equal(f.calls.filter(role => role === 'QA').length, 1);
+  assert.equal(f.calls.filter(role => role === 'Mission Owner').length, 2);
 });
 
 test('a QA finding prevents publication even when the Mission Owner recommends delivery', async (t) => {
@@ -850,6 +880,16 @@ test('the observer retries assurance status without reoccupying the delivery slo
   const delivered = await waitFor(reopened, id, ['delivered', 'blocked']);
   assert.equal(delivered.status, 'delivered', delivered.blocker?.reason);
   assert.equal(delivered.candidate, waiting.candidate);
+  assert.equal(f.calls.filter(role => role === 'Assurance preflight').length, 2);
+});
+
+test('a permanent assurance status error retains the original permission failure', async t => {
+  const f = await fixture(t, { assurancePreflightOutage: 'permanent' });
+  const id = await submit(f.url);
+  await waitFor(f.factory, id, ['awaiting-checks']);
+  f.passChecks();
+  const blocked = await waitFor(f.factory, id, ['blocked']);
+  assert.match(blocked.blocker.reason, /Resource not accessible by integration \(HTTP 403\)/);
   assert.equal(f.calls.filter(role => role === 'Assurance preflight').length, 2);
 });
 
