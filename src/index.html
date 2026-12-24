@@ -744,7 +744,7 @@
     view.issues.textContent = 'Outstanding issues: ' + (openIssue ? issue : 'None reported');
     view.issues.hidden = !openIssue || mission.status === 'clarification';
     const ciFailure = mission.blocker?.failure;
-    renderFailedChecks(view.failedChecks, mission.status === 'blocked' && ciFailure?.kind === 'github-ci-failed'
+    renderFailedChecks(view.failedChecks, mission.status === 'blocked' && ['github-ci-failed', 'github-actions-billing'].includes(ciFailure?.kind)
       ? ciFailure.checks : undefined);
     const outcomeEvent = events.findLast(event => event.message === 'Reported delivery outcome');
     const deliveryEvent = events.findLast(event => event.message === 'Delivery merged. Deployment outcome recorded separately.');

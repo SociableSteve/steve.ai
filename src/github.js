@@ -48,15 +48,20 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
   ], signal), signal);
   const matchesCandidate = (pull, branch, candidate) => pull.headRefOid === candidate && pull.headRefName === branch &&
     pull.baseRefName === base && !pull.isCrossRepository && pull.state === 'OPEN';
-  async function addAnnotations(check, signal) {
-    const url = URL.canParse(check.url) && new URL(check.url);
+  function actionsJobId(checkUrl) {
+    const url = URL.canParse(checkUrl) && new URL(checkUrl);
     const parts = url?.pathname?.split('/');
     if (url?.origin !== 'https://github.com' ||
         parts?.slice(1, 3).join('/').toLowerCase() !== repository.toLowerCase() ||
         parts.slice(3, 5).join('/') !== 'actions/runs' ||
-        parts.length !== 8 || parts[6] !== 'job' || !/^\d+$/.test(parts[7])) return check;
+        parts.length !== 8 || parts[6] !== 'job' || !/^\d+$/.test(parts[7])) return;
+    return parts[7];
+  }
+  async function addAnnotations(check, signal) {
+    const jobId = actionsJobId(check.url);
+    if (!jobId) return check;
     try {
-      const response = await api(`check-runs/${parts[7]}/annotations?per_page=10`, signal);
+      const response = await api(`check-runs/${jobId}/annotations?per_page=10`, signal);
       const annotations = JSON.parse(response).filter(item => item.annotation_level === 'failure' &&
         typeof item.message === 'string').slice(0, 3).map(item => ({
         path: typeof item.path === 'string' ? item.path.slice(0, 200) : undefined,
@@ -67,6 +72,23 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     } catch {
       signal?.throwIfAborted();
       return check;
+    }
+  }
+  async function actionsBillingBlocked(check, signal) {
+    if (!check.annotations?.some(annotation =>
+      annotation.path === '.github' &&
+      /job was not started because recent account payments have failed or your spending limit needs to be increased/i.test(annotation.message))) {
+      return false;
+    }
+    const jobId = actionsJobId(check.url);
+    if (!jobId) return false;
+    try {
+      const job = await read(() => api(`actions/jobs/${jobId}`, signal), signal);
+      return String(job.id) === jobId && job.status === 'completed' && job.conclusion === 'failure' &&
+        Array.isArray(job.steps) && job.steps.length === 0;
+    } catch {
+      signal?.throwIfAborted();
+      return false;
     }
   }
   const failedCheckDetails = (rollup, { signal } = {}) => Promise.all(
@@ -435,8 +457,8 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           throw new Error('PR no longer targets the approved candidate and base');
         }
         reviewRequired = current.reviewDecision === 'REVIEW_REQUIRED';
-        rollup = describeChecks(current.statusCheckRollup);
-        if (assuranceKey) rollup = rollup.filter(check => check.name !== assuranceCheck);
+        let rawRollup = describeChecks(current.statusCheckRollup);
+        rollup = rawRollup.filter(check => !assuranceKey || check.name !== assuranceCheck);
         missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
         let failed = failedChecks(rollup, requiredChecks);
         let feedback;
@@ -448,7 +470,8 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
               async function refreshChecks() {
                 const latest = await view(number, { signal: reviewSignal });
                 if (!matchesCandidate(latest, branch, candidate)) return false;
-                rollup = describeChecks(latest.statusCheckRollup).filter(check => !assuranceKey || check.name !== assuranceCheck);
+                rawRollup = describeChecks(latest.statusCheckRollup);
+                rollup = rawRollup.filter(check => !assuranceKey || check.name !== assuranceCheck);
                 missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
                 failed = failedChecks(rollup, requiredChecks);
                 return latest.reviewDecision === 'CHANGES_REQUESTED';
@@ -495,15 +518,43 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           reviewWasAddressed ||= reviewAddressed;
           reviewRequired ||= reviewAddressed;
         }
-        if (failed.length) {
+        let assuranceRead = false;
+        let assurance;
+        const assuranceFailures = assuranceKey ? failedChecks(rawRollup, requiredChecks)
+          .filter(check => check.name === assuranceCheck) : [];
+        if (assuranceFailures.length && (failed.length || !feedback || reviewAddressed)) {
+          try {
+            assurance = await assuranceRun(candidate, assuranceKey, signal);
+            assuranceRead = true;
+          } catch (error) {
+            signal?.throwIfAborted();
+            if (!failed.length) throw error;
+          }
+        }
+        if (failed.length || (assuranceRead && !assurance)) {
           reportCheckProgress();
-          const checks = await Promise.all(failed.slice(0, 4).map(check => addAnnotations(check, signal)));
-          const names = [...new Set(failed.map(check => ['SKIPPED', 'NEUTRAL'].includes(check.state)
-            ? `${check.name} (${check.state.toLowerCase()})` : check.name))];
-          throw failure('github-ci-failed', `CI failed: ${names.join(', ')}`, {
-            checks, ...(reviewAddressed && { addressedReviewRevisions }),
-            ...(feedback && !feedback.changed && { review: { url: current.url, ...feedback } })
-          });
+          const displayed = failed.slice(0, 4);
+          const requiredFailures = failed.filter(check => requiredChecks.includes(check.name));
+          if (assuranceRead && !assurance) requiredFailures.push(...assuranceFailures);
+          const annotated = new Map(await Promise.all([...new Set([...displayed, ...requiredFailures])]
+            .map(async check => [check, await addAnnotations(check, signal)])));
+          const checks = displayed.map(check => annotated.get(check));
+          const billing = (await Promise.all(requiredFailures.map(async check => {
+            const detail = annotated.get(check);
+            if (await actionsBillingBlocked(detail, signal)) return detail;
+          }))).filter(Boolean);
+          if (billing.length) {
+            throw failure('github-actions-billing', 'GitHub could not start a required check because Actions billing is blocked. Check Billing & plans on GitHub.',
+              { checks: [...new Set([...billing, ...checks])].slice(0, 4), url: current.url });
+          }
+          if (failed.length) {
+            const names = [...new Set(failed.map(check => ['SKIPPED', 'NEUTRAL'].includes(check.state)
+              ? `${check.name} (${check.state.toLowerCase()})` : check.name))];
+            throw failure('github-ci-failed', `CI failed: ${names.join(', ')}`, {
+              checks, ...(reviewAddressed && { addressedReviewRevisions }),
+              ...(feedback && !feedback.changed && { review: { url: current.url, ...feedback } })
+            });
+          }
         }
         if (feedback && !reviewAddressed) {
           reportCheckProgress();
@@ -519,7 +570,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         // collecting any known blocking review evidence.
         if (assuranceKey) {
           try {
-            const run = reviewRecheck || reviewAddressed
+            const run = assuranceRead ? assurance : reviewRecheck || reviewAddressed
               ? await withReviewBudget(number, deadline, signal, reviewSignal => assuranceRun(candidate, assuranceKey, reviewSignal))
               : await assuranceRun(candidate, assuranceKey, signal);
             if (run) rollup.push({ name: assuranceCheck, state: 'SUCCESS', url: run.details_url });

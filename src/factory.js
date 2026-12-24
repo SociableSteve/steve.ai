@@ -26,7 +26,8 @@ const reviewNotes = ({ reviews, comments, feedbackTruncated, feedbackOmitted, re
 const hasReviewText = feedback => [...(feedback?.reviews ?? []), ...(feedback?.comments ?? [])].some(note => nonempty(note.body));
 const stopRecovery = failure => requiresReview(failure) || failure?.retryDeferred ||
   ['provider-request', 'provider-quota', 'github-review-required', 'github-review-recheck-timeout',
-    'github-git-authentication', 'github-target-protection-required', 'github-review-feedback-unavailable', 'github-review-remediation-no-progress', 'assurance-no-progress'].includes(failure?.kind);
+    'github-git-authentication', 'github-target-protection-required', 'github-actions-billing',
+    'github-review-feedback-unavailable', 'github-review-remediation-no-progress', 'assurance-no-progress'].includes(failure?.kind);
 function historicalFailure(failure) {
   if (failure?.review) {
     const { review, ...details } = failure;
@@ -780,7 +781,7 @@ For an engineering or assurance action, you may optionally include {model, model
           reusePublishedCandidate = exactVerifiedCandidate && Boolean(mission.pr?.number) &&
             (sameReview || sameParkedReview || (previousBlocker?.during === 'ci' &&
               (mission.recoveredOnStartup === true || previousBlocker.failure?.kind === 'github-review-changes')) ||
-              previousBlocker?.failure?.kind === 'github-target-protection-required');
+              ['github-target-protection-required', 'github-actions-billing'].includes(previousBlocker?.failure?.kind));
           reuseVerifiedCandidate = exactVerifiedCandidate && !mission.pr?.number &&
             ['queued', 'evaluation', 'publication'].includes(previousBlocker?.during) &&
             previousBlocker?.failure?.kind === 'github-git-authentication';
@@ -1595,7 +1596,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
           }
           return;
         }
-        if (!['github-ci-failed', 'github-review-required', 'github-review-changes',
+        if (!['github-ci-failed', 'github-actions-billing', 'github-review-required', 'github-review-changes',
           'github-review-feedback-unavailable'].includes(failure?.kind)) {
           flagReviewLookup(snapshot, error.message);
           return;
