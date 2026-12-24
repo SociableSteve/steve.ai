@@ -619,11 +619,22 @@ test('older mission records migrate with all evidence and serve incremental hist
   const server = web(reopened).listen(0, '127.0.0.1');
   await once(server, 'listening');
   try {
-    const summaries = await (await fetch(`http://127.0.0.1:${server.address().port}/api/missions`)).json();
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const summaries = await (await fetch(`${origin}/api/missions`)).json();
     assert.deepEqual(summaries[0].agentTotals.QA, {
       requests: 1, executions: 1, input: { count: 1, amount: 12 }, cached: { count: 1, amount: 0 },
       output: { count: 1, amount: 3 }, tokens: { count: 1, amount: 15 }, usd: null
     });
+    const details = `${origin}/api/missions/${row.id}/details`;
+    const recent = await (await fetch(`${details}?limit=2`)).json();
+    assert.deepEqual(recent, { id: row.id, events: events.slice(1), originalRequest: 'Previous request', after: 1, total: 3 });
+    const older = await (await fetch(`${details}?before=1&limit=2`)).json();
+    assert.deepEqual(older, { ...recent, events: events.slice(0, 1), after: 0 });
+    const newer = await (await fetch(`${details}?after=1&limit=1`)).json();
+    assert.deepEqual(newer, { ...recent, events: events.slice(1, 2) });
+    for (const invalid of ['?limit=0', '?limit=501', '?before=1', '?after=1&before=2&limit=1']) {
+      assert.equal((await fetch(details + invalid)).status, 400);
+    }
   } finally { await new Promise(resolve => server.close(resolve)); }
   assert.equal(reopened.listSummaries()[0].requestPreview, 'Previous request');
   assert.equal(reopened.listSummaries()[0].currentActivity, 'GitHub confirmed merge');

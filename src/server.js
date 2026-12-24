@@ -6,18 +6,30 @@ import { createAgents } from './agents.js';
 import { createFactory } from './factory.js';
 import { github } from './github.js';
 import { missionOutcome } from './mission-outcome.js';
+import { historyRange } from './mission-store.js';
 import { defaultModel, isModelId, modelPrices } from './models.js';
 
 const page = readFileSync(new URL('./index.html', import.meta.url));
 const conversationScript = readFileSync(new URL('./conversation-ui.js', import.meta.url));
 
-function historyOffset(url) {
-  const after = url.searchParams.get('after');
-  if (after === null) return null;
-  if (!/^\d+$/.test(after) || !Number.isSafeInteger(Number(after))) {
+function historyOffset(url, field = 'after') {
+  const offset = url.searchParams.get(field);
+  if (offset === null) return null;
+  if (!/^\d+$/.test(offset) || !Number.isSafeInteger(Number(offset))) {
     throw new Error('Invalid history offset');
   }
-  return Number(after);
+  return Number(offset);
+}
+
+function historyPage(factory, id, query) {
+  if (factory.historyPage) return factory.historyPage(id, query);
+  const mission = factory.history ? factory.history(id, 0) :
+    factory.detail ? factory.detail(id) : factory.list().find(item => item.id === id);
+  if (!mission) return;
+  const events = mission.events ?? [];
+  const total = events.length;
+  const { start, end } = historyRange(total, query);
+  return { ...mission, after: start, total, events: events.slice(start, end) };
 }
 
 async function readJson(request) {
@@ -100,6 +112,16 @@ export function web(factory) {
       try {
         const id = decodeURIComponent(detailMatch[1]);
         const after = historyOffset(url);
+        const before = historyOffset(url, 'before');
+        const limit = historyOffset(url, 'limit');
+        if ((limit !== null && (limit < 1 || limit > 500)) ||
+            (before !== null && (limit === null || after !== null))) throw new Error('Invalid mission history page');
+        if (limit !== null) {
+          const page = historyPage(factory, id, { after, before, limit });
+          if (!page) return json(404, { error: 'Mission not found' });
+          const originalRequest = page.messages?.find(message => message?.role === 'Human')?.text;
+          return json(200, { id: page.id, events: page.events, originalRequest, after: page.after, total: page.total });
+        }
         const offset = after ?? 0;
         const mission = factory.history ? factory.history(id, offset) :
           factory.detail ? factory.detail(id) : factory.list().find(item => item.id === id);

@@ -74,6 +74,8 @@ Run `npm test`. The integration tests exercise the local HTTP entry point, real 
 
 `GET /api/missions` (including `?archived=true`) returns compact mission summaries: all current mission display/status fields and the mission `id`, but not the execution `events` history. Clients that previously read `events` from this list must fetch details when opening a mission. `GET /api/missions/{id}/details` returns the mission identifier and recorded execution events (including evidence and provider resource-usage data), scoped to that mission. Use `?after=N` to fetch events appended after the first N events. An unknown ID returns 404. `GET /api/missions/{id}/log` downloads the full recorded mission and event history, including archived missions. These endpoints share the existing loopback-only server boundary. No execution history or usage data is removed from storage.
 
+For bounded reads, add `limit` between 1 and 500. `?limit=100` returns the newest 100 events. `?before=N&limit=100` returns up to 100 of the preceding N events, while `?after=N&limit=100` returns up to 100 events appended after the first N. Every bounded response includes `after`, the number of events preceding that page, and `total`, the number of events available when the page was read.
+
 ## Conversation API
 
 `GET /api/conversations` lists saved Product Owner conversations. `POST /api/conversations` with a JSON object creates a conversation. `GET /api/conversations/{id}` returns its messages, linked mission statuses and current reply state. Use `?after=N` to fetch messages appended after the first N messages.

@@ -440,21 +440,51 @@
     const maxLength = 88;
     return concise.length > maxLength ? concise.slice(0, maxLength - 1).trimEnd() + '…' : concise;
   }
-  async function loadDetails(id, view) {
+  async function loadDetails(id, view, scope = 'latest') {
+    if (view.detailPromise) {
+      if (scope === 'latest') return view.detailPromise;
+      await view.detailPromise;
+      if (articles.get(id) === view) return loadDetails(id, view, scope);
+      return;
+    }
     const revision = view.mission.eventCount;
-    if (view.detailPromise || (view.detailLoaded && view.detailRevision === revision)) return;
+    const start = view.detail?.after ?? 0;
+    const previous = view.detail?.events ?? [];
+    const end = start + previous.length;
+    const latest = scope === 'latest';
+    if (latest ? view.detailLoaded && view.detailRevision === revision : !start) return;
     view.detailError = null;
     view.detailPromise = (async () => {
       try {
-        const after = view.detail?.events.length ?? 0;
-        const response = await fetch(`/api/missions/${encodeURIComponent(id)}/details${after ? '?after=' + after : ''}`, { signal: requestSignal() });
+        const bounded = scope === 'older' || (latest && savedResourceTotals(view.mission));
+        const query = [];
+        if (scope === 'older') query.push('before=' + start);
+        else if (latest && end) query.push('after=' + end);
+        if (bounded) query.push('limit=' + logPageSize);
+        const suffix = query.length ? '?' + query.join('&') : '';
+        const response = await fetch(`/api/missions/${encodeURIComponent(id)}/details${suffix}`, { signal: requestSignal() });
         const value = await response.json();
         if (!response.ok) throw new Error(value.error ?? 'Could not load mission details');
         if (value.id !== id || !Array.isArray(value.events)) throw new Error('Invalid mission details response');
-        if (after && value.after !== after) throw new Error('Invalid mission history offset');
-        view.detail = after ? { ...value, events: [...view.detail.events, ...value.events] } : value;
+        if (bounded && (!Number.isSafeInteger(value.after) || !Number.isSafeInteger(value.total))) {
+          throw new Error('Invalid mission history page');
+        }
+        if ((latest && end && value.after !== end) || (scope === 'older' && value.after + value.events.length !== start)) {
+          throw new Error('Invalid mission history offset');
+        }
+        if (latest && end) view.detail = { ...value, after: start, events: [...previous, ...value.events] };
+        else if (scope === 'older') view.detail = { ...value, events: [...value.events, ...previous] };
+        else if (scope === 'full') view.detail = { ...value, events: [...value.events.slice(0, start), ...previous, ...value.events.slice(end)] };
+        else view.detail = value;
+        if (scope !== 'latest') {
+          view.eventsShown = 0;
+          view.matchedEvents = [];
+        }
         view.detailLoaded = true;
-        view.detailRevision = revision;
+        if (scope !== 'older') {
+          const through = (view.detail.after ?? 0) + view.detail.events.length;
+          view.detailRevision = through < value.total ? null : revision;
+        }
         if (articles.get(id) === view) render(view.mission, true);
       } catch (failure) {
         view.detailError = failure.message;
@@ -618,10 +648,16 @@
         view.matchedEvents = [];
         view.logLimit = logPageSize;
         renderHistory(view, view.detail?.events ?? []);
+        if (search.value.trim() || role.value) void loadDetails(mission.id, view, 'full');
       };
-      view.logMore.addEventListener('click', () => {
+      view.logMore.addEventListener('click', async () => {
         const previouslyShown = view.events.children.length;
-        view.logLimit += logPageSize;
+        view.logLimit = previouslyShown + logPageSize;
+        if (view.detail?.after && view.detail.events.length < view.logLimit) {
+          view.logMore.disabled = true;
+          try { await loadDetails(mission.id, view, 'older'); }
+          finally { view.logMore.disabled = false; }
+        }
         renderHistory(view, view.detail?.events ?? []);
         if (view.logMore.hidden) {
           const firstOlder = view.events.children[previouslyShown];
@@ -828,7 +864,7 @@
         });
       }
     }
-    view.logTitle.textContent = view.detailLoaded ? `View full run log · ${events.length} events` : 'View full run log';
+    view.logTitle.textContent = view.detailLoaded ? `View full run log · ${view.detail.total ?? events.length} events` : 'View full run log';
     if (view.runLog.open) renderHistory(view, events);
   }
   function renderHistory(view, events) {
@@ -875,12 +911,17 @@
       later = item;
     }
     const count = view.matchedEvents.length;
-    view.logMore.hidden = visible.length === count;
+    const searching = Boolean(text || role);
+    const olderAvailable = Boolean(view.detail?.after);
+    const total = view.detail?.total ?? events.length;
+    const matchingCount = searching ? count : total;
+    view.logMore.hidden = searching && olderAvailable || visible.length === matchingCount;
     const label = !view.detailLoaded && !events.length ? (view.detailError ? 'Log unavailable' : 'Loading log…') :
-      !count && (text || role) ? 'No matching events' :
-      visible.length < count ? `Showing ${visible.length} of ${count} ${text || role ? 'matching ' : ''}events` :
-      text || role ? `${count} of ${events.length} events` :
-      `${events.length} ${events.length === 1 ? 'event' : 'events'}`;
+      searching && olderAvailable ? (view.detailError ? 'The full history could not be searched' : 'Searching full history…') :
+      !count && searching ? 'No matching events' :
+      visible.length < matchingCount ? `Showing ${visible.length} of ${matchingCount} ${searching ? 'matching ' : ''}events` :
+      searching ? `${count} of ${total} events` :
+      `${total} ${total === 1 ? 'event' : 'events'}`;
     if (view.logCount.textContent !== label) view.logCount.textContent = label;
   }
   const currency = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 });
