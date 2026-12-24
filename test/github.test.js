@@ -643,6 +643,33 @@ test('a factory with a durable review monitor can release CI immediately while a
   assert.equal(reads, 1);
 });
 
+test('an unavailable status read defers CI without turning a transport error into a failed check', async () => {
+  for (const [message, expectedReads] of [
+    ['HTTP 502: Bad Gateway', 3],
+    ['Get "https://api.github.com/graphql": unexpected EOF', 3],
+    ['Client.Timeout exceeded while awaiting headers', 3],
+    ['connect: network is unreachable', 3],
+    ['HTTP 429: Too Many Requests', 1],
+    ['You have exceeded a secondary rate limit (HTTP 403)', 1],
+    ['GraphQL: API rate limit exceeded for user ID 1234.', 1],
+    ['Resource not accessible by integration (HTTP 403)', 1]
+  ]) {
+    let reads = 0;
+    const remote = github({
+      repository: 'example/workspace', base: 'main', checks: ['test'], pollMs: 1, waitMs: 500,
+      async execute() { reads++; throw new Error(message); }
+    });
+    await assert.rejects(remote.waitForChecks(1, branch, candidate, { deferPending: true }), error => {
+      if (message.startsWith('Resource not accessible')) return error.failure === undefined && error.message === message;
+      assert.equal(error.failure.kind, 'github-ci-unavailable');
+      assert.equal(error.failure.reason, message);
+      assert.ok(Date.parse(error.failure.until) > Date.now());
+      return true;
+    });
+    assert.equal(reads, expectedReads);
+  }
+});
+
 test('failed checks report the exact check that requires investigation', async () => {
   const broken = { name: 'browser', conclusion: 'FAILURE', detailsUrl: 'https://github.com/example/workspace/actions/runs/1' };
   const remote = github({
@@ -782,6 +809,42 @@ test('the configured assurance workflow dispatches against a matching PR and reu
   assert.equal(calls.filter(args => args[0] === 'workflow').length, 1);
   await assert.rejects(remote.publishAssurance({ ...proof, candidate: target }), error => error.failure.kind === 'github-pr-changed');
   assert.equal(calls.filter(args => args[0] === 'workflow').length, 1);
+});
+
+test('assurance preflight and monitoring classify temporary and permanent read errors without dispatching', async () => {
+  const key = 'c'.repeat(64);
+  const proof = { number: 1, branch, candidate, baseCommit: target, key, summary: 'Verified candidate' };
+  for (const [message, expectedReads, deferrable] of [
+    ['HTTP 502: Bad Gateway', 3, true],
+    ['HTTP 429: Too Many Requests', 1, true],
+    ['GraphQL: API rate limit exceeded for user ID 1234.', 1, true],
+    ['Resource not accessible by integration (HTTP 403)', 1, false]
+  ]) {
+    for (const failedRead of ['pr', 'api']) {
+      const original = new Error(message);
+      let reads = 0;
+      const remote = github({
+        repository: 'example/workspace', base: 'main', checks: ['test'],
+        assuranceWorkflow: 'factory-assurance.yml', pollMs: 1, waitMs: 500,
+        async execute(_file, args) {
+          assert.ok(['pr', 'api'].includes(args[0]), 'A failed preflight must never dispatch the workflow');
+          if (args[0] === failedRead) {
+            reads++;
+            throw original;
+          }
+          return JSON.stringify(checked);
+        }
+      });
+      const matches = error => deferrable ? error.failure?.kind === 'github-ci-unavailable' &&
+        error.failure.reason === message && Date.parse(error.failure.until) > Date.now() : error === original;
+      await assert.rejects(remote.publishAssurance(proof, { deferPending: true }), matches);
+      assert.equal(reads, expectedReads);
+      if (failedRead === 'api') {
+        await assert.rejects(remote.checkAssuranceStatus(candidate, key), matches);
+        assert.equal(reads, expectedReads * 2);
+      }
+    }
+  }
 });
 
 test('an observed target advance ends the CI wait so a candidate can be reconciled', async () => {

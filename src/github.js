@@ -6,8 +6,10 @@ const successful = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 const unsuccessful = new Set(['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STALE', 'STARTUP_FAILURE']);
 const reviewScanAttempts = 3;
 const failure = (kind, message, evidence = {}) => Object.assign(new Error(message), { failure: { kind, ...evidence } });
-const transientRead = error => /HTTP 50[0234]\b|connection reset|TLS handshake timeout|i\/o timeout|temporary failure/i
+const transientRead = error => /HTTP 50[0234]\b|connection reset|TLS handshake timeout|i\/o timeout|temporary failure|unexpected EOF|Client\.Timeout exceeded|network is unreachable/i
   .test(error.message);
+const throttledRead = error =>
+  /HTTP 429\b|API rate limit exceeded|exceeded a secondary rate limit/i.test(error.message);
 const describeChecks = rollup => (rollup ?? []).map(check => ({
   name: check.name ?? check.context, state: check.conclusion || check.state || check.status,
   url: check.detailsUrl ?? check.targetUrl
@@ -302,13 +304,25 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       run.name === assuranceCheck && run.conclusion === 'success');
   }
 
-  async function publishAssurance({ number, branch, candidate, baseCommit, key, summary }, { signal } = {}) {
-    const current = await view(number, { signal });
+  async function readCheckStatus(operation, { signal, deferPending, deadline }) {
+    try { return await operation(); }
+    catch (error) {
+      signal?.throwIfAborted();
+      if (!deferPending || (!transientRead(error) && !throttledRead(error))) throw error;
+      throw failure('github-ci-unavailable', 'GitHub check status unavailable', {
+        reason: error.message, until: new Date(deadline).toISOString()
+      });
+    }
+  }
+
+  async function publishAssurance({ number, branch, candidate, baseCommit, key, summary }, { signal, deferPending } = {}) {
+    const options = { signal, deferPending, deadline: Date.now() + waitMs };
+    const current = await readCheckStatus(() => view(number, { signal }), options);
     if (current.headRefOid !== candidate || current.headRefName !== branch ||
         current.baseRefName !== base || current.isCrossRepository || current.state !== 'OPEN') {
       throw failure('github-pr-changed', 'The PR no longer matches the independently verified candidate and base');
     }
-    if (await assuranceRun(candidate, key, signal)) return false;
+    if (await readCheckStatus(() => assuranceRun(candidate, key, signal), options)) return false;
     await gh(['workflow', 'run', assuranceWorkflow, '--repo', repository, '--ref', base,
       '-f', `head=${candidate}`, '-f', `base=${baseCommit}`, '-f', `key=${key}`, '-f', `pull=${number}`, '-f', `summary=${summary}`], signal);
     return true;
@@ -316,8 +330,14 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
 
   return {
     remote: `https://github.com/${repository}.git`,
-    ...(assuranceWorkflow && { publishAssurance }),
-    lookup: view,
+    ...(assuranceWorkflow && {
+      publishAssurance,
+      checkAssuranceStatus: (candidate, key, { signal } = {}) =>
+        readCheckStatus(() => assuranceRun(candidate, key, signal), { signal, deferPending: true, deadline: Date.now() + waitMs })
+    }),
+    lookup: (number, options = {}) => readCheckStatus(() => view(number, options), {
+      ...options, deadline: Date.now() + waitMs
+    }),
     async issue(number, { signal } = {}) {
       if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid issue number');
       const issue = await read(() => gh(['issue', 'view', String(number), '--repo', repository,
@@ -425,6 +445,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       if (assuranceWorkflow && !assuranceKey) throw new Error('Missing the required assurance key');
       const requiredChecks = assuranceKey && !checks.includes(assuranceCheck) ? [...checks, assuranceCheck] : checks;
       const deadline = Date.now() + waitMs;
+      const options = { signal, deferPending, deadline };
       let rollup = [];
       let missing = requiredChecks;
       function reportCheckProgress() {
@@ -445,8 +466,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         let current;
         try {
           current = reviewRecheck
-            ? await withReviewBudget(number, deadline, signal, reviewSignal => view(number, { signal: reviewSignal }))
-            : await view(number, { signal });
+            ? await withReviewBudget(number, deadline, signal, reviewSignal =>
+              readCheckStatus(() => view(number, { signal: reviewSignal }), { ...options, signal: reviewSignal }))
+            : await readCheckStatus(() => view(number, { signal }), options);
         } catch (error) {
           if (!recheckingReview && reviewWasAddressed && error.failure?.kind === 'github-review-recheck-timeout' &&
               (missing.length || rollup.some(check => !successful.has(check.state)))) break;
@@ -468,7 +490,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           try {
             feedback = await withReviewBudget(number, deadline, signal, async reviewSignal => {
               async function refreshChecks() {
-                const latest = await view(number, { signal: reviewSignal });
+                const latest = await readCheckStatus(() => view(number, { signal: reviewSignal }), {
+                  ...options, signal: reviewSignal
+                });
                 if (!matchesCandidate(latest, branch, candidate)) return false;
                 rawRollup = describeChecks(latest.statusCheckRollup);
                 rollup = rawRollup.filter(check => !assuranceKey || check.name !== assuranceCheck);
@@ -521,8 +545,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         let assuranceRead = false;
         let assurance;
         const readAssurance = () => reviewRecheck || reviewAddressed
-          ? withReviewBudget(number, deadline, signal, reviewSignal => assuranceRun(candidate, assuranceKey, reviewSignal))
-          : assuranceRun(candidate, assuranceKey, signal);
+          ? withReviewBudget(number, deadline, signal, reviewSignal =>
+            readCheckStatus(() => assuranceRun(candidate, assuranceKey, reviewSignal), { ...options, signal: reviewSignal }))
+          : readCheckStatus(() => assuranceRun(candidate, assuranceKey, signal), options);
         const assuranceFailures = assuranceKey ? failedChecks(rawRollup, requiredChecks)
           .filter(check => check.name === assuranceCheck) : [];
         if (assuranceFailures.length && (failed.length || !feedback || reviewAddressed)) {
