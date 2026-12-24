@@ -2360,7 +2360,7 @@ test('a rate limit journal restores its deadline and call budget after SQLite be
   let calls = 0;
   const owner = conversations({
     repository: 'example/workspace', base: 'main', recoverOnStartup: true, maxModelCalls: 1,
-    maxRunMs: 100, store, listMissions: () => [],
+    maxRunMs: 100, store, listMissions: () => [], canResumeMission: () => false,
     async agent(_role, _instructions, _input, { beforeModel }) {
       beforeModel();
       calls++;
@@ -2442,7 +2442,7 @@ test('stopping a cooldown preserves the deferred wait event and records the stop
   const store = missionStore(data);
   let calls = 0;
   const owner = conversations({
-    repository: 'example/workspace', base: 'main', maxRunMs: 1000, listMissions: () => [],
+    repository: 'example/workspace', base: 'main', maxRunMs: 1000, listMissions: () => [], canResumeMission: () => false,
     store: {
       ...store,
       appendConversationEvent(id, event, thread) {
