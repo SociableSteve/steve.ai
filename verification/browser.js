@@ -154,9 +154,9 @@ test('a queued provider cooldown shows the retry time on the mission card', asyn
 
 test('the mission card identifies checks that are still pending', async t => {
   const server = web({
-    listSummaries: () => [{
+    listVisible: () => [{
       id: 'ci-wait', status: 'ci', brief: { objective: 'Verify the report change' },
-      checkProgress: { pendingCount: 4, pending: ['report-ci', 'browser', 'assurance'] }
+      checkProgress: { pendingCount: 4, pending: ['report-ci', 'browser', 'assurance', 'lint'] }
     }]
   }).listen(0, '127.0.0.1');
   t.after(() => new Promise(resolve => server.close(resolve)));
