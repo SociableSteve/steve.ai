@@ -125,6 +125,13 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   let closed = false;
   const matchesTarget = thread => !thread.target ||
     (thread.target.repository === repository && thread.target.base === base);
+  function providerOutcomeUnconfirmed(id, attemptId) {
+    try { return store.providerReplyPending?.(id, attemptId); }
+    catch (error) {
+      console.error(`Could not verify the provider outcome for conversation ${id}: ${error.message}`);
+      return true;
+    }
+  }
   function read(id) {
     if (uncertainReplies.has(id) && !resolveReplyCommit(id) && !unsaved.has(id)) {
       const outcome = uncertainReplies.get(id);
@@ -145,7 +152,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
       continue;
     }
     const requestUnconfirmed = !conversation.cancelRequested && conversation.activeReplyAttemptId &&
-      store.providerReplyPending?.(conversation.id, conversation.activeReplyAttemptId);
+      providerOutcomeUnconfirmed(conversation.id, conversation.activeReplyAttemptId);
     const blocked = reviewRequired(conversation.error?.failure) || requestUnconfirmed;
     const source = conversation.messages.at(-1);
     const shouldRecover = !blocked && !conversation.cancelRequested && matchesTarget(conversation) && recoverOnStartup && !conversation.recoveredOnStartup &&
@@ -162,7 +169,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     if (replyAttemptId) {
       const saved = saveReplyEvent(conversation, {
         at: new Date().toISOString(), role: 'Runtime', message: 'Product Owner reply interrupted',
-        evidence: { message: conversation.error?.message ?? 'The factory restarted before this reply attempt completed.' },
+        evidence: conversation.error ?? { message: 'The factory restarted before this reply attempt completed.' },
         replyAttemptId, sourceMessageId: source?.id
       });
       if (!saved) continue;
@@ -378,11 +385,8 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         ? diagnostics(error.failure, observed?.at ?? storedFailure?.receivedAt) : storedFailure;
       const requiresReview = reviewRequired(failure);
       const cancelled = conversation.cancelRequested === true;
-      let requestUnconfirmed = false;
-      if (closed && !cancelled && !requiresReview && requestRecorded) {
-        try { requestUnconfirmed = store.providerReplyPending?.(conversation.id, replyAttemptId) ?? true; }
-        catch { requestUnconfirmed = true; }
-      }
+      const requestUnconfirmed = closed && !cancelled && !requiresReview && requestRecorded &&
+        (providerOutcomeUnconfirmed(conversation.id, replyAttemptId) ?? true);
       const blocked = requiresReview || requestUnconfirmed;
       delete conversation.activeReplyAttemptId;
       const interrupted = !blocked && (closed || cancelled);
@@ -477,11 +481,16 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     conversation.error = { message: 'The factory could not save the Product Owner reply.', failure };
     delete conversation.activeReplyAttemptId;
     console.error(`Conversation ${conversation.id} could not persist its reply: ${error.message}`);
-    try { store.saveConversation(conversation); }
-    catch {
+    let durable = false;
+    try {
+      store.saveConversation(conversation);
+      durable = true;
+    } catch { /* Preserve the in-memory result until storage is available. */ }
+    if (!durable || conversation.deferredReplyEvent) {
       unsaved.set(conversation.id, conversation);
       schedulePersistence();
     }
+    return durable;
   }
 
   function schedulePersistence() {
@@ -552,11 +561,13 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
 
   function saveReplyEvent(conversation, event) {
     const { deferredReplyEvent, deferredTurnEvents, ...snapshot } = conversation;
+    if (deferredReplyEvent && snapshot.status !== 'working') snapshot.error = event.evidence;
     try {
       if (deferredTurnEvents?.length) store.appendConversationEvents(conversation.id, [...deferredTurnEvents, event], snapshot);
       else store.appendConversationEvent(conversation.id, event, snapshot);
       delete conversation.deferredReplyEvent;
       delete conversation.deferredTurnEvents;
+      if (deferredReplyEvent && snapshot.status !== 'working') conversation.error = snapshot.error;
       unsaved.delete(conversation.id);
       if (event.replyAttemptId && uncertainReplies.get(conversation.id)?.event?.replyAttemptId === event.replyAttemptId) {
         uncertainReplies.delete(conversation.id);
@@ -566,8 +577,8 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       return true;
     } catch (error) {
       conversation.deferredReplyEvent = event;
-      reportPersistenceFailure(conversation, error);
-      if (unsaved.has(conversation.id) && event.replyAttemptId) {
+      const durable = reportPersistenceFailure(conversation, error);
+      if (!durable && event.replyAttemptId) {
         journalReplyOutcome(conversation.id, {
           event, status: snapshot.status === 'working' ? 'interrupted' : snapshot.status, deferredTurnEvents
         });

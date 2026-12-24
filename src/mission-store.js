@@ -246,15 +246,16 @@ export function missionStore(data, prices = modelPrices()) {
     appendConversationEvent: (id, event, updatedConversation) => appendConversationEvents(id, [event], updatedConversation),
     conversationEvents(id) {
       const through = lastConversationEvent.get(id).sequence ?? 0;
+      const batch = after => conversationEventBatch.all(id, after, through)
+        .map(row => ({ sequence: row.sequence, event: priced(parse(row)) }));
+      const first = batch(0);
       return (function* () {
-        let cursor = 0;
-        while (cursor < through) {
-          const rows = conversationEventBatch.all(id, cursor, through);
-          if (!rows.length) return;
-          for (const row of rows) {
-            cursor = row.sequence;
-            yield priced(parse(row));
-          }
+        let rows = first;
+        while (rows.length) {
+          for (const { event } of rows) yield event;
+          const cursor = rows.at(-1).sequence;
+          if (cursor >= through) return;
+          rows = batch(cursor);
         }
       })();
     },

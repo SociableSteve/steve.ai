@@ -488,18 +488,19 @@ test('persisting the deferred outcome clears reconciliation before the next repl
   assert.equal([...store.conversationEvents(id)].filter(event => event.message === 'Product Owner reply failed').length, 1);
 });
 
-test('the factory automatically saves deferred provider evidence once storage recovers', async t => {
+for (const fallbackWritable of [true, false]) test(`the factory saves deferred provider evidence after an event outage (fallback writable: ${fallbackWritable})`, async t => {
   t.mock.method(console, 'error', () => {});
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const rows = new Map();
   const events = [];
   let available = true;
+  let journalWrites = 0;
   const failure = { kind: 'provider-policy', requestId: 'req_deferred' };
   const store = {
     pendingConversations: () => [],
     readConversation: id => structuredClone(rows.get(id)),
     saveConversation(thread) {
-      if (!available) throw new Error('Storage is unavailable');
+      if (!available && !fallbackWritable) throw new Error('Storage is unavailable');
       rows.set(thread.id, structuredClone(thread));
     },
     appendConversationEvent(id, event, thread) {
@@ -510,7 +511,10 @@ test('the factory automatically saves deferred provider evidence once storage re
       if (thread) store.saveConversation(thread);
       events.push(...entries);
     },
-    saveUnresolvedReply() { throw new Error('Journal is unavailable'); }
+    saveUnresolvedReply() {
+      journalWrites++;
+      throw new Error('Journal is unavailable');
+    }
   };
   const owner = conversations({
     repository: 'example/workspace', base: 'main', maxRunMs: 1000, store, listMissions: () => [],
@@ -525,12 +529,15 @@ test('the factory automatically saves deferred provider evidence once storage re
   const { id } = owner.create();
   owner.submit(id, 'Check the report.');
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(rows.get(id).status, 'working');
+  assert.equal(rows.get(id).status, fallbackWritable ? 'blocked' : 'working');
   assert.equal(owner.get(id).status, 'blocked');
+  assert.match(owner.get(id).error.message, /could not save/);
+  assert.equal(journalWrites, fallbackWritable ? 0 : 1);
   available = true;
   t.mock.timers.tick(5000);
   assert.equal(rows.get(id).status, 'blocked');
   assert.equal(rows.get(id).error.failure.requestId, failure.requestId);
+  assert.equal(rows.get(id).error.message, 'The provider rejected this Product Owner request.');
   assert.deepEqual(events.map(event => event.message),
     ['Model request started', 'Model request rejected', 'Product Owner reply failed']);
 });
@@ -1363,6 +1370,30 @@ test('shutdown keeps an unconfirmed provider outcome blocked after restart', asy
   assert.throws(() => reopened.conversation.retry(thread.id), /requires review/);
   assert.deepEqual([...reopened.conversation.log(thread.id).events].map(event => event.message),
     ['Model request started', 'Model request interrupted', 'Product Owner reply failed']);
+});
+
+test('a provider evidence read error holds that reply for review without blocking startup', async t => {
+  t.mock.method(console, 'error', () => {});
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-provider-read-'));
+  const store = missionStore(data);
+  const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  store.saveConversation({
+    id, status: 'working', activeReplyAttemptId: 'previous-attempt',
+    messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }]
+  });
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', recoverOnStartup: true, listMissions: () => [],
+    store: { ...store, providerReplyPending() { throw new Error('Could not read provider evidence'); } },
+    async agent() { assert.fail('The unconfirmed request must remain blocked'); }
+  });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  assert.equal(owner.get(id).status, 'blocked');
+  assert.match(owner.get(id).error.message, /provider request outcome was not saved/);
+  assert.equal(owner.create().status, 'ready');
 });
 
 test('startup closes an abruptly interrupted reply attempt before starting a new one', async t => {
