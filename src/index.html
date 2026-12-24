@@ -297,6 +297,7 @@
   let missionLookup;
   let missionListReadVersion = 0;
   const missionListReads = new Map();
+  const missionListRequests = new Map();
   const missionRefreshUnavailable = 'Live mission updates are unavailable. Retrying…';
   const activeStatuses = new Set(['queued', 'briefing', 'inspection', 'planning', 'engineering',
     'implementation', 'evaluation', 'assurance', 'publication', 'ci', 'merge', 'deployment', 'recovering']);
@@ -363,7 +364,10 @@
     linkedMission = undefined;
     setRefreshStatus(missionLinkStatus, '');
     if (!hash.startsWith('#mission-')) return;
-    try { linkedMission = { hash, id: decodeURIComponent(hash.slice('#mission-'.length)) }; }
+    try {
+      linkedMission = { hash, id: decodeURIComponent(hash.slice('#mission-'.length)) };
+      setRefreshStatus(missionLinkStatus, 'Looking up this mission…');
+    }
     catch { setRefreshStatus(missionLinkStatus, 'This mission link is invalid.'); }
   }
   function add(parent, tag, text) {
@@ -1022,15 +1026,16 @@
       const lookup = missionLookup;
       if (lookup.firstPending) return lookup.first;
       return readMissionList(archived).then(result => {
-        if (!lookup.isCurrent() || showingArchived !== archived) return;
+        if (!lookup.isCurrentView() || showingArchived !== archived) return;
         if (result) renderMissionList(result, archived);
-        if (result && articles.has(link.id)) finishMissionLink(link);
+        if (linkedMission === link && result && articles.has(link.id)) finishMissionLink(link);
         updateMissionRefreshStatus();
       });
     }
     const version = ++refreshVersion;
-    const isCurrent = () => version === refreshVersion && linkedMission === link && (!link || location.hash === link.hash);
-    const lookup = { link, archived, isCurrent, firstPending: true,
+    const isCurrentView = () => version === refreshVersion && (!link || location.hash === link.hash);
+    const isCurrent = () => isCurrentView() && linkedMission === link;
+    const lookup = { link, archived, isCurrent, isCurrentView, firstPending: true,
       first: readMissionList(archived).finally(() => { lookup.firstPending = false; }) };
     const task = refreshMissionList(lookup);
     if (!link) return task;
@@ -1058,13 +1063,16 @@
     state.reverse().forEach(mission => render(mission));
     applyMissionFilters();
   }
-  async function readMissionList(archived) {
+  function readMissionList(archived) {
     const version = ++missionListReadVersion;
-    let result;
-    try { result = await fetchMissions(archived); }
-    catch { /* Retain the newest read status for this list. */ }
-    if (!(missionListReads.get(archived)?.version > version)) missionListReads.set(archived, { version, result });
-    return missionListReads.get(archived).result;
+    const task = fetchMissions(archived).catch(() => undefined).then(result => {
+      if (!(missionListReads.get(archived)?.version > version)) missionListReads.set(archived, { version, result });
+      return missionListReads.get(archived).result;
+    }).finally(() => {
+      if (missionListRequests.get(archived) === task) missionListRequests.delete(archived);
+    });
+    missionListRequests.set(archived, task);
+    return task;
   }
   function updateMissionRefreshStatus() {
     const failed = archived => missionListReads.has(archived) && !missionListReads.get(archived).result;
@@ -1075,6 +1083,7 @@
     linkedMission = undefined;
     const view = articles.get(link.id);
     if (view) {
+      setRefreshStatus(missionLinkStatus, '');
       revealMission(view.article);
       view.details.open = true;
       view.article.scrollIntoView({ block: 'start' });
@@ -1092,7 +1101,12 @@
       if (!isCurrent()) return;
       incomplete ||= !other;
       if (containsLink(other)) {
-        renderMissionList(other, !archived);
+        // A later archive read can already contain a mission returned by a stale active read.
+        const finalArchive = archived && (missionListRequests.has(true)
+          ? await missionListRequests.get(true) : missionListReads.get(true)?.result);
+        if (!isCurrent()) return;
+        if (containsLink(finalArchive || undefined)) renderMissionList(finalArchive, true);
+        else renderMissionList(other, !archived);
         incomplete = false;
       } else if (first && other && archived) {
         // The mission may have moved from active to archived between reads.
