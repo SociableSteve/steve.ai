@@ -79,6 +79,27 @@ test('publication comment snapshots use writer decisions and keep unresolved not
   });
 });
 
+test('a paginated publication comment snapshot rejects a revision changed during the scan', async () => {
+  let scans = 0;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'],
+    async execute(_file, args) {
+      const next = args.includes('after=cursor');
+      if (!next) scans++;
+      const nodes = next ? [] : [{ id: 'thread', isOutdated: true, isResolved: false,
+        comments: { nodes: [{ id: 'note', lastEditedAt: scans === 1 ? null : '2026-12-24T09:00:00Z' }],
+          pageInfo: { hasPreviousPage: false } } }];
+      return JSON.stringify({ data: { repository: { pullRequest: {
+        ...checked, reviewDecision: 'CHANGES_REQUESTED',
+        latestOpinionatedReviews: { nodes: [], pageInfo: { hasNextPage: false } },
+        reviewThreads: { nodes, pageInfo: { hasNextPage: !next, endCursor: 'cursor' } }
+      } } } });
+    }
+  });
+  assert.equal(await remote.publicationComments(1, branch, candidate), undefined);
+  assert.equal(scans, 2);
+});
+
 test('an ambiguous PR creation stays unconfirmed when the candidate changes before the fresh read', async () => {
   let creates = 0;
   const publicationError = new Error('Connection reset after PR creation');

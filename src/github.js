@@ -417,42 +417,52 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         }}
       }`;
       return withReviewBudget(number, Date.now() + Math.min(waitMs, 10_000), signal, async reviewSignal => {
-        const comments = [];
-        let reviewers;
-        let reviewRevisions;
-        let approvals;
-        let blockingReviewIds;
-        let cursor;
-        const revision = item => `${item.id}:${item.lastEditedAt ?? ''}`;
-        for (let page = 0; page < 3; page++) {
-          const response = await read(() => gh(['api', 'graphql', '-f', `query=${query}`, '-f', `owner=${owner}`,
-            '-f', `name=${name}`, '-F', `number=${number}`, ...(cursor ? ['-f', `after=${cursor}`] : [])], reviewSignal), reviewSignal);
-          const pull = response.data?.repository?.pullRequest;
-          if (!pull || response.errors?.length || !matchesCandidate(pull, branch, candidate) ||
-              pull.latestOpinionatedReviews.pageInfo.hasNextPage) return;
-          const reviews = pull.latestOpinionatedReviews.nodes;
-          const blocking = pull.reviewDecision === 'CHANGES_REQUESTED'
-            ? reviews.filter(review => review.state === 'CHANGES_REQUESTED') : [];
-          const currentRevisions = blocking.map(revision).sort();
-          if (reviewRevisions && JSON.stringify(reviewRevisions) !== JSON.stringify(currentRevisions)) return;
-          reviewRevisions = currentRevisions;
-          reviewers = blocking.map(review => review.author?.login).filter(Boolean);
-          approvals = reviews.filter(review => review.state === 'APPROVED').map(review => review.author?.login).filter(Boolean);
-          blockingReviewIds = blocking.map(review => review.id);
-          for (const thread of pull.reviewThreads.nodes) {
-            if (thread.isResolved) continue;
-            if (thread.comments.pageInfo.hasPreviousPage) return;
-            for (const comment of thread.comments.nodes) {
-              comments.push({ id: comment.id, url: comment.url, path: thread.path, reviewer: comment.author?.login,
-                threadId: thread.id, revision: revision(comment), reviewId: comment.pullRequestReview?.id,
-                state: comment.pullRequestReview?.state,
-                outdated: thread.isOutdated, resolved: thread.isResolved });
+        async function scan() {
+          const comments = [];
+          let reviewers;
+          let reviewRevisions;
+          let approvals;
+          let blockingReviewIds;
+          let cursor;
+          const revision = item => `${item.id}:${item.lastEditedAt ?? ''}`;
+          for (let page = 0; page < 3; page++) {
+            const response = await read(() => gh(['api', 'graphql', '-f', `query=${query}`, '-f', `owner=${owner}`,
+              '-f', `name=${name}`, '-F', `number=${number}`, ...(cursor ? ['-f', `after=${cursor}`] : [])], reviewSignal), reviewSignal);
+            const pull = response.data?.repository?.pullRequest;
+            if (!pull || response.errors?.length || !matchesCandidate(pull, branch, candidate) ||
+                pull.latestOpinionatedReviews.pageInfo.hasNextPage) return;
+            const reviews = pull.latestOpinionatedReviews.nodes;
+            const blocking = pull.reviewDecision === 'CHANGES_REQUESTED'
+              ? reviews.filter(review => review.state === 'CHANGES_REQUESTED') : [];
+            const currentRevisions = blocking.map(revision).sort();
+            if (reviewRevisions && JSON.stringify(reviewRevisions) !== JSON.stringify(currentRevisions)) return;
+            reviewRevisions = currentRevisions;
+            reviewers = blocking.map(review => review.author?.login).filter(Boolean);
+            approvals = reviews.filter(review => review.state === 'APPROVED').map(review => review.author?.login).filter(Boolean);
+            blockingReviewIds = blocking.map(review => review.id);
+            for (const thread of pull.reviewThreads.nodes) {
+              if (thread.isResolved) continue;
+              if (thread.comments.pageInfo.hasPreviousPage) return;
+              for (const comment of thread.comments.nodes) {
+                comments.push({ id: comment.id, url: comment.url, path: thread.path, reviewer: comment.author?.login,
+                  threadId: thread.id, revision: revision(comment), reviewId: comment.pullRequestReview?.id,
+                  state: comment.pullRequestReview?.state,
+                  outdated: thread.isOutdated, resolved: thread.isResolved });
+              }
             }
+            if (!pull.reviewThreads.pageInfo.hasNextPage) return [{ comments, reviewers, reviewRevisions, approvals, blockingReviewIds }, page > 0];
+            cursor = pull.reviewThreads.pageInfo.endCursor;
+            if (!cursor) return;
           }
-          if (!pull.reviewThreads.pageInfo.hasNextPage) return { comments, reviewers, reviewRevisions, approvals, blockingReviewIds };
-          cursor = pull.reviewThreads.pageInfo.endCursor;
-          if (!cursor) return;
         }
+        const first = await scan();
+        if (!first) return;
+        const [snapshot, paginated] = first;
+        if (paginated) {
+          const confirmation = await scan();
+          if (!confirmation || JSON.stringify(snapshot) !== JSON.stringify(confirmation[0])) return;
+        }
+        return snapshot;
       });
     },
     async issue(number, { signal } = {}) {

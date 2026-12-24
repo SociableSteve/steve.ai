@@ -1231,10 +1231,11 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             (reviewers.includes(comment.reviewer) || checkpoint.blockingReviewIds?.includes(comment.reviewId) ||
               (comment.state === 'CHANGES_REQUESTED' && checkpoint.reviewers.includes(comment.reviewer))));
           if (added.length) {
+            const batch = added.slice(0, 8);
             throw Object.assign(new Error('New GitHub review comments became outdated during publication and require assessment'), {
               failure: { kind: 'github-publication-review-race', url: mission.pr.url,
-                revisions: added.map(comment => comment.revision ?? comment.id),
-                comments: added.slice(0, 8).map(({ path, url }) => ({ path, url })) }
+                revisions: batch.map(comment => comment.revision ?? comment.id),
+                comments: batch.map(({ path, url }) => ({ path, url })) }
             });
           }
         }
@@ -1314,7 +1315,8 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
                 return await continueWithAssurance('Verify GitHub review feedback that appeared before the replacement push.');
               }
               mission.publicationReviewCheckpoint = { original: checkedPublishedHead, replacement: mission.candidate,
-                comments: comments.map(comment => comment.revision ?? comment.id),
+                comments: comments.filter(comment => comment.outdated || confirmed.has(comment.revision))
+                  .map(comment => comment.revision ?? comment.id),
                 outdated: comments.filter(comment => comment.outdated).map(comment => comment.threadId).filter(Boolean),
                 reviewers, blockingReviewIds };
               save(mission);
