@@ -3144,7 +3144,7 @@ test('archiving separates a conversation from active listings without losing its
   try {
     const store = missionStore(data);
     const owner = conversations({ store, repository: 'example/workspace', base: 'main', recoverOnStartup: false,
-      agent: {}, lookupIssue: async () => {}, lookupPull: async () => {} });
+      agent: {}, lookupIssue: async () => {}, lookupPull: async () => {}, listMissions: () => [] });
     const thread = owner.create();
     thread.messages.push({ role: 'Human', text: 'Keep this history' });
     store.saveConversation(thread);
