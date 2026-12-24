@@ -108,7 +108,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   const target = { repository, base };
   const pending = new Map();
   const unsaved = new Map();
-  const uncertainReplies = new Map();
+  const uncertainReplies = new Map(store.unresolvedReplies?.());
   const interrupted = [];
   let closed = false;
   const matchesTarget = thread => !thread.target ||
@@ -121,7 +121,9 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     return problem ? { ...problem, messages: [...problem.messages] } : store.readConversation(id);
   }
 
+  for (const id of uncertainReplies.keys()) resolveReplyCommit(id);
   for (const conversation of store.pendingConversations()) {
+    if (uncertainReplies.has(conversation.id)) continue;
     if (conversation.deferredReplyEvent) {
       saveReplyEvent(conversation, conversation.deferredReplyEvent);
       continue;
@@ -166,10 +168,13 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     return conversation;
   }
 
-  const list = () => store.conversationSummaries().map(summary => {
-    const problem = unsaved.get(summary.id);
-    return problem ? { ...summary, status: problem.status, updatedAt: problem.updatedAt } : summary;
-  });
+  function list() {
+    for (const id of uncertainReplies.keys()) resolveReplyCommit(id);
+    return store.conversationSummaries().map(summary => {
+      const problem = unsaved.get(summary.id);
+      return problem ? { ...summary, status: problem.status, updatedAt: problem.updatedAt } : summary;
+    });
+  }
   function get(id, after = 0) {
     const saved = read(id);
     const conversation = saved && publicThread(saved);
@@ -182,14 +187,14 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
 
   function log(id) {
     const saved = read(id);
-    const deferredEvents = saved?.deferredTurnEvents ?? [];
-    const thread = get(id);
-    if (!thread) return;
+    if (!saved) return;
+    const { deferredTurnEvents = [], deferredReplyEvent } = saved;
+    const thread = { ...publicThread(saved), target: saved.target ?? target };
     const storedEvents = store.conversationEvents(id);
     return { thread, events: (function* () {
       yield* storedEvents;
-      yield* deferredEvents;
-      if (saved.deferredReplyEvent) yield saved.deferredReplyEvent;
+      yield* deferredTurnEvents;
+      if (deferredReplyEvent) yield deferredReplyEvent;
     })() };
   }
 
@@ -355,8 +360,12 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       if (reply) {
         // The reply and a queued mission can commit before starting the mission
         // fails. Keep the original failure pending until the attempt can be read.
-        uncertainReplies.set(conversation.id, { conversation, event });
-        resolveReplyCommit(conversation.id);
+        const outcome = {
+          event, status: conversation.status === 'working' ? 'interrupted' : conversation.status,
+          deferredTurnEvents: conversation.deferredTurnEvents
+        };
+        uncertainReplies.set(conversation.id, outcome);
+        if (!resolveReplyCommit(conversation.id)) journalReplyOutcome(conversation.id, outcome);
       } else {
         saveReplyEvent(conversation, event);
       }
@@ -430,13 +439,28 @@ Inspect relevant files before you respond, and cite their paths and relevant che
     catch { unsaved.set(conversation.id, conversation); }
   }
 
+  function journalReplyOutcome(id, outcome) {
+    if (!outcome) return;
+    try { store.saveUnresolvedReply?.(id, outcome); }
+    catch (error) { console.error(`Could not retain conversation outcome ${id}: ${error.message}`); }
+  }
+
   function resolveReplyCommit(id) {
-    const { conversation, event } = uncertainReplies.get(id);
+    const outcome = uncertainReplies.get(id);
+    if (!outcome?.event?.replyAttemptId) return false;
+    const { event, status, deferredTurnEvents } = outcome;
     let saved;
     try { saved = store.readConversation(id); }
     catch { return false; }
+    if (saved?.activeReplyAttemptId === event.replyAttemptId) {
+      const failed = { ...saved, status, updatedAt: event.at, error: event.evidence, deferredTurnEvents };
+      delete failed.activeReplyAttemptId;
+      delete failed.cancelRequested;
+      if (!saveReplyEvent(failed, event)) return false;
+    }
     uncertainReplies.delete(id);
-    if (saved?.activeReplyAttemptId === event.replyAttemptId) saveReplyEvent(conversation, event);
+    try { store.removeUnresolvedReply?.(id); }
+    catch (error) { console.error(`Could not remove resolved conversation outcome ${id}: ${error.message}`); }
     return true;
   }
 
@@ -505,7 +529,9 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       const running = [...pending.values()];
       for (const { controller } of running) controller.abort(new Error('The factory stopped.'));
       await Promise.allSettled(running.map(({ task }) => task));
-      for (const id of uncertainReplies.keys()) resolveReplyCommit(id);
+      for (const [id, outcome] of uncertainReplies) {
+        if (!resolveReplyCommit(id)) journalReplyOutcome(id, outcome);
+      }
       for (const conversation of unsaved.values()) {
         if (conversation.deferredReplyEvent) saveReplyEvent(conversation, conversation.deferredReplyEvent);
       }

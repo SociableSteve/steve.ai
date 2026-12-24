@@ -367,6 +367,54 @@ test('an uncertain conversation commit cannot overwrite a reply or commission it
   }
 });
 
+test('a journaled reply outcome survives a database read failure through shutdown', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-outcome-'));
+  t.after(() => rm(data, { force: true, recursive: true }));
+  const store = missionStore(data);
+  let unreadable = false;
+  let replies = 0;
+  const options = {
+    repository: 'example/workspace', base: 'main', maxRunMs: 1000, recoverOnStartup: true,
+    listMissions: () => [], canResumeMission: () => false,
+    async agent() {
+      replies++;
+      return { action: 'commission', text: 'The work has been commissioned.', brief };
+    },
+    commission() {
+      unreadable = true;
+      throw new Error('The delivery transaction could not be saved');
+    }
+  };
+  const beforeExit = conversations({ ...options, store: {
+    ...store,
+    readConversation(id) {
+      if (unreadable) throw new Error('Database could not be read');
+      return store.readConversation(id);
+    }
+  } });
+  const thread = beforeExit.create();
+  beforeExit.submit(thread.id, 'Implement the dashboard filters.');
+  await new Promise(resolve => setImmediate(resolve));
+  await beforeExit.close();
+  assert.equal(replies, 1);
+  assert.equal(store.readConversation(thread.id).status, 'working');
+  assert.equal(store.unresolvedReplies()[0][1].event.evidence.message, 'The delivery transaction could not be saved');
+  store.close();
+
+  const reopened = missionStore(data);
+  t.after(() => reopened.close());
+  const afterExit = conversations({ ...options, store: reopened });
+  t.after(() => afterExit.close());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(replies, 1);
+  const [summary] = afterExit.list();
+  assert.equal(summary.status, 'failed');
+  const log = afterExit.log(thread.id);
+  assert.equal(log.thread.messages.length, 1);
+  assert.equal([...log.events].at(-1).evidence.message, 'The delivery transaction could not be saved');
+  assert.deepEqual(reopened.unresolvedReplies(), []);
+});
+
 test('a Product Owner inspects a linked pull request with a deleted branch, failed checks and reviews', async t => {
   const id = 'linked-mission';
   const branch = 'factory/linked-mission';

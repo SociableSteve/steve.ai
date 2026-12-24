@@ -1,9 +1,10 @@
-import { createHash } from 'node:crypto';
-import { lstatSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join, parse as parsePath, resolve } from 'node:path';
 import { accumulateAgentTotals, accumulateModelTotals, estimateModelCost, modelPrices } from './models.js';
 
+const outcomeName = /^conversation-outcome-([0-9a-f-]{36})\.json$/i;
 const quietEvents = new Set(['Model response', 'Reported delivery outcome', 'Recorded product guidance']);
 
 export function isActivity(message) { return !quietEvents.has(message); }
@@ -16,6 +17,7 @@ export function missionStore(data, prices = modelPrices()) {
     const trustedOwners = new Set([owner, 0, lstatSync(root).uid]);
     const parents = [];
     for (let parent = dirname(location); parent !== root; parent = dirname(parent)) parents.push(parent);
+    parents.push(root);
     for (const parent of parents.reverse()) {
       const entry = lstatSync(parent);
       // In a sticky directory, only the trusted directory owner or entry owner
@@ -167,8 +169,49 @@ export function missionStore(data, prices = modelPrices()) {
     });
   }
 
+  function outcomePath(id) {
+    const name = `conversation-outcome-${id}.json`;
+    if (!outcomeName.test(name)) throw new Error('Invalid conversation outcome ID');
+    return join(location, name);
+  }
+
+  function saveUnresolvedReply(id, outcome) {
+    const path = outcomePath(id);
+    const temporary = path + '.' + randomUUID();
+    try {
+      writeFileSync(temporary, JSON.stringify(outcome), { mode: 0o600, flag: 'wx', flush: true });
+      renameSync(temporary, path);
+    } finally {
+      rmSync(temporary, { force: true });
+    }
+  }
+
+  function unresolvedReplies() {
+    const results = [];
+    for (const name of readdirSync(location)) {
+      const match = outcomeName.exec(name);
+      if (!match) continue;
+      const id = match[1];
+      try {
+        const file = lstatSync(outcomePath(id));
+        if (!file.isFile() || file.nlink !== 1 || (owner !== undefined && (file.uid !== owner || (file.mode & 0o777) !== 0o600))) {
+          throw new Error('Conversation outcome file is not private');
+        }
+        results.push([id, JSON.parse(readFileSync(outcomePath(id), 'utf8'))]);
+      } catch (error) {
+        console.error(`Could not read conversation outcome ${id}: ${error.message}`);
+        // Keep this conversation out of automatic recovery until its outcome can be checked.
+        results.push([id, undefined]);
+      }
+    }
+    return results;
+  }
+
   return {
     saveConversation,
+    saveUnresolvedReply,
+    unresolvedReplies,
+    removeUnresolvedReply: id => rmSync(outcomePath(id), { force: true }),
     appendConversationEvents,
     appendConversationEvent: (id, event, updatedConversation) => appendConversationEvents(id, [event], updatedConversation),
     conversationEvents(id) {
