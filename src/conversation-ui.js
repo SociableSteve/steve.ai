@@ -5,6 +5,7 @@
   const conversationsNav = byId('conversations-nav');
   const missionsNav = byId('missions-nav');
   const list = byId('conversation-list');
+  const search = byId('conversation-search');
   const listEmpty = byId('conversation-list-empty');
   const createButton = byId('new-conversation');
   const title = byId('thread-title');
@@ -30,6 +31,7 @@
   let renderedCount = 0;
   const missionRefs = new Map();
   let listKey;
+  let threads = [];
   let loadVersion = 0;
   let busy = false;
   const stopping = new Set();
@@ -242,18 +244,28 @@
     if (nearBottom) content.scrollTop = content.scrollHeight;
   }
 
-  function renderList(state) {
-    const key = JSON.stringify([selectedId, state.map(({ id, title, status }) => [id, title, status])]);
+  function renderList() {
+    const query = search.value.trim().toLowerCase();
+    const terms = query ? query.split(/\s+/) : [];
+    const matches = threads.filter(thread => {
+      const text = [thread.title, thread.target?.repository, thread.target?.base].join(' ').toLowerCase();
+      return terms.every(term => text.includes(term));
+    });
+    const key = JSON.stringify([selectedId, Boolean(query), matches.map(({ id, title, status }) => [id, title, status])]);
     if (listKey === key) return;
     listKey = key;
+    const active = document.activeElement;
+    const focusedHref = list.contains(active) ? active.getAttribute('href') : undefined;
     list.replaceChildren();
-    listEmpty.hidden = state.length > 0;
-    for (const thread of state) {
+    listEmpty.textContent = query ? 'No conversations match your search.' : 'No conversations yet.';
+    listEmpty.hidden = matches.length > 0;
+    for (const thread of matches) {
       const link = add(list, 'a', thread.title);
       link.href = conversationHash(thread.id);
       if (thread.id === selectedId) link.setAttribute('aria-current', 'page');
       if (thread.status === 'working') add(link, 'small', 'Product Owner is working');
       else if (['failed', 'interrupted', 'blocked'].includes(thread.status)) add(link, 'small', 'Needs attention');
+      if (link.getAttribute('href') === focusedHref) link.focus({ preventScroll: true });
     }
   }
 
@@ -263,12 +275,13 @@
     const messages = selected?.id === id ? selected.messages : [];
     const offset = messages.length;
     try {
-      const [threads, thread] = await Promise.all([
+      const [summaries, thread] = await Promise.all([
         api('/api/conversations'), id ? api(`/api/conversations/${encodeURIComponent(id)}${offset ? '?after=' + offset : ''}`) : null
       ]);
       if (version !== loadVersion || conversationWorkspace.hidden) return;
       if (offset && thread?.after !== offset) throw new Error('Could not update conversation history');
-      renderList(threads);
+      threads = summaries;
+      renderList();
       const history = thread?.messages?.length ? [...messages, ...thread.messages] : messages;
       renderConversation(offset ? { ...thread, messages: history } : thread);
     } catch (error) {
@@ -326,6 +339,7 @@
     location.hash = '#conversations';
     input.focus();
   });
+  search.addEventListener('input', renderList);
 
   function closeRename() {
     renameForm.hidden = true;
