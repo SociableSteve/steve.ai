@@ -22,6 +22,7 @@ const recordedProductDecisions = mission => mission.events.filter(event => event
 const requiresReview = failure => failure?.kind === 'provider-policy' || failure?.rejectionUnclassified === true;
 const reviewNotes = ({ reviews, comments, feedbackTruncated, feedbackOmitted, revisions, metadataIncomplete }) =>
   ({ reviews, comments, feedbackTruncated, feedbackOmitted, revisions, metadataIncomplete });
+const hasReviewText = feedback => [...(feedback.reviews ?? []), ...(feedback.comments ?? [])].some(note => nonempty(note.body));
 const stopRecovery = failure => requiresReview(failure) || failure?.retryDeferred ||
   ['provider-request', 'provider-quota', 'github-review-required', 'github-review-recheck-timeout',
     'github-git-authentication', 'github-target-protection-required', 'github-review-feedback-unavailable', 'github-review-remediation-no-progress', 'assurance-no-progress'].includes(failure?.kind);
@@ -243,10 +244,18 @@ An API policy or unclassified rejection always requires review and is never a re
         }
         return pull;
       }
-      let feedback = await remote.refreshReviewFeedback(mission.pr.number, mission.branch, published, { signal, metadataOnly: true });
-      if (feedback.changed) {
+      let feedback;
+      try {
+        feedback = await remote.refreshReviewFeedback(mission.pr.number, mission.branch, published, { signal, metadataOnly: true });
+      } catch (error) {
+        if (error.failure?.kind !== 'github-review-recheck-timeout') throw error;
+        feedback = { feedbackUnavailable: true };
+      }
+      if (feedback.changed || feedback.feedbackUnavailable) {
         const pull = await confirmPublishedHead();
-        if (pull.reviewDecision === 'CHANGES_REQUESTED') {
+        if (pull.reviewDecision !== 'CHANGES_REQUESTED') {
+          feedback = { changed: true };
+        } else if (feedback.changed) {
           published = pull.headRefOid;
           review.publishedCandidate = published;
           feedback = await remote.refreshReviewFeedback(mission.pr.number, mission.branch, published, { signal, metadataOnly: true });
@@ -270,7 +279,8 @@ An API policy or unclassified rejection always requires review and is never a re
         }
       }
       if (!feedback.changed) {
-        if (feedback.feedbackUnavailable || feedback.metadataIncomplete || feedback.feedbackOmitted || !feedback.revisions?.length) {
+        if (feedback.feedbackUnavailable || feedback.metadataIncomplete || feedback.feedbackOmitted ||
+            !feedback.revisions?.length || !hasReviewText(feedback)) {
           throw Object.assign(new Error('Could not verify the remaining GitHub review feedback'), {
             failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
           });
@@ -315,6 +325,23 @@ Set sufficient false if omitted context could change the required work.`, {
       currentReview = undefined;
       record(mission, 'Runtime', 'Retired superseded review feedback and kept the local work', { candidate: mission.candidate });
       return false;
+    }
+    async function attachPendingReview() {
+      const pending = mission.pendingReview;
+      if (!pending) return;
+      const pull = await lookupMissionPull(mission, signal);
+      if (pull.state !== 'OPEN' || pull.headRefOid !== pending.candidate ||
+          (pull.number !== undefined && pull.number !== pending.number)) {
+        throw Object.assign(new Error('The outstanding GitHub review is no longer attached to the expected open pull request'), {
+          failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
+        });
+      }
+      if (pull.reviewDecision === 'CHANGES_REQUESTED') {
+        mission.reviewRemediation ??= { originalCandidate: pending.candidate, feedback: { revisions: [] } };
+        await refreshRemediation();
+      }
+      delete mission.pendingReview;
+      save(mission);
     }
     function beforeModel() {
       checkTime();
@@ -738,16 +765,17 @@ For an engineering or assurance action, you may optionally include {model, model
               { action: 'ready', summary: 'Continuing previously verified delivery.' };
             assessedThisRun = true;
           } else {
+            if (recheckSavedReview || parkedReview) {
+              const { candidate, number } = recheckSavedReview ? savedReviewIdentity : parkedReview;
+              mission.pendingReview ??= { candidate, number };
+            }
+            if (!autonomousRecovery) await attachPendingReview();
             outcome = autonomousRecovery && mission.recovery
               ? { ...mission.recovery, action: mission.recovery.action === 'retry' ? 'engineering' : mission.recovery.action,
                   summary: mission.recovery.guidance }
               : await decide('resume', recovery);
           }
           if (!sameReview || !reusePublishedCandidate) {
-            if (!reusePublishedCandidate && (recheckSavedReview || parkedReview)) {
-              const { candidate, number } = recheckSavedReview ? savedReviewIdentity : parkedReview;
-              mission.pendingReview ??= { candidate, number };
-            }
             delete mission.recovery;
           }
         }
@@ -1036,22 +1064,9 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         mission.acceptance = { briefId: mission.briefId, candidate: mission.candidate, reason: acceptance.reason };
         record(mission, 'Product Owner', 'Accepted the candidate', mission.acceptance);
       }
-      if (mission.pendingReview && !reusePublishedCandidate) {
-        const pending = mission.pendingReview;
-        const pull = await lookupMissionPull(mission, signal);
-        if (pull.headRefOid !== pending.candidate || pull.number !== undefined && pull.number !== pending.number) {
-          throw Object.assign(new Error('The outstanding GitHub review is no longer attached to the expected head'), {
-            failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
-          });
-        }
-        if (pull.state === 'OPEN' && pull.reviewDecision === 'CHANGES_REQUESTED') {
-          mission.reviewRemediation = { originalCandidate: pending.candidate, feedback: { revisions: [] } };
-        }
-        delete mission.pendingReview;
-        save(mission);
-      }
       let releasePublication;
       if (!reusePublishedCandidate) {
+        await attachPendingReview();
         await refreshRemediation();
         if (!assuranceCoversReview() && (mission.assurance?.reviewAddressed !== false ||
             digest(mission.assurance.reviewRevisions ?? []) !== digest(mission.reviewRemediation.feedback.revisions))) {
@@ -1244,6 +1259,9 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         : signal.aborted ? signal.reason.message : error.message;
       const during = mission.status;
       const failure = { kind: 'operation-execution', ...error.failure, during };
+      if ((failure.kind === 'github-review-changes' || failure.review) && mission.pr?.number && mission.candidate) {
+        mission.pendingReview = { candidate: mission.candidate, number: mission.pr.number };
+      }
       mission.blocker = { during, reason, failure };
       const wasCancelled = cancelled || signal.reason?.message === 'Mission cancelled by request';
       if (wasCancelled) {
@@ -1262,7 +1280,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             let review = failure.kind === 'github-review-changes' ? reviewNotes(failure) :
               combinedReview ? reviewNotes(failure.review) : undefined;
             const incompleteReview = failure.review?.feedbackUnavailable ||
-              review && (review.metadataIncomplete || review.feedbackOmitted || !review.revisions?.length);
+              review && (review.metadataIncomplete || review.feedbackOmitted || !review.revisions?.length || !hasReviewText(review));
             const investigation = await ask('Mission Owner', `Decide whether and how to recover from this structured failure.
 Use prior findings and completed work. Choose "retry" if repeating the failed operation is justified,
 "engineering" to continue implementation, "assurance" for independent assessment, or "blocked" if no viable path remains.

@@ -70,6 +70,11 @@ async function fixture(t, {
     comments: [{ path: 'answer.txt', body: 'Document the rounding boundary.' }],
     feedbackTruncated: false, feedbackOmitted: false, revisions: ['review:', 'comment:'], metadataIncomplete: false
   };
+  if (requestedChanges === 'empty-review') {
+    feedback.reviews[0].body = ' ';
+    feedback.comments = [];
+    feedback.revisions = ['review:'];
+  }
   const activeFeedback = () => {
     if (newThreadAdded) return { ...feedback, feedbackTruncated: requestedChanges === 'excerpt-during-qa',
       revisions: ['review:', 'comment:', 'new:'],
@@ -194,7 +199,10 @@ async function fixture(t, {
           assert.ok(['fix', 'no-op', 'withdraw-after-edit', 'subset-after-edit', 'subset-during-qa', 'repair-follow-up', 'new-during-qa', 'excerpt-during-qa', 'ci-only'].includes(requestedChanges));
           assert.deepEqual(input.reviewFeedback, feedback);
           if (requestedChanges !== 'no-op') await writeFile(join(directory, 'rounding.txt'), 'Documented rounding boundary.\n');
-          if (requestedChanges === 'withdraw-after-edit') reviewDecision = 'APPROVED';
+          if (requestedChanges === 'withdraw-after-edit') {
+            reviewDecision = 'APPROVED';
+            reviewReadUnavailable = true;
+          }
           if (requestedChanges === 'subset-after-edit') oneThreadResolved = true;
           if (requestedChanges === 'repair-follow-up' && engineeringInputs.length === 3) {
             await writeFile(join(directory, 'rounding.txt'), 'Documented rounding boundary and verification.\n');
@@ -941,7 +949,7 @@ test('an unchanged candidate cannot be recorded as addressing a blocking review'
   assert.ok(!calls.includes('Merge'));
 });
 
-test('review feedback withdrawn during Engineering is retired and the local candidate gets fresh QA', async t => {
+test('a GitHub approval retires review feedback even if review detail becomes unavailable during Engineering', async t => {
   const { factory, url, qaInputs, git, remote } = await fixture(t, { requestedChanges: 'withdraw-after-edit' });
   const delivered = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
   assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
@@ -950,6 +958,15 @@ test('review feedback withdrawn during Engineering is retired and the local cand
   assert.equal(qaInputs[1].reviewFeedback, undefined);
   assert.equal(await git(remote, 'show', 'main:rounding.txt'), 'Documented rounding boundary.');
   assert.ok(delivered.events.some(event => event.message === 'Retired superseded review feedback and kept the local work'));
+});
+
+test('a blocking review without actionable text cannot start Engineering remediation', async t => {
+  const { factory, url, engineeringInputs, calls } = await fixture(t, { requestedChanges: 'empty-review' });
+  const blocked = await waitFor(factory, await submit(url), ['blocked']);
+  assert.equal(blocked.blocker.failure.kind, 'github-review-changes');
+  assert.equal(blocked.blocker.investigationFailure.failure.kind, 'github-review-feedback-unavailable');
+  assert.equal(engineeringInputs.length, 1);
+  assert.equal(calls.includes('Merge'), false);
 });
 
 test('resolving one thread does not drop the remaining blocking review from QA', async t => {
@@ -1012,15 +1029,17 @@ test('newly excerpted review notes require a fresh sufficiency decision before p
 });
 
 test('a reopened review thread wakes a mission parked on previously addressed feedback', async t => {
-  const { factory, url, calls, passRepairedChecks, resolveThread } = await fixture(t, { requestedChanges: 'fix' });
+  const { factory, url, calls, passRepairedChecks, resolveThread, restartAfterShutdown } = await fixture(t, { requestedChanges: 'fix' });
   passRepairedChecks();
   const id = await submit(url);
   await waitFor(factory, id, ['awaiting-review']);
   resolveThread(true);
   for (let attempt = 0; attempt < 100 && factory.detail(id).addressedReview?.revisions.length !== 1; attempt++) await delay(20);
   assert.deepEqual(factory.detail(id).addressedReview.revisions, ['review:']);
+  const reopened = await restartAfterShutdown();
+  assert.deepEqual(reopened.detail(id).addressedReview.revisions, ['review:']);
   resolveThread(false);
-  const blocked = await waitFor(factory, id, ['blocked']);
+  const blocked = await waitFor(reopened, id, ['blocked']);
   assert.ok(blocked.events.some(event => event.message === 'Rechecking GitHub status after waiting for review'));
   assert.equal(blocked.blocker.failure.kind, 'github-review-remediation-no-progress');
   assert.ok(!calls.includes('Merge'));
