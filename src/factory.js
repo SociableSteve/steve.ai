@@ -1355,6 +1355,17 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     store, agent, repository, base, maxModelCalls, maxRunMs, recoverOnStartup,
     listMissions: store.conversationMissions,
     lookupIssue: remote.issue,
+    lookupPull: remote.lookup && (async (number, { signal }) => {
+      const pull = await remote.lookup(number, { signal, includeDescription: true });
+      const [failedChecks, reviews] = await Promise.all([
+        remote.failedCheckDetails?.(pull.statusCheckRollup, { signal }), remote.reviewDetails?.(pull, { signal })
+      ]);
+      const reviewDecision = reviews && !reviews.unavailable ? reviews.decision : pull.reviewDecision;
+      return { number, url: pull.url, title: pull.title, state: pull.state, target: pull.baseRefName,
+        candidate: pull.headRefOid, mergeCommit: pull.mergeCommit?.oid,
+        description: pull.body?.slice(0, 3000).toWellFormed(), descriptionTruncated: pull.body?.length > 3000,
+        ...(reviews?.headChanged ? { headChanged: true } : { reviewDecision, failedChecks, reviews }) };
+    }),
     canResumeMission: mission => !mission.archived && isResumable(mission) && !blockedByProvider(mission),
     resumeMission: (conversation, reply, id, turnEvents) => resume(id, { conversation, reply, turnEvents }),
     answerMission: (conversation, reply, question, interpretation, turnEvents) =>
