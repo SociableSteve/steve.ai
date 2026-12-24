@@ -85,6 +85,8 @@ An explicit direction in a conversation can resume a recoverable mission linked 
 
 When an operator configures a concurrency limit, work beyond the available delivery slots is stored as queued and admitted in order as slots free up. Waiting work does not consume an active run budget, persists across restarts, and can be cancelled before it starts.
 
+When a delivery decision requires human direction, the Product Owner can pause the mission with a question. The linked conversation and Mission Control can supply the answer. The runtime records the question and answer together before returning the same mission to the delivery queue. Conversational answers retain the Product Owner's interpretation and recent context. The conversational Product Owner sees the existing brief and recent decisions while routing an answer. Subsequent delivery decisions use the accumulated answers.
+
 The PO owns the final delivery decision, with the runtime carrying out authorised GitHub and existing deployment operations. Review findings must be evaluated against mission intent and evidence rather than followed blindly.
 
 When GitHub reports changes requested, the runtime supplies the Mission Owner with bounded summaries and current unresolved inline feedback from blocking reviewers. The runtime rechecks the feedback before acting on a delivery decision and before commissioning remediation. When the pod verifies a repaired candidate and the same review remains outstanding, the mission waits for approval or new feedback. Required GitHub review remains a merge gate.
