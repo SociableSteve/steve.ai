@@ -130,7 +130,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       checkAssuranceStatus: (candidate, key, { signal } = {}) =>
         readCheckStatus(() => assuranceRun(candidate, key, signal), { signal, deferPending: true, deadline: Date.now() + waitMs })
     }),
-    lookup: view,
+    lookup: (number, options = {}) => readCheckStatus(() => view(number, options), {
+      ...options, deadline: Date.now() + waitMs
+    }),
     async issue(number, { signal } = {}) {
       if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid issue number');
       const issue = await read(() => gh(['issue', 'view', String(number), '--repo', repository,

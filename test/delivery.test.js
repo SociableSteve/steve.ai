@@ -270,7 +270,10 @@ async function fixture(t, {
         return remote;
       },
       async lookup() {
-        if (checkLookupUnavailable) throw new Error('GitHub lookup temporarily unavailable');
+        if (checkLookupUnavailable === 'permanent') throw new Error('Resource not accessible by integration (HTTP 403)');
+        if (checkLookupUnavailable) throw Object.assign(new Error('GitHub lookup temporarily unavailable'), { failure: {
+          kind: 'github-ci-unavailable'
+        } });
         if (loseInitialMergeLookup && !lostLookup) {
           lostLookup = true;
           throw new Error('GitHub lookup temporarily unavailable');
@@ -883,6 +886,18 @@ test('the observer retries assurance status without reoccupying the delivery slo
   assert.equal(f.calls.filter(role => role === 'Assurance preflight').length, 2);
 });
 
+test('a parked CI wait surfaces a permanent PR lookup error before its deadline', async t => {
+  const f = await fixture(t, { pendingChecks: 'park' });
+  const id = await submit(f.url);
+  const parked = await waitFor(f.factory, id, ['awaiting-checks']);
+  f.setCheckLookupUnavailable('permanent');
+  const blocked = await waitFor(f.factory, id, ['blocked']);
+  assert.equal(blocked.blocker.failure.kind, 'github-ci-status-error');
+  assert.match(blocked.blocker.reason, /Resource not accessible by integration \(HTTP 403\)/);
+  assert.equal(blocked.candidate, parked.candidate);
+  assert.equal(blocked.checkWait.until, undefined);
+});
+
 test('a permanent assurance status error retains the original permission failure', async t => {
   const f = await fixture(t, { assurancePreflightOutage: 'permanent' });
   const id = await submit(f.url);
@@ -890,7 +905,7 @@ test('a permanent assurance status error retains the original permission failure
   f.passChecks();
   const blocked = await waitFor(f.factory, id, ['blocked']);
   assert.match(blocked.blocker.reason, /Resource not accessible by integration \(HTTP 403\)/);
-  assert.equal(f.calls.filter(role => role === 'Assurance preflight').length, 2);
+  assert.equal(f.calls.filter(role => role === 'Assurance preflight').length, 1);
 });
 
 test('a check wait expires once and leaves its published head ready for manual resume', async t => {

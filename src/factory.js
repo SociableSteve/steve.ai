@@ -1093,21 +1093,40 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
     return true;
   }
+  function handleCheckReadError(mission, error, lookupSignal) {
+    if (error.failure?.kind === 'github-ci-unavailable' || lookupSignal.aborted) {
+      if (!expireCheckWait(mission) && !mission.checkWait.lookupUnavailable) {
+        mission.checkWait.lookupUnavailable = true;
+        record(mission, 'Runtime', 'GitHub check status unavailable', { reason: error.failure?.reason ?? error.message });
+      }
+      return;
+    }
+    const { candidate, number } = mission.checkWait;
+    delete mission.checkWait.until;
+    delete mission.checkWait.lookupUnavailable;
+    const reason = error.message;
+    mission.blocker = { during: 'ci', reason, failure: {
+      kind: 'github-ci-status-error', ...error.failure, candidate, number, url: mission.pr.url
+    } };
+    phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
+  }
   async function reconcileReviews(signal) {
     for (const snapshot of pendingReviews()) {
       const snapshotWait = snapshot.reviewWait ?? snapshot.checkWait;
       const lookupSignal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
       let pull;
-      try { pull = await remote.lookup(snapshotWait.number, { signal: lookupSignal }); }
+      try { pull = await remote.lookup(snapshotWait.number, { signal: lookupSignal, deferPending: Boolean(snapshot.checkWait) }); }
       catch (error) {
         if (signal.aborted) return;
         const mission = waitingMission(snapshot);
-        if (mission && expireCheckWait(mission)) continue;
-        const wait = mission?.reviewWait ?? mission?.checkWait;
+        if (mission?.checkWait) {
+          handleCheckReadError(mission, error, lookupSignal);
+          continue;
+        }
+        const wait = mission?.reviewWait;
         if (wait && !wait.lookupUnavailable) {
           wait.lookupUnavailable = true;
-          record(mission, 'Runtime', mission.checkWait ? 'GitHub check status unavailable' : 'GitHub review status unavailable',
-            { reason: error.message });
+          record(mission, 'Runtime', 'GitHub review status unavailable', { reason: error.message });
         }
         continue;
       }
@@ -1146,10 +1165,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
             continue;
           }
           if (!['github-ci-failed', 'github-actions-billing', 'github-review-required', 'github-review-changes'].includes(error.failure?.kind)) {
-            if (!expireCheckWait(current) && !current.checkWait.lookupUnavailable) {
-              current.checkWait.lookupUnavailable = true;
-              record(current, 'Runtime', 'GitHub check status unavailable', { reason: error.message });
-            }
+            handleCheckReadError(current, error, lookupSignal);
             continue;
           }
         }
@@ -1166,11 +1182,9 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
           try { await remote.checkAssuranceStatus(wait.candidate, wait.assuranceKey, { signal: lookupSignal }); }
           catch (error) {
             if (signal.aborted) return;
-            if (error.failure?.kind === 'github-ci-unavailable' || lookupSignal.aborted) {
-              const current = waitingMission(snapshot);
-              if (current) expireCheckWait(current);
-              continue;
-            }
+            const current = waitingMission(snapshot);
+            if (current) handleCheckReadError(current, error, lookupSignal);
+            continue;
           }
           if (signal.aborted) return;
           mission = waitingMission(snapshot);
