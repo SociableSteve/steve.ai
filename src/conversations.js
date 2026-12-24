@@ -234,10 +234,16 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
       : saved;
     const thread = { ...publicThread(snapshot), target: saved.target ?? target, ...(outcomeUnresolved && { outcomeUnresolved }) };
     const storedEvents = store.conversationEvents(id);
+    const deferredEvents = deferredReplyEvent ? [...deferredTurnEvents, deferredReplyEvent] : deferredTurnEvents;
     return { thread, events: (function* () {
-      yield* storedEvents;
-      yield* deferredTurnEvents;
-      if (deferredReplyEvent) yield deferredReplyEvent;
+      const pendingIds = new Set(deferredEvents.map(event => event.eventId).filter(Boolean));
+      for (const event of storedEvents) {
+        pendingIds.delete(event.eventId);
+        yield event;
+      }
+      for (const event of deferredEvents) {
+        if (!event.eventId || pendingIds.delete(event.eventId)) yield event;
+      }
     })() };
   }
 
@@ -297,7 +303,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
         const prompt = repositoryGuidance ? `${instructions}\n${repositoryGuidanceInstructions}` : instructions;
         function recordStart(message, evidence) {
           store.appendConversationEvent(conversation.id, {
-            at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
+            eventId: randomUUID(), at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
             replyAttemptId, sourceMessageId
           });
         }
@@ -317,7 +323,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
             recordStart('Shell command started', evidence);
           },
           record(message, evidence) {
-            const event = { at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
+            const event = { eventId: randomUUID(), at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
               replyAttemptId, sourceMessageId };
             requestPending = providerRequestPending(event) ?? requestPending;
             turnEvents.push(event);
@@ -415,7 +421,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         conversation.error = evidence;
       }
       const event = {
-        at, role: 'Runtime', message: interrupted ? 'Product Owner reply interrupted' : 'Product Owner reply failed',
+        eventId: randomUUID(), at, role: 'Runtime', message: interrupted ? 'Product Owner reply interrupted' : 'Product Owner reply failed',
         evidence, replyAttemptId, sourceMessageId
       };
       if (reply) {
@@ -496,7 +502,9 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       conversation.status === 'interrupted' || conversation.deferredReplyEvent?.message === 'Product Owner reply interrupted'
         ? 'interrupted' : 'failed';
     conversation.updatedAt = new Date().toISOString();
-    conversation.error = { message: 'The factory could not save the Product Owner reply.', failure };
+    if (conversation.error?.message !== stoppedReply) {
+      conversation.error = { message: 'The factory could not save the Product Owner reply.', failure };
+    }
     delete conversation.activeReplyAttemptId;
     console.error(`Conversation ${conversation.id} could not persist its reply: ${error.message}`);
     let durable = false;
@@ -587,6 +595,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
   }
 
   function saveReplyEvent(conversation, event) {
+    event.eventId ??= randomUUID();
     const { deferredReplyEvent, deferredTurnEvents, ...snapshot } = conversation;
     if (deferredReplyEvent && snapshot.status !== 'working' && snapshot.error?.message !== stoppedReply) snapshot.error = event.evidence;
     try {

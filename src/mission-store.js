@@ -55,6 +55,9 @@ export function missionStore(data, prices = modelPrices()) {
     CREATE INDEX IF NOT EXISTS conversation_event_attempt ON conversation_event (
       conversation_id, json_extract(body, '$.replyAttemptId'), sequence DESC
     );
+    CREATE UNIQUE INDEX IF NOT EXISTS conversation_event_identity ON conversation_event (
+      conversation_id, json_extract(body, '$.eventId')
+    );
     CREATE TABLE IF NOT EXISTS mission_event (
       mission_id TEXT NOT NULL REFERENCES mission(id),
       sequence INTEGER NOT NULL,
@@ -67,6 +70,7 @@ export function missionStore(data, prices = modelPrices()) {
   const appendConversationEvent = db.prepare(`
     INSERT INTO conversation_event
     SELECT ?, coalesce(max(sequence), 0) + 1, ? FROM conversation_event WHERE conversation_id = ?
+      ON CONFLICT (conversation_id, json_extract(body, '$.eventId')) DO NOTHING
   `);
   const lastConversationEvent = db.prepare('SELECT max(sequence) AS sequence FROM conversation_event WHERE conversation_id = ?');
   const conversationEventBatch = db.prepare(`
