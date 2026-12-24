@@ -374,6 +374,31 @@ test('a missing mission link preserves the current list and a temporary outage r
   await page.locator('#mission-past > details[open]').waitFor();
   assert.equal(await page.getByRole('button', { name: 'View active missions' }).getAttribute('aria-pressed'), 'true');
   assert.equal(await page.getByText('This mission could not be found.', { exact: true }).isVisible(), false);
+
+  const slowPage = await browser.newPage();
+  const base = `http://127.0.0.1:${server.address().port}`;
+  let archiveReads = 0;
+  const archiveResponse = Promise.withResolvers();
+  await slowPage.route('**/api/missions?archived=true', async route => {
+    archiveReads++;
+    await archiveResponse.promise;
+    await route.continue();
+  });
+  await slowPage.goto(base + '/#mission-past');
+  try {
+    await slowPage.getByRole('heading', { name: 'Current delivery' }).waitFor({ timeout: 1000 });
+    // Leave the archived response pending across one normal background poll.
+    await new Promise(resolve => setTimeout(resolve, 1650));
+    assert.equal(archiveReads, 1);
+  } finally {
+    archiveResponse.resolve();
+  }
+  await slowPage.locator('#mission-past > details[open]').waitFor();
+
+  const activeOutage = await browser.newPage();
+  await activeOutage.route('**/api/missions', route => route.abort());
+  await activeOutage.goto(base + '/#mission-past');
+  await activeOutage.locator('#mission-past > details[open]').waitFor();
 });
 
 test('temporary workspace refresh failures keep the transcript, diagnostics and mission cards visible', async t => {

@@ -294,6 +294,7 @@
   let showingArchived = false;
   let refreshVersion = 0;
   let linkedMission;
+  let missionLookup;
   const activeStatuses = new Set(['queued', 'briefing', 'inspection', 'planning', 'engineering',
     'implementation', 'evaluation', 'assurance', 'publication', 'ci', 'merge', 'deployment', 'recovering']);
   function setArchiveView(archived) {
@@ -1008,35 +1009,21 @@
     if (!response.ok) throw new Error('Could not load missions');
     return response.json();
   }
-  async function refresh() {
-    const version = ++refreshVersion;
+  function refresh() {
     const link = linkedMission;
-    const isCurrent = () => version === refreshVersion && (!link || location.hash === link.hash);
-    let archived = showingArchived;
-    let result;
-    let retryLink = false;
-    try {
-      result = await fetchMissions(archived);
-      if (!isCurrent()) return;
-      if (link && !result.some(mission => mission.id === link.id)) {
-        const other = await fetchMissions(!archived);
-        if (!isCurrent()) return;
-        if (other.some(mission => mission.id === link.id)) {
-          archived = !archived;
-          result = other;
-        } else if (archived) {
-          // The mission may have moved from active to archived between reads.
-          result = await fetchMissions(true);
-          if (!isCurrent()) return;
-        }
-      }
-    } catch {
-      if (!isCurrent()) return;
-      setRefreshStatus(missionRefreshStatus, 'Live mission updates are unavailable. Retrying…');
-      if (!result) return false;
-      retryLink = true;
-    }
-    if (!retryLink) setRefreshStatus(missionRefreshStatus, '');
+    const archived = showingArchived;
+    if (link && missionLookup?.link === link && missionLookup.archived === archived) return missionLookup.task;
+    const version = ++refreshVersion;
+    const task = refreshMissionList(archived, link, () =>
+      version === refreshVersion && linkedMission === link && (!link || location.hash === link.hash));
+    if (!link) return task;
+    const lookup = { link, archived, task: task.finally(() => {
+      if (missionLookup === lookup) missionLookup = undefined;
+    }) };
+    missionLookup = lookup;
+    return lookup.task;
+  }
+  function renderMissionList(result, archived) {
     setArchiveView(archived);
     const state = result.filter(mission => (mission.archived === true) === archived);
     const visible = new Set(state.map(mission => mission.id));
@@ -1048,7 +1035,34 @@
     }
     state.reverse().forEach(mission => render(mission));
     applyMissionFilters();
-    if (link && !retryLink) {
+  }
+  async function refreshMissionList(archived, link, isCurrent) {
+    const read = async archived => {
+      try { return await fetchMissions(archived); }
+      catch { return undefined; }
+    };
+    const containsLink = result => result?.some(mission => mission.id === link.id);
+    const first = await read(archived);
+    if (!isCurrent()) return;
+    if (first) renderMissionList(first, archived);
+    let unavailable = !first;
+    if (link && !containsLink(first)) {
+      const other = await read(!archived);
+      if (!isCurrent()) return;
+      unavailable ||= !other;
+      if (containsLink(other)) {
+        renderMissionList(other, !archived);
+        unavailable = false;
+      } else if (first && other && archived) {
+        // The mission may have moved from active to archived between reads.
+        const refreshed = await read(true);
+        if (!isCurrent()) return;
+        if (refreshed) renderMissionList(refreshed, true);
+        else unavailable = true;
+      }
+    }
+    setRefreshStatus(missionRefreshStatus, unavailable ? 'Live mission updates are unavailable. Retrying…' : '');
+    if (link && !unavailable) {
       linkedMission = undefined;
       const view = articles.get(link.id);
       if (view) {
@@ -1057,6 +1071,7 @@
         view.article.scrollIntoView({ block: 'start' });
       } else setRefreshStatus(missionLinkStatus, 'This mission could not be found.');
     }
+    if (unavailable && !first) return false;
   }
   function pollVisibleWorkspace(workspace, refreshWorkspace, status, failureMessage) {
     const visible = () => !document.hidden && !workspace.hidden;
