@@ -569,8 +569,10 @@ test('a new failed send remains visible over an earlier interrupted reply after 
   await input.press('Control+Enter');
   const error = page.locator('#conversation-error').getByText('Failed to fetch');
   await error.waitFor();
-  await page.waitForResponse(response => response.url().endsWith('/api/conversations/earlier') && response.ok());
-  await page.waitForFunction(() => document.querySelector('#conversation-error').textContent.includes('Failed to fetch'));
+  thread.title = 'Earlier conversation refreshed';
+  await page.getByRole('heading', { name: thread.title, exact: true }).waitFor();
+  assert.equal(await error.isVisible(), true);
+  assert.equal(await page.getByRole('button', { name: 'Retry reply', exact: true }).isVisible(), true);
   assert.equal(await input.inputValue(), 'Check the next report.');
 });
 

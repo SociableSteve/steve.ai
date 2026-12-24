@@ -182,6 +182,12 @@
     parent.append(text.slice(offset));
   }
 
+  function renderConversationError(thread) {
+    const sendError = thread?.status === 'blocked' ? undefined : sendErrors.get(selectedId);
+    renderError(sendError ?? thread?.error?.message, sendError ? undefined : thread?.error?.failure,
+      ['failed', 'interrupted'].includes(thread?.status));
+  }
+
   function renderConversation(thread) {
     selected = thread;
     title.textContent = thread?.title ?? (selectedId ? 'Loading conversation…' : 'Product Owner');
@@ -191,9 +197,7 @@
     status.textContent = thread?.status === 'working' ?
       (thread.cancelRequested ? 'Stopping the reply…' : 'Product Owner is working…') : '';
     empty.hidden = Boolean(thread?.messages.length);
-    const sendError = thread?.status === 'blocked' ? undefined : sendErrors.get(selectedId);
-    renderError(sendError ?? thread?.error?.message, sendError ? undefined : thread?.error?.failure,
-      !sendError && ['failed', 'interrupted'].includes(thread?.status));
+    renderConversationError(thread);
     updateControls();
     const nearBottom = content.scrollHeight - content.scrollTop - content.clientHeight < 120;
     if (renderedId !== thread?.id || renderedCount > (thread?.messages.length ?? 0)) {
@@ -422,7 +426,7 @@
       }
     } catch (error) {
       sendErrors.set(originId, error.message);
-      if (selectedId === originId) renderError(error.message);
+      if (selectedId === originId) renderConversationError(selected);
     } finally {
       busy = false;
       updateControls();
