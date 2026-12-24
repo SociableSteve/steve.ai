@@ -109,6 +109,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       }` : ''}
     }`;
     const pullArgs = ['-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${number}`];
+    const unstable = { changed: true, snapshotChanged: true };
     const matching = pull => matchesCandidate(pull, branch, candidate) && pull.reviewDecision === 'CHANGES_REQUESTED';
     const summary = ({ id, author, url, lastEditedAt }) => ({ id, reviewer: author?.login, url, lastEditedAt });
     const revision = ({ id, lastEditedAt }) => `${id}:${lastEditedAt ?? ''}`;
@@ -151,7 +152,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         if (!matching(pull)) return { changed: true };
         const blocking = pull.latestOpinionatedReviews.nodes.filter(review => review.state === 'CHANGES_REQUESTED');
         const snapshot = reviewerSet(blocking);
-        if (expectedReviewers !== undefined && snapshot !== expectedReviewers) return { changed: true };
+        if (expectedReviewers !== undefined && snapshot !== expectedReviewers) return unstable;
         expectedReviewers = snapshot;
         reviews = blocking.map(summary);
         const reviewers = new Set(blocking.map(review => review.author?.login).filter(Boolean));
@@ -188,35 +189,35 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         if (!pull) return { feedbackUnavailable: true };
         if (!matching(pull)) return { changed: true };
         const blocking = pull.latestOpinionatedReviews.nodes.filter(review => review.state === 'CHANGES_REQUESTED');
-        if (reviewerSet(blocking) !== expectedReviewers) return { changed: true };
+        if (reviewerSet(blocking) !== expectedReviewers) return unstable;
         const reviewerIds = new Set(blocking.map(review => review.id));
         const reviewers = new Set(blocking.map(review => review.author?.login).filter(Boolean));
         const items = new Map((data.nodes ?? []).filter(Boolean).map(item => [item.id, item]));
         for (const id of monitorThreads) {
           const thread = items.get(id);
           if (!thread || thread.isResolved || thread.isOutdated) inactiveThreads.add(id);
-          else if (inactiveThreads.has(id)) return { changed: true };
+          else if (inactiveThreads.has(id)) return unstable;
         }
         for (const item of batch) {
           const node = items.get(item.id);
           const active = item.threadId ? !inactiveThreads.has(item.threadId) && reviewers.has(item.reviewer) :
             reviewerIds.has(item.id);
           if (!active) continue;
-          if (!node) return { changed: true };
-          if ((node.lastEditedAt ?? null) !== (item.lastEditedAt ?? null)) return { changed: true };
+          if (!node) return unstable;
+          if ((node.lastEditedAt ?? null) !== (item.lastEditedAt ?? null)) return unstable;
           bodies.set(item.id, node.body);
         }
         const verified = new Map((data.verified ?? []).filter(Boolean).map(item => [item.id, item]));
         for (const item of earlier) {
           if (inactiveThreads.has(item.threadId)) continue;
           const node = verified.get(item.id);
-          if (!node || (node.lastEditedAt ?? null) !== (item.lastEditedAt ?? null)) return { changed: true };
+          if (!node || (node.lastEditedAt ?? null) !== (item.lastEditedAt ?? null)) return unstable;
         }
       }
       const snapshot = await reviewFeedback(number, branch, candidate, signal, true);
       if (snapshot.changed || snapshot.feedbackUnavailable) return snapshot;
       if (JSON.stringify(snapshot.revisions) !== JSON.stringify([...reviews, ...comments].map(revision).sort()) ||
-          snapshot.metadataIncomplete !== metadataIncomplete || inactiveThreads.size) return { changed: true, snapshotChanged: true };
+          snapshot.metadataIncomplete !== metadataIncomplete || inactiveThreads.size) return unstable;
       function withBody({ id, threadId, lastEditedAt, ...item }) {
         const body = bodies.get(id);
         truncated ||= body?.length > 1000;
@@ -362,10 +363,11 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       let reviewAddressed;
       let recheckingReview = false;
       let reviewDrifts = 0;
+      let reviewWasAddressed = false;
       let reportedReviewWait = false;
       do {
         if (targetAdvanced?.()) throw failure('stale-base-during-ci', 'The target advanced during CI. Integrate and verify again.');
-        const reviewRecheck = reviewDrifts > 0;
+        const reviewRecheck = reviewDrifts > 0 || reviewWasAddressed;
         const current = reviewRecheck
           ? await withReviewBudget(number, deadline, signal, reviewSignal => view(number, { signal: reviewSignal }))
           : await view(number, { signal });
@@ -384,20 +386,26 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         if (current.reviewDecision === 'CHANGES_REQUESTED') {
           try {
             feedback = await withReviewBudget(number, deadline, signal, async reviewSignal => {
+              let feedback;
+              let hasExcerpts = false;
               if (addressedReviewRevisions && !failed.length) {
                 const metadata = await reviewFeedback(number, branch, candidate, reviewSignal, true);
-                if (metadata.changed || matchesReviewRevisions(addressedReviewRevisions, metadata)) return metadata;
+                if (metadata.changed) return metadata;
+                if (matchesReviewRevisions(addressedReviewRevisions, metadata)) feedback = metadata;
               }
-              const feedback = await reviewFeedback(number, branch, candidate, reviewSignal);
-              if (feedback.feedbackUnavailable) {
-                const refreshed = await view(number, { signal: reviewSignal });
-                if (!matchesCandidate(refreshed, branch, candidate) || refreshed.reviewDecision !== 'CHANGES_REQUESTED') {
-                  return { changed: true };
-                }
-                rollup = describeChecks(refreshed.statusCheckRollup).filter(check => !assuranceKey || check.name !== assuranceCheck);
-                missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
-                failed = failedChecks(rollup);
+              if (!feedback) {
+                feedback = await reviewFeedback(number, branch, candidate, reviewSignal);
+                hasExcerpts = true;
               }
+              if (feedback.changed) return feedback;
+              const refreshed = await view(number, { signal: reviewSignal });
+              if (!matchesCandidate(refreshed, branch, candidate) || refreshed.reviewDecision !== 'CHANGES_REQUESTED') {
+                return { changed: true };
+              }
+              rollup = describeChecks(refreshed.statusCheckRollup).filter(check => !assuranceKey || check.name !== assuranceCheck);
+              missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
+              failed = failedChecks(rollup);
+              if (failed.length && !hasExcerpts) return reviewFeedback(number, branch, candidate, reviewSignal);
               return feedback;
             });
           } catch (error) {
@@ -414,6 +422,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
             continue;
           }
           if (addressedReviewRevisions) reviewAddressed = matchesReviewRevisions(addressedReviewRevisions, feedback);
+          reviewWasAddressed ||= reviewAddressed;
           reviewRequired ||= reviewAddressed;
         }
         if (failed.length) {

@@ -300,11 +300,13 @@ test('the final review read drops resolved threads and tracks comment revisions 
   assert.ok(metadata.revisions.includes('next-page:2026-12-23T12:00:00Z'));
   assert.equal(metadata.comments, undefined);
   editPrior = true;
-  assert.deepEqual(await remote.refreshReviewFeedback(1, branch, candidate), { changed: true });
+  await assert.rejects(remote.refreshReviewFeedback(1, branch, candidate, { timeoutMs: 60 }),
+    error => error.failure?.kind === 'github-review-recheck-timeout');
   bodyReads = 0;
   editPrior = false;
   reopen = true;
-  assert.deepEqual(await remote.refreshReviewFeedback(1, branch, candidate), { changed: true });
+  const reopened = await remote.refreshReviewFeedback(1, branch, candidate);
+  assert.ok(reopened.revisions.includes('c0:2026-12-23T12:00:00Z'));
 });
 
 test('addressed review cannot bypass CI and a CI failure carries current review evidence', async () => {

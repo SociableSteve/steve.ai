@@ -60,6 +60,7 @@ async function fixture(t, {
   let reviewDecision = requestedChanges ? 'CHANGES_REQUESTED' : requiredReview ? 'REVIEW_REQUIRED' : undefined;
   let oneThreadResolved = false;
   let newThreadAdded = false;
+  let reviewReadUnavailable = false;
   let repairedChecksReady = false;
   const feedback = {
     reviews: [{ reviewer: 'reviewer', body: 'Add evidence for the edge case.' }],
@@ -67,7 +68,8 @@ async function fixture(t, {
     feedbackTruncated: false, feedbackOmitted: false, revisions: ['review:', 'comment:'], metadataIncomplete: false
   };
   const activeFeedback = () => {
-    if (newThreadAdded) return { ...feedback, revisions: ['review:', 'comment:', 'new:'],
+    if (newThreadAdded) return { ...feedback, feedbackTruncated: requestedChanges === 'excerpt-during-qa',
+      revisions: ['review:', 'comment:', 'new:'],
       comments: [...feedback.comments, { path: 'rounding.txt', body: 'Verify the reopened boundary.' }] };
     if (oneThreadResolved) return { ...feedback, comments: [], revisions: ['review:'] };
     return feedback;
@@ -117,6 +119,13 @@ async function fixture(t, {
         return { guidance: 'Keep the same brief and verify the rounding boundary independently.' };
       }
       if (role === 'Product Owner') return { accepted: true, reason: 'Pod evidence supports the brief.' };
+      if (role === 'Mission Owner' && instructions.includes('Decide if the current blocking review')) {
+        return { sufficient: false, reason: 'The new excerpt omits a consequential part of the request.' };
+      }
+      if (role === 'Mission Owner' && requestedChanges === 'ci-only' && input.blocker?.failure?.kind === 'github-ci-failed') {
+        assert.equal(input.blocker.failure.review.feedbackUnavailable, true);
+        return { action: 'engineering', focus: 'ci', summary: 'Repair the independently diagnosed workflow error.' };
+      }
       if (role === 'Mission Owner' && input.blocker?.failure?.kind === 'github-review-changes') {
         assert.deepEqual(input.blocker.failure.comments, feedback.comments);
         if (requestedChanges.startsWith('approved-during-')) {
@@ -179,7 +188,7 @@ async function fixture(t, {
         assert.equal(Object.hasOwn(input, 'assessmentFailure'), false);
         assert.ok(!readOnly);
         if (input.reviewFeedback) {
-          assert.ok(['fix', 'no-op', 'withdraw-after-edit', 'subset-after-edit', 'subset-during-qa', 'repair-follow-up', 'new-during-qa'].includes(requestedChanges));
+          assert.ok(['fix', 'no-op', 'withdraw-after-edit', 'subset-after-edit', 'subset-during-qa', 'repair-follow-up', 'new-during-qa', 'excerpt-during-qa', 'ci-only'].includes(requestedChanges));
           assert.deepEqual(input.reviewFeedback, feedback);
           if (requestedChanges !== 'no-op') await writeFile(join(directory, 'rounding.txt'), 'Documented rounding boundary.\n');
           if (requestedChanges === 'withdraw-after-edit') reviewDecision = 'APPROVED';
@@ -187,6 +196,10 @@ async function fixture(t, {
           if (requestedChanges === 'repair-follow-up' && engineeringInputs.length === 3) {
             await writeFile(join(directory, 'rounding.txt'), 'Documented rounding boundary and verification.\n');
           }
+        }
+        if (requestedChanges === 'ci-only' && failingReviewChecks && !input.reviewFeedback) {
+          await writeFile(join(directory, 'checks.txt'), 'The workflow repair is independently testable.\n');
+          failingReviewChecks = false;
         }
         if (recoveryFailureType === 'unclassified') {
           throw Object.assign(new Error('Provider rejection body could not be read'), { failure: {
@@ -283,8 +296,8 @@ async function fixture(t, {
         target = await git(remote, 'rev-parse', 'main');
       }
       if (requestedChanges === 'subset-during-qa' && input.reviewFeedback?.comments.length) oneThreadResolved = true;
-      if (requestedChanges === 'new-during-qa' && input.reviewFeedback) newThreadAdded = true;
-      const reviewed = ['fix', 'subset-after-edit', 'new-during-qa'].includes(requestedChanges) ||
+      if (['new-during-qa', 'excerpt-during-qa'].includes(requestedChanges) && input.reviewFeedback) newThreadAdded = true;
+      const reviewed = ['fix', 'subset-after-edit', 'new-during-qa', 'excerpt-during-qa', 'ci-only'].includes(requestedChanges) ||
         requestedChanges === 'subset-during-qa' && !input.reviewFeedback?.comments.length ||
         requestedChanges === 'repair-follow-up' && engineeringInputs.length === 3;
       return { passed: answer === (unchanged ? '42' : '43'), findings: `Saw ${answer}`, verification: 'Read answer.txt',
@@ -319,6 +332,7 @@ async function fixture(t, {
       async refreshReviewFeedback(number, branch, candidate) {
         assert.equal(number, 1);
         assert.deepEqual({ branch, candidate }, publishedCandidate);
+        if (reviewReadUnavailable) return { feedbackUnavailable: true };
         return reviewDecision === 'CHANGES_REQUESTED' ? activeFeedback() : { changed: true };
       },
       async publish({ branch, candidate, assurance }) {
@@ -338,13 +352,19 @@ async function fixture(t, {
           onCheckProgress({ pendingCount: pending.length, pending });
         }
         if (failingReviewChecks) {
-          throw Object.assign(new Error('CI failed while review was pending'), { failure: { kind: 'github-ci-failed' } });
+          throw Object.assign(new Error('CI failed while review was pending'), { failure: {
+            kind: 'github-ci-failed', ...(requestedChanges === 'ci-only' && {
+              checks: [{ name: 'test', state: 'FAILURE' }],
+              review: { feedbackUnavailable: true }
+            })
+          } });
         }
         if (reviewDecision === 'CHANGES_REQUESTED') {
           if (addressedReviewRevisions) {
-            assert.deepEqual(addressedReviewRevisions, activeFeedback().revisions);
-            while (!repairedChecksReady) await delay(10, undefined, { signal });
-            throw Object.assign(new Error('Review required'), { failure: { kind: 'github-review-required', number, reviewAddressed: true } });
+            if (activeFeedback().revisions.every(revision => addressedReviewRevisions.includes(revision))) {
+              while (!repairedChecksReady) await delay(10, undefined, { signal });
+              throw Object.assign(new Error('Review required'), { failure: { kind: 'github-review-required', number, reviewAddressed: true } });
+            }
           }
           throw Object.assign(new Error('PR review requests changes'), { failure: { kind: 'github-review-changes', ...activeFeedback() } });
         }
@@ -418,7 +438,11 @@ async function fixture(t, {
     passRepairedChecks() { repairedChecksReady = true; },
     denyNextRead() { denyNextTargetRead = true; },
     protectTarget() { targetProtected = true; },
-    failReviewChecks() { failingReviewChecks = true; } };
+    resolveThread(resolved) { oneThreadResolved = resolved; },
+    failReviewChecks() {
+      failingReviewChecks = true;
+      if (requestedChanges === 'ci-only') reviewReadUnavailable = true;
+    } };
 }
 
 async function submit(url, text = 'Please set the answer.') {
@@ -972,6 +996,43 @@ test('new review feedback during QA is assessed before the locally repaired head
   assert.equal(qaInputs.length, 3);
   assert.equal(qaInputs[1].candidate, qaInputs[2].candidate);
   assert.deepEqual(qaInputs[2].reviewFeedback.revisions, ['review:', 'comment:', 'new:']);
+  assert.equal(calls.filter(role => role === 'Publish').length, 2);
+});
+
+test('newly excerpted review notes require a fresh sufficiency decision before publication', async t => {
+  const { factory, url, calls, passRepairedChecks } = await fixture(t, { requestedChanges: 'excerpt-during-qa' });
+  passRepairedChecks();
+  const blocked = await waitFor(factory, await submit(url), ['blocked', 'awaiting-review']);
+  assert.equal(blocked.blocker?.failure.kind, 'github-review-feedback-unavailable');
+  assert.ok(blocked.events.some(event => event.message === 'Assessed updated GitHub review excerpts'));
+  assert.equal(calls.filter(role => role === 'Publish').length, 1);
+});
+
+test('a reopened review thread wakes a mission parked on previously addressed feedback', async t => {
+  const { factory, url, calls, passRepairedChecks, resolveThread } = await fixture(t, { requestedChanges: 'fix' });
+  passRepairedChecks();
+  const id = await submit(url);
+  await waitFor(factory, id, ['awaiting-review']);
+  resolveThread(true);
+  for (let attempt = 0; attempt < 100 && factory.detail(id).addressedReview?.revisions.length !== 1; attempt++) await delay(20);
+  assert.deepEqual(factory.detail(id).addressedReview.revisions, ['review:']);
+  resolveThread(false);
+  const blocked = await waitFor(factory, id, ['blocked']);
+  assert.ok(blocked.events.some(event => event.message === 'Rechecking GitHub status after waiting for review'));
+  assert.equal(blocked.blocker.failure.kind, 'github-review-remediation-no-progress');
+  assert.ok(!calls.includes('Merge'));
+});
+
+test('explicit CI-only recovery can preserve a fix even when review evidence prevents publication', async t => {
+  const { factory, url, calls, passRepairedChecks, failReviewChecks, engineeringInputs } = await fixture(t, { requestedChanges: 'ci-only' });
+  passRepairedChecks();
+  const id = await submit(url);
+  await waitFor(factory, id, ['awaiting-review']);
+  failReviewChecks();
+  const blocked = await waitFor(factory, id, ['blocked']);
+  assert.equal(blocked.blocker.failure.kind, 'github-review-feedback-unavailable');
+  assert.equal(engineeringInputs.length, 3);
+  assert.equal(engineeringInputs[2].input.reviewFeedback, undefined);
   assert.equal(calls.filter(role => role === 'Publish').length, 2);
 });
 

@@ -225,9 +225,27 @@ An API policy or unclassified rejection always requires review and is never a re
     async function refreshRemediation() {
       const review = mission.reviewRemediation;
       if (!review) return true;
-      const published = review.publishedCandidate ?? review.originalCandidate;
+      let published = review.publishedCandidate ?? review.originalCandidate;
       const known = review.feedback.revisions;
       let feedback = await remote.refreshReviewFeedback(mission.pr.number, mission.branch, published, { signal, metadataOnly: true });
+      if (feedback.changed) {
+        const pull = await lookupMissionPull(mission, signal);
+        if (pull.state === 'OPEN' && pull.reviewDecision === 'CHANGES_REQUESTED') {
+          if (pull.headRefOid !== published && pull.headRefOid !== mission.addressedReview?.candidate) {
+            throw Object.assign(new Error('The GitHub review refers to a head whose feedback could not be verified'), {
+              failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
+            });
+          }
+          published = pull.headRefOid;
+          review.publishedCandidate = published;
+          feedback = await remote.refreshReviewFeedback(mission.pr.number, mission.branch, published, { signal, metadataOnly: true });
+          if (feedback.changed) {
+            throw Object.assign(new Error('The GitHub review changed again while confirming the published head'), {
+              failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
+            });
+          }
+        }
+      }
       if (!feedback.changed && (feedback.feedbackUnavailable || feedback.metadataIncomplete || !Array.isArray(feedback.revisions))) {
         throw Object.assign(new Error('Could not verify that the GitHub review feedback is still current'), {
           failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
@@ -242,6 +260,23 @@ An API policy or unclassified rejection always requires review and is never a re
           });
         }
         const subset = matchesReviewRevisions(known, feedback);
+        if (feedback.feedbackTruncated && !matchesReviewRevisions(review.sufficientReviewRevisions ?? [], feedback)) {
+          const judgment = await ask('Mission Owner', `Decide if the current blocking review can be assessed from these excerpts.
+Use the original mission objective and the available source links. Return {sufficient, reason} with a boolean and a reason.
+Set sufficient false if omitted context could change the required work.`, {
+            brief: mission.brief, reviewFeedback: reviewNotes(feedback)
+          }, undefined, {
+            validate: decision => typeof decision?.sufficient !== 'boolean' || !nonempty(decision.reason)
+              ? 'The Mission Owner must assess whether the supplied review excerpts are sufficient' : undefined
+          });
+          record(mission, 'Mission Owner', 'Assessed updated GitHub review excerpts', judgment);
+          if (!judgment.sufficient) {
+            throw Object.assign(new Error(judgment.reason), {
+              failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
+            });
+          }
+          review.sufficientReviewRevisions = feedback.revisions;
+        }
         review.feedback = reviewNotes(feedback);
         if (subset && mission.addressedReview?.candidate === mission.candidate) {
           mission.addressedReview.revisions = feedback.revisions;
@@ -545,6 +580,7 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
       let assessedThisRun = false;
       let reusePublishedCandidate = false;
       let reuseVerifiedCandidate = false;
+      const ciOnlyRecovery = autonomousRecovery && mission.recovery?.focus === 'ci';
       let lastReviewRepair;
       let reviewRepairPasses = 0;
       const failedAssessments = () => resources.failedAssessments.get(mission.candidate) ?? 0;
@@ -575,7 +611,7 @@ ${modelGuidance}
 For an engineering or assurance action, you may optionally include {model, modelReason}.`, {
           brief, modelPolicy, implementation, assurance: mission.assurance, assessmentFailure, productGuidance, productDecisions,
           previousAction, history, recovery, failedAssessments: failedAssessments(), failedAssessmentLimit,
-          reviewFeedback: mission.reviewRemediation?.feedback,
+          reviewFeedback: ciOnlyRecovery ? undefined : mission.reviewRemediation?.feedback,
           resources: {
             modelCallsRemaining: maxModelCalls === undefined ? null : maxModelCalls - resources.modelCalls,
             modelCallsUsed: resources.modelCalls,
@@ -725,7 +761,7 @@ For an engineering or assurance action, you may optionally include {model, model
         }
         if (outcome.action === 'blocked') {
           const priorReview = mission.reviewRemediation?.feedback.revisions;
-          if (priorReview) {
+          if (!ciOnlyRecovery && priorReview) {
             await refreshRemediation();
             if (digest(priorReview) !== digest(mission.reviewRemediation?.feedback.revisions ?? [])) {
               outcome = { action: 'assurance', summary: 'Reassess preserved work after the active GitHub review changed.' };
@@ -740,7 +776,7 @@ For an engineering or assurance action, you may optionally include {model, model
           if (resumed && !assessedThisRun) {
             outcome = { action: 'assurance', summary: 'Independently verify the preserved candidate for renewed delivery.' };
           } else {
-            if (mission.assurance?.passed && mission.reviewRemediation && !mission.assurance.reviewAddressed) {
+            if (!ciOnlyRecovery && mission.assurance?.passed && mission.reviewRemediation && !mission.assurance.reviewAddressed) {
               await refreshRemediation();
               const outstanding = mission.reviewRemediation;
               if (outstanding) {
@@ -773,12 +809,18 @@ For an engineering or assurance action, you may optionally include {model, model
         if (currentReview && !await refreshReview(currentReview.candidate, currentReview.feedback)) {
           return await recheckReview(currentReview.candidate);
         }
-        if (action === 'engineering') {
-          if (!currentReview && !await refreshRemediation()) {
-            outcome = await decide('review-updated', recovery);
+        if (!ciOnlyRecovery && !currentReview && ['engineering', 'product'].includes(action) && mission.reviewRemediation) {
+          const reviewBeforeRefresh = digest(mission.reviewRemediation.feedback.revisions);
+          await refreshRemediation();
+          if (reviewBeforeRefresh !== digest(mission.reviewRemediation?.feedback.revisions ?? [])) {
+            outcome = previousAssurance?.reviewAddressed === false ?
+              { action: 'assurance', summary: 'Reassess preserved work before acting on the changed GitHub review.' } :
+              await decide('review-updated', recovery);
             continue;
           }
-          const activeReview = mission.reviewRemediation;
+        }
+        if (action === 'engineering') {
+          const activeReview = ciOnlyRecovery ? undefined : mission.reviewRemediation;
           if (activeReview && previousAssurance?.reviewAddressed === false &&
               digest(previousAssurance.reviewRevisions ?? []) === digest(activeReview.feedback.revisions)) {
             const repair = digest([mission.candidate, activeReview.feedback.revisions]);
@@ -801,7 +843,7 @@ the resolution. Decide how best to verify the changes. Report any important beha
 not verify and why. Return {summary, verification, gaps}. The first two are strings and gaps
 is an array of strings about material unverified behavior. Use an empty array when there are no such gaps.`, {
             brief, guidance, previousAssurance, previousImplementation: implementation, recovery, productGuidance, productDecisions,
-            reviewFeedback: mission.reviewRemediation?.feedback,
+            reviewFeedback: activeReview?.feedback,
             findings: { previousAssurance, recovery }
           }, engineering, {
             modelOverride: selected.model,
@@ -875,10 +917,10 @@ This consultation does not revise the brief or accept the candidate.`, {
           delete mission.assurance;
           assessmentFailure = undefined;
           assessedThisRun = true;
-          const reviewCurrent = await refreshRemediation();
+          const reviewCurrent = ciOnlyRecovery || await refreshRemediation();
           const focus = !reviewCurrent ? 'Verify the preserved candidate against the original brief.' :
             attempt === 1 ? plan.assurance : guidance;
-          const reviewFeedback = mission.reviewRemediation?.feedback;
+          const reviewFeedback = ciOnlyRecovery ? undefined : mission.reviewRemediation?.feedback;
           const evidence = {
             implementation,
             priorAssurance,
@@ -962,8 +1004,11 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
       let releasePublication;
       if (!reusePublishedCandidate && !reuseVerifiedCandidate) await obtainAcceptance();
       requireEvidence();
-      if (!reusePublishedCandidate && !await refreshRemediation() && !assuranceCoversReview()) {
-        return await continueWithAssurance('Independently assess the candidate against the updated GitHub review.');
+      if (!reusePublishedCandidate) {
+        const currentReview = await refreshRemediation();
+        if ((!currentReview || ciOnlyRecovery) && !assuranceCoversReview()) {
+          return await continueWithAssurance('Independently assess the candidate against the updated GitHub review.');
+        }
       }
       if (mission.reviewRemediation && !reusePublishedCandidate) {
         const { originalCandidate, feedback } = mission.reviewRemediation;
@@ -1019,12 +1064,15 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           checkTime();
           phase(mission, 'publication', 'Runtime', 'Publishing the independently verified candidate');
           await git(engineering, 'push', '--', remote.remote, `${mission.candidate}:refs/heads/${mission.branch}`);
+          if (mission.reviewRemediation) {
+            mission.reviewRemediation.publishedCandidate = mission.candidate;
+            save(mission);
+          }
           checkTime();
           if (!await requireCurrentBase()) {
             return await continueWithAssurance('The target advanced before PR publication. Integrate and verify again.');
           }
           mission.pr = await remote.publish(mission, { signal });
-          if (mission.reviewRemediation) mission.reviewRemediation.publishedCandidate = mission.candidate;
           checkTime();
           if (!await requireCurrentBase()) {
             return await continueWithAssurance('The target advanced during PR publication. Integrate and verify again.');
@@ -1190,11 +1238,15 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
               const retryAction = during === 'implementation' || !mission.candidate ? 'engineering' : 'assurance';
               mission.recovery = {
                 action: investigation.action === 'retry' ? retryAction : investigation.action,
-                guidance: investigation.summary, model: investigation.model, modelReason: investigation.modelReason
+                guidance: investigation.summary, model: investigation.model, modelReason: investigation.modelReason,
+                focus: investigation.focus
               };
               if (review) {
                 mission.recovery.reviewIdentity = { candidate: mission.candidate, number: mission.pr.number };
-                mission.reviewRemediation = { originalCandidate: mission.candidate, feedback: review };
+                mission.reviewRemediation = {
+                  originalCandidate: mission.candidate, feedback: review,
+                  sufficientReviewRevisions: investigation.reviewContextSufficient ? review.revisions : undefined
+                };
                 resources.currentReview = {
                   candidate: mission.candidate,
                   feedback: review
@@ -1299,6 +1351,10 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
           continue;
         }
         stillWaiting = matchesReviewRevisions(known, feedback);
+        if (stillWaiting && digest(known) !== digest(feedback.revisions)) {
+          mission.addressedReview.revisions = feedback.revisions;
+          record(mission, 'Runtime', 'Confirmed the smaller active GitHub review set', { candidate: pull.headRefOid });
+        }
       }
       if (pull.state === 'MERGED' || failed || !stillWaiting) {
         if (pull.state === 'MERGED') mission.mergePending = true;
