@@ -413,10 +413,10 @@
   function setRefreshStatus(node, message) {
     if (node && node.textContent !== message) node.textContent = message;
   }
-  async function send(text, id, resume, productQuestionId) {
+  async function send(text, id, resume, productQuestionId, acknowledgePublicationComments) {
     const response = await fetch('/api/missions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, id, resume, productQuestionId }), signal: requestSignal()
+      body: JSON.stringify({ text, id, resume, productQuestionId, acknowledgePublicationComments }), signal: requestSignal()
     });
     if (!response.ok) throw new Error((await response.json()).error);
     return (await response.json()).id;
@@ -917,13 +917,16 @@
     view.conversation.hidden = !mission.conversationId;
     if (mission.conversationId) view.conversation.href = `#conversation/${encodeURIComponent(mission.conversationId)}`;
     view.actions.hidden = !view.archiveControl && view.link.hidden && view.conversation.hidden;
+    const publicationReview = mission.blocker?.failure?.kind === 'github-publication-review-race' ? mission.blocker.failure : undefined;
+    const reviewKey = JSON.stringify(publicationReview?.revisions);
     const replyType = showingArchived ? '' : mission.status === 'clarification' ? 'reply' :
-      ['blocked', 'interrupted'].includes(mission.status) && !rejection?.review ? 'resume' :
+      ['blocked', 'interrupted'].includes(mission.status) && !rejection?.review ? (publicationReview ? 'acknowledge' : 'resume') :
       (['awaiting-review', 'awaiting-checks'].includes(mission.status) ||
         activeStatuses.has(mission.status) && !['merge', 'deployment'].includes(mission.status)) ? 'cancel' : '';
-    if (replyType !== view.replyType || mission.productQuestionId !== view.replyQuestionId) {
+    if (replyType !== view.replyType || mission.productQuestionId !== view.replyQuestionId || reviewKey !== view.replyReviewKey) {
       view.replyType = replyType;
       view.replyQuestionId = mission.productQuestionId;
+      view.replyReviewKey = reviewKey;
       view.replies.replaceChildren();
       if (replyType === 'reply') {
         const form = add(view.replies, 'form');
@@ -935,13 +938,22 @@
         add(form, 'button', 'Send reply').className = 'primary';
         bind(form, input, mission.id, mission.productQuestionId);
       } else if (replyType) {
-        const button = add(view.replies, 'button', replyType === 'resume' ? 'Resume mission' : 'Cancel mission');
-        if (replyType === 'resume') button.className = 'primary';
+        if (replyType === 'acknowledge') {
+          const links = add(view.replies, 'ul');
+          for (const [index, comment] of (publicationReview.comments ?? []).entries()) {
+            const url = externalUrl(comment.url);
+            if (url) externalLink(add(links, 'li'), `Comment ${index + 1}${comment.path ? ' on ' + comment.path : ''}`, url);
+          }
+        }
+        const resume = ['resume', 'acknowledge'].includes(replyType);
+        const button = add(view.replies, 'button', replyType === 'acknowledge' ? 'Acknowledge comments and resume' :
+          resume ? 'Resume mission' : 'Cancel mission');
+        if (resume) button.className = 'primary';
         button.addEventListener('click', async () => {
           button.disabled = true;
           error.textContent = '';
           try {
-            if (replyType === 'resume') await send(undefined, mission.id, true);
+            if (resume) await send(undefined, mission.id, true, undefined, publicationReview?.revisions);
             else {
               const response = await fetch(`/api/missions/${encodeURIComponent(mission.id)}/cancel`, { method: 'POST', signal: requestSignal() });
               if (!response.ok) throw new Error((await response.json()).error);
