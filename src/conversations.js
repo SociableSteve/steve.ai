@@ -3,6 +3,7 @@ import { marked } from 'marked';
 import { repositoryGuidanceInstructions } from './repository-guidance.js';
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
+const stoppedReply = 'The Product Owner reply was stopped.';
 const pendingQuestion = mission => mission.status === 'clarification' && !mission.archived && mission.productQuestion;
 const uuid = value => typeof value === 'string' &&
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
@@ -119,12 +120,15 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
 
   for (const conversation of store.pendingConversations()) {
     const blocked = reviewRequired(conversation.error?.failure);
-    if (!blocked && matchesTarget(conversation) && recoverOnStartup && !conversation.recoveredOnStartup &&
+    if (!blocked && !conversation.cancelRequested && matchesTarget(conversation) && recoverOnStartup &&
+        !conversation.recoveredOnStartup &&
         conversation.messages.at(-1)?.role === 'Human') {
       interrupted.push(conversation);
     } else {
       conversation.status = blocked ? 'blocked' : 'interrupted';
-      conversation.error ??= { message: 'The factory restarted before the Product Owner replied.' };
+      conversation.error ??= { message: conversation.cancelRequested ? stoppedReply :
+        'The factory restarted before the Product Owner replied.' };
+      delete conversation.cancelRequested;
       store.saveConversation(conversation);
     }
   }
@@ -278,14 +282,16 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       const failure = reviewRequired(error.failure) || (!storedFailure && error.failure)
         ? diagnostics(error.failure, observed?.at ?? storedFailure?.receivedAt) : storedFailure;
       const requiresReview = reviewRequired(failure);
-      if (closed && !requiresReview) return;
+      const cancelled = conversation.cancelRequested === true;
+      if (closed && !requiresReview && !cancelled) return;
       // A failure starting a commissioned mission can occur after the reply and
       // queued mission committed together. Leave that pair for runtime recovery.
       if (reply && store.readConversation(conversation.id)?.messages.at(-1)?.id === reply.id) return;
-      conversation.status = requiresReview ? 'blocked' : 'failed';
+      conversation.status = requiresReview ? 'blocked' : cancelled ? 'interrupted' : 'failed';
+      delete conversation.cancelRequested;
       conversation.updatedAt = new Date().toISOString();
       conversation.error = { message: requiresReview ? (conversation.error?.message ?? error.message) :
-        signal.aborted ? signal.reason.message : error.message, failure };
+        cancelled ? stoppedReply : signal.aborted ? signal.reason.message : error.message, failure };
       store.saveConversation(conversation);
     } finally {
       clearTimeout(timer);
@@ -352,6 +358,18 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     return start(conversation);
   }
 
+  function cancel(id) {
+    if (closed) throw new Error('The factory is stopping');
+    const running = pending.get(id);
+    if (!running) throw new Error('This conversation has no active reply to stop');
+    if (!running.conversation.cancelRequested) {
+      running.conversation.cancelRequested = true;
+      store.saveConversation(running.conversation);
+      running.controller.abort(new Error(stoppedReply));
+    }
+    return id;
+  }
+
   if (interrupted.length) queueMicrotask(() => {
     if (closed) return;
     for (const conversation of interrupted) {
@@ -361,7 +379,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
   });
 
   return {
-    create, get, list, rename, submit, retry,
+    create, get, list, rename, submit, retry, cancel,
     async close() {
       closed = true;
       const running = [...pending.values()];
