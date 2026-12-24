@@ -93,7 +93,7 @@ Once required checks pass, a mission waiting on GitHub review releases its activ
 
 A credential challenge on a read of the configured GitHub repository can retry once with the same credentials before recording a blocker. If GitHub authentication prevented publication, a manual resume can continue with the existing unpublished candidate after a successful target fetch. The runtime reuses approval and independent QA only when the workspace, candidate, brief and target match that evidence, then applies the normal publication gates.
 
-When a confirmed OpenAI rate limit supplies a retry time beyond the inline retry window, a delivery mission can wait in the durable queue without holding a delivery slot. The runtime resumes from preserved work at or after that time and carries forward the remaining run budget. Each mission allows at most two of these waits. Policy and unclassified rejections still require review.
+When a confirmed OpenAI rate limit supplies a retry time beyond the inline retry window, a delivery mission can wait in the durable queue without holding a delivery slot. The runtime resumes from preserved work at or after that time and carries forward the remaining run budget. If the provider window has already elapsed when the runtime handles the rate limit, the mission is eligible immediately. Each mission allows at most two of these waits. Policy and unclassified rejections still require review.
 
 ## Repository guidance
 
