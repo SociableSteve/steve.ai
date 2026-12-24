@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createAgents } from '../src/agents.js';
 import { createFactory } from '../src/factory.js';
@@ -394,6 +395,310 @@ test('mission filters narrow the list and direct links reveal a filtered mission
   await page.getByRole('heading', { name: 'Build the report' }).waitFor();
   assert.equal(await page.getByLabel('Search missions').inputValue(), '');
   assert.equal(await page.locator('#mission-building > details').evaluate(details => details.open), true);
+});
+
+test('a missing mission link preserves the current list and a temporary outage retries an archived link', async t => {
+  const current = { id: 'current', status: 'implementation', brief: { objective: 'Current delivery' } };
+  const archived = { id: 'past', archived: true, status: 'delivered', brief: { objective: 'Past delivery' } };
+  const server = web({
+    listSummaries: archive => [archive ? archived : current],
+    history: id => ({ id, events: [] })
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
+  await page.getByRole('heading', { name: 'Current delivery' }).waitFor();
+
+  await page.evaluate(() => { location.hash = '#mission-unknown'; });
+  await page.getByText('This mission could not be found.', { exact: true }).waitFor({ timeout: 3000 });
+  assert.equal(await page.getByRole('heading', { name: 'Current delivery' }).isVisible(), true);
+  assert.equal(await page.getByRole('button', { name: 'View archived missions' }).getAttribute('aria-pressed'), 'false');
+
+  const failArchive = route => route.abort();
+  await page.route('**/api/missions?archived=true', failArchive);
+  await page.evaluate(() => { location.hash = '#mission-past'; });
+  await page.getByText('Live mission updates are unavailable. Retrying…').waitFor();
+  assert.equal(await page.getByRole('heading', { name: 'Current delivery' }).isVisible(), true);
+  await page.unroute('**/api/missions?archived=true', failArchive);
+  await page.locator('#mission-past > details[open]').waitFor();
+  assert.equal(await page.getByRole('button', { name: 'View active missions' }).getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.getByText('This mission could not be found.', { exact: true }).isVisible(), false);
+
+  const slowPage = await browser.newPage();
+  const base = `http://127.0.0.1:${server.address().port}`;
+  let archiveReads = 0;
+  const archiveResponse = Promise.withResolvers();
+  await slowPage.route('**/api/missions?archived=true', async route => {
+    archiveReads++;
+    await archiveResponse.promise;
+    await route.continue();
+  });
+  await slowPage.goto(base + '/#mission-past');
+  try {
+    await slowPage.getByRole('heading', { name: 'Current delivery' }).waitFor({ timeout: 1000 });
+    await slowPage.route('**/api/missions', route => route.abort(), { times: 1 });
+    await slowPage.getByText('Live mission updates are unavailable. Retrying…').waitFor({ timeout: 3000 });
+    current.brief.objective = 'Updated live delivery';
+    await slowPage.getByRole('heading', { name: 'Updated live delivery' }).waitFor({ timeout: 3000 });
+    assert.equal(archiveReads, 1);
+  } finally {
+    archiveResponse.resolve();
+  }
+  await slowPage.locator('#mission-past > details[open]').waitFor();
+
+  const activeOutage = await browser.newPage();
+  await activeOutage.route('**/api/missions', route => route.abort());
+  await activeOutage.goto(base + '/#mission-past');
+  await activeOutage.locator('#mission-past > details[open]').waitFor();
+});
+
+test('archiving a mission refreshes the displayed list during a pending deep-link lookup', async t => {
+  const current = { id: 'current', status: 'delivered', brief: { objective: 'Current delivery' } };
+  const linked = { id: 'past', archived: true, status: 'delivered', brief: { objective: 'Past delivery' } };
+  const server = web({
+    listSummaries: archived => archived ? [linked, ...(current.archived ? [current] : [])] : current.archived ? [] : [current],
+    archive(id) { current.archived = true; return id; },
+    history: id => ({ id, events: [] })
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const release = Promise.withResolvers();
+  await page.route('**/api/missions?archived=true', async route => {
+    await release.promise;
+    await route.continue();
+  }, { times: 1 });
+  try {
+    await page.goto(`http://127.0.0.1:${server.address().port}/#mission-past`);
+    const card = page.locator('#mission-current');
+    await card.locator('summary').first().click();
+    await card.getByRole('button', { name: 'Archive mission' }).click();
+    await page.locator('#mission-past > details[open]').waitFor({ timeout: 3000 });
+    await card.getByText('Archived mission', { exact: true }).waitFor();
+  } finally { release.resolve(); }
+});
+
+test('an older archive response cannot replace a newer visible mission list', async t => {
+  const archived = [{ id: 'previous', archived: true, status: 'delivered', brief: { objective: 'Previous delivery' } }];
+  const server = web({
+    listSummaries: archive => archive ? archived : [],
+    history: id => ({ id, events: [] })
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
+  await page.getByRole('button', { name: 'View archived missions' }).click();
+  await page.getByRole('heading', { name: 'Previous delivery' }).waitFor();
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  const held = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  let reads = 0;
+  await page.route('**/api/missions?archived=true', async route => {
+    if (++reads !== 2) { await route.continue(); return; }
+    const response = await route.fetch();
+    held.resolve();
+    await released.promise;
+    await route.fulfill({ response });
+  });
+  try {
+    await page.evaluate(() => { location.hash = '#mission-missing'; });
+    await Promise.race([held.promise, delay(3000, undefined, { ref: false })
+      .then(() => assert.fail('The archive recheck did not start'))]);
+    archived.push({ id: 'newer', archived: true, status: 'delivered', brief: { objective: 'Newly archived delivery' } });
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    const card = page.locator('#mission-newer');
+    await card.getByRole('heading', { name: 'Newly archived delivery' }).waitFor({ timeout: 3000 });
+    await card.locator('summary').first().click();
+    released.resolve();
+    await page.getByText('This mission could not be found.').waitFor();
+    assert.equal(await card.locator('details').first().evaluate(details => details.open), true);
+  } finally { released.resolve(); }
+});
+
+test('returning to missions refreshes the visible list while the first link read is stalled', async t => {
+  const linked = { id: 'target', status: 'implementation', brief: { objective: 'Linked delivery' } };
+  const newer = { id: 'newer', status: 'delivered', brief: { objective: 'New delivery' } };
+  const active = [];
+  const server = web({ listSummaries: archived => archived ? [] : active, history: id => ({ id, events: [] }) })
+    .listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const held = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  await page.route('**/api/missions', async route => {
+    const response = await route.fetch();
+    held.resolve();
+    await released.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  try {
+    await page.goto(`http://127.0.0.1:${server.address().port}/#mission-target`);
+    await Promise.race([held.promise, delay(3000, undefined, { ref: false })
+      .then(() => assert.fail('The initial mission read did not start'))]);
+    active.push(linked, newer);
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.getByRole('heading', { name: 'New delivery' }).waitFor({ timeout: 3000 });
+    released.resolve();
+    await page.locator('#mission-target > details[open]').waitFor();
+    assert.equal(await page.getByRole('heading', { name: 'New delivery' }).isVisible(), true);
+  } finally { released.resolve(); }
+});
+
+test('a poll already in flight follows a linked mission archived after the link opens', async t => {
+  const mission = { id: 'moving', status: 'delivered', brief: { objective: 'Moving delivery' } };
+  const server = web({
+    listSummaries: archived => (mission.archived === true) === archived ? [mission] : [],
+    history: id => ({ id, events: [] })
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const testTime = new Date('2026-01-01T12:00:00Z');
+  await page.clock.install({ time: testTime });
+  await page.clock.pauseAt(new Date(testTime.getTime() + 1000));
+  const firstSeen = Promise.withResolvers();
+  const pollSeen = Promise.withResolvers();
+  const releaseFirst = Promise.withResolvers();
+  const releasePoll = Promise.withResolvers();
+  let reads = 0;
+  const waitForRead = (read, message) => Promise.race([
+    read.promise, delay(3000, undefined, { ref: false }).then(() => assert.fail(message))
+  ]);
+  await page.route('**/api/missions', async route => {
+    if (++reads === 1) {
+      const response = await route.fetch();
+      firstSeen.resolve();
+      await releaseFirst.promise;
+      return route.fulfill({ response });
+    }
+    if (reads === 2) {
+      pollSeen.resolve();
+      await releasePoll.promise;
+    }
+    return route.continue();
+  });
+  try {
+    await page.goto(`http://127.0.0.1:${server.address().port}/#mission-moving`);
+    await waitForRead(firstSeen, 'The initial link read did not start');
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await waitForRead(pollSeen, 'The overlapping visible poll did not start');
+    releaseFirst.resolve();
+    const details = page.locator('#mission-moving > details[open]');
+    await details.waitFor({ timeout: 3000 });
+    mission.archived = true;
+    releasePoll.resolve();
+    await page.getByRole('button', { name: 'View active missions' }).waitFor({ timeout: 3000 });
+    await details.waitFor({ timeout: 3000 });
+    assert.equal(new URL(page.url()).hash, '#mission-moving');
+  } finally {
+    releaseFirst.resolve();
+    releasePoll.resolve();
+  }
+});
+
+test('an unavailable archive and failed recheck can use the active mission already found', async t => {
+  const active = { id: 'active-delivery', status: 'delivered', brief: { objective: 'Active delivery' } };
+  const archived = { id: 'older', archived: true, status: 'delivered', brief: { objective: 'Older delivery' } };
+  const server = web({ listSummaries: archive => archive ? [archived] : [active], history: id => ({ id, events: [] }) })
+    .listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
+  await page.getByRole('button', { name: 'View archived missions' }).click();
+  await page.getByRole('heading', { name: 'Older delivery' }).waitFor();
+  await page.route('**/api/missions?archived=true', route => route.abort());
+  let activeReads = 0;
+  await page.route('**/api/missions', route => ++activeReads === 1 ? route.continue() : route.abort());
+  await page.evaluate(() => { location.hash = '#mission-active-delivery'; });
+  await page.locator('#mission-active-delivery > details[open]').waitFor({ timeout: 3000 });
+  assert.equal(activeReads, 2);
+  assert.equal(await page.getByText('Looking up this mission…').isVisible(), false);
+});
+
+test('a stale active response cannot reopen a mission just moved to the archive', async t => {
+  const previous = { id: 'previous', status: 'delivered', archived: true, brief: { objective: 'Older delivery' } };
+  const moving = { id: 'moving', status: 'delivered', brief: { objective: 'Moving delivery' } };
+  const server = web({
+    listSummaries: archive => archive ? [previous, ...(moving.archived ? [moving] : [])] : moving.archived ? [] : [moving],
+    history: id => ({ id, events: [] })
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
+  await page.getByRole('button', { name: 'View archived missions' }).click();
+  await page.getByRole('heading', { name: 'Older delivery' }).waitFor();
+  await page.route('**/api/missions', async route => {
+    const response = await route.fetch();
+    moving.archived = true;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await page.evaluate(() => { location.hash = '#mission-moving'; });
+  await page.locator('#mission-moving > details[open]').waitFor();
+  assert.equal(await page.getByRole('button', { name: 'View active missions' }).getAttribute('aria-pressed'), 'true');
+});
+
+test('an open linked mission follows its card when a later refresh finds it was archived', async t => {
+  const mission = { id: 'moving', status: 'delivered', brief: { objective: 'Moving delivery' } };
+  const server = web({
+    listSummaries: archive => (mission.archived === true) === archive ? [mission] : [],
+    history: id => ({ id, events: [] })
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}/#mission-moving`);
+  await page.locator('#mission-moving > details[open]').waitFor();
+  mission.archived = true;
+  await page.getByRole('button', { name: 'View active missions' }).waitFor();
+  await page.locator('#mission-moving > details[open]').waitFor();
+  assert.equal(new URL(page.url()).hash, '#mission-moving');
+  mission.archived = false;
+  const closedPage = await browser.newPage();
+  await closedPage.goto(`http://127.0.0.1:${server.address().port}/#mission-moving`);
+  const details = closedPage.locator('#mission-moving > details');
+  await details.and(closedPage.locator('[open]')).waitFor();
+  await details.locator('summary').first().evaluate(summary => {
+    summary.click();
+    if (summary.parentElement.open) throw new Error('The linked mission did not close');
+    summary.click();
+    if (!summary.parentElement.open) throw new Error('The mission did not reopen manually');
+  });
+  mission.archived = true;
+  await details.waitFor({ state: 'detached' });
+  assert.equal(await closedPage.getByRole('button', { name: 'View archived missions' }).getAttribute('aria-pressed'), 'false');
 });
 
 test('temporary workspace refresh failures keep the transcript, diagnostics and mission cards visible', async t => {
