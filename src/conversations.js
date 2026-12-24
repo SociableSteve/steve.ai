@@ -477,7 +477,9 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
         const references = messages.filter(message => message.role === 'Human').reverse()
           .map(message => repositoryReferences(message.text, repository));
         const latestMessage = messages.at(-1).text;
-        const explicitIssueRequest = /\b(?:work on|implement|address|fix|take on)\s+(?:the\s+)?issue\b/i.test(latestMessage);
+        const explicitIssueRequest = /\b(?:work on|implement|address|fix|take on)\s+(?:the\s+)?issue\b/i.test(latestMessage)
+          || /\b(?:work on|implement|address|fix|take on)\b/i.test(latestMessage)
+            && /https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+\b/i.test(latestMessage);
         const issueUrlOnly = /^(?:https?:\/\/)?github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+\/?(?:[?#].*)?$/i.test(latestMessage.trim());
         if (issueUrlOnly && !references[0]?.issues.length) {
           const urlIssue = /\/issues\/(\d+)/i.exec(latestMessage)?.[1];

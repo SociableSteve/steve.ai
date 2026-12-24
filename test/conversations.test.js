@@ -1052,6 +1052,23 @@ test('an explicit configured-repository issue URL initiates issue-based commissi
   assert.equal(mission.originatingIssue, 123);
 });
 
+test('an issue URL embedded in an explicit work request initiates issue-based commissioning', async t => {
+  let observed;
+  const issue = { number: 126, title: 'Improve filter persistence', body: 'Keep selected filters after reopening.', url: 'https://github.com/example/workspace/issues/126' };
+  const f = await fixture(t, async (_role, instructions, input, { beforeModel }) => {
+    beforeModel(); observed = { instructions, input };
+    return { action: 'commission', text: 'I will implement the requested issue.', issueNumber: 126,
+      brief: { ...brief, constraints: ['Originating issue: #126'] } };
+  }, async remote => { remote.issue = async number => number === 126 ? issue : undefined; });
+  const thread = await f.create();
+  await f.send(thread.id, 'Let’s work on https://github.com/example/workspace/issues/126');
+  const conversation = await until(() => f.detail(thread.id), item => item.status !== 'working');
+  assert.deepEqual(observed.input.issues, [issue]);
+  assert.match(observed.instructions, /explicitly asks.*issue/i);
+  assert.equal(conversation.status, 'ready');
+  assert.equal(f.factory.list()[0].originatingIssue, 126);
+});
+
 test('a resolved but materially incomplete issue requires clarification rather than commissioning', async t => {
   let observed;
   const issue = { number: 124, title: 'Filters', body: 'Improve the filters.' };
