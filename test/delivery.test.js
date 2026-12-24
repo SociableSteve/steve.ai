@@ -36,7 +36,7 @@ async function fixture(t, {
   qaFollowUpModel, maxModelCalls, maxRunMs, maxConcurrentMissions, slowBriefing = false, lostMergeResponse = false,
   loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
   repositoryGuidance, requestedChanges, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false, checkProgressUpdates, needsTargetProtection = false, ciWaitMs = 3000,
-  actionsBillingBlocked = false
+  actionsBillingBlocked = false, advanceDuringPublication = false
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
@@ -54,6 +54,8 @@ async function fixture(t, {
   const qaDirectories = [];
   const qaInputs = [];
   const engineeringInputs = [];
+  const publishedHeads = [];
+  const reviewedHeads = [];
   const data = join(root, 'factory');
   const repository = 'owner/test';
   let mergedCandidate;
@@ -194,6 +196,9 @@ async function fixture(t, {
         if (repair && !input.assurance.passed) {
           return { action: 'engineering', summary: 'Correct the value found by QA.' };
         }
+        if (advanceDuringPublication && input.assurance?.reviewAddressed === false) {
+          return { action: 'engineering', summary: 'Address the review attached to the original PR head.' };
+        }
         return { action: 'ready', summary: 'Pod recommends delivery.' };
       }
       if (role === 'Mission Owner') return { engineering: 'Update the answer', assurance: 'Read the answer from the candidate' };
@@ -325,10 +330,11 @@ async function fixture(t, {
         'new-review-during-acceptance', 'publication-scan-timeout'].includes(requestedChanges) ||
         requestedChanges === 'subset-during-qa' && !input.reviewFeedback?.comments.length ||
         requestedChanges === 'repair-follow-up' && engineeringInputs.length === 3;
+      const reviewEvidence = input.reviewFeedback && (!advanceDuringPublication || engineeringInputs.length > 1) &&
+        (await readFile(join(directory, 'rounding.txt'), 'utf8')).includes('rounding boundary');
       return { passed: answer === (unchanged ? '42' : '43'), findings: `Saw ${answer}`, verification: 'Read answer.txt',
         gaps: (qaPasses?.[qaDirectories.length - 1] ?? !browserGap) ? [] : ['Could not verify form submission in Chromium'],
-        ...(input.reviewFeedback && { reviewAddressed: reviewed &&
-          (await readFile(join(directory, 'rounding.txt'), 'utf8')).includes('rounding boundary') })
+        ...(input.reviewFeedback && { reviewAddressed: reviewed && reviewEvidence })
       };
     },
     remote: {
@@ -358,6 +364,7 @@ async function fixture(t, {
       async refreshReviewFeedback(number, branch, candidate, { timeoutMs } = {}) {
         assert.equal(number, 1);
         assert.deepEqual({ branch, candidate }, publishedCandidate);
+        reviewedHeads.push(candidate);
         if (requestedChanges === 'publication-scan-timeout' && timeoutMs === 20_000 && ++publicationReviewReads === 1) {
           throw Object.assign(new Error('GitHub review read timed out'), { failure: { kind: 'github-review-recheck-timeout' } });
         }
@@ -373,6 +380,8 @@ async function fixture(t, {
           throw Object.assign(new Error('GitHub authentication failed'), { failure: { kind: 'github-git-authentication' } });
         }
         publishedCandidate = { branch, candidate };
+        publishedHeads.push(candidate);
+        if (advanceDuringPublication && publishedHeads.length === 1) await advanceTarget();
         return { number: 1, url: 'https://github.com/owner/test/pull/1', branch };
       },
       async waitForChecks(number, branch, candidate, { signal, deferReview, deferPending, onCheckProgress, addressedReviewRevisions }) {
@@ -484,6 +493,7 @@ async function fixture(t, {
     return target;
   }
   return { factory, calls, actualModels, git, remote, initial, url, restart, restartAfterShutdown, advanceTarget, qaInputs, engineeringInputs,
+    publishedHeads, reviewedHeads,
     getPublicationReviewReads: () => publicationReviewReads,
     approveReview() { reviewDecision = 'APPROVED'; },
     passRepairedChecks() { repairedChecksReady = true; },
@@ -1064,6 +1074,17 @@ test('a required GitHub review parks a mission and automatically resumes it afte
   assert.equal(calls.filter(role => role === 'QA').length, 1);
   assert.equal(calls.filter(role => role === 'Publish').length, 1);
   assert.equal(calls.filter(role => role === 'CI').length, 2);
+});
+
+test('a target advance during initial publication preserves review feedback on the original head', async t => {
+  const f = await fixture(t, { requestedChanges: 'fix', advanceDuringPublication: true });
+  f.passRepairedChecks();
+  const id = await submit(f.url);
+  const waiting = await waitFor(f.factory, id, ['awaiting-review', 'blocked']);
+  assert.equal(waiting.status, 'awaiting-review', JSON.stringify(waiting.events.filter(event => /failed|assessment/i.test(event.message))));
+  assert.equal(f.reviewedHeads[0], f.publishedHeads[0]);
+  assert.ok(f.engineeringInputs.some(({ input }) => input.reviewFeedback?.comments.length));
+  assert.notEqual(waiting.candidate, f.publishedHeads[0]);
 });
 
 test('GitHub changes reach Engineering, then the repaired head passes fresh QA and still waits for review', async t => {

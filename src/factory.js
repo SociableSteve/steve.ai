@@ -1231,6 +1231,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           }
           checkTime();
           if (!await requireCurrentBase()) {
+            mission.pendingReview ??= { candidate: mission.candidate, number: mission.pr.number };
             return await continueWithAssurance('The target advanced during PR publication. Integrate and verify again.');
           }
           delete mission.pendingOperatorRequest;
