@@ -228,21 +228,34 @@ An API policy or unclassified rejection always requires review and is never a re
     async function refreshRemediation() {
       const review = mission.reviewRemediation;
       if (!review) return true;
-      const feedback = await remote.refreshReviewFeedback(mission.pr.number, mission.branch,
-        review.publishedCandidate ?? review.originalCandidate, { signal, metadataOnly: true });
+      const published = review.publishedCandidate ?? review.originalCandidate;
+      const known = review.feedback.revisions;
+      let feedback = await remote.refreshReviewFeedback(mission.pr.number, mission.branch, published, { signal, metadataOnly: true });
       if (!feedback.changed && (feedback.feedbackUnavailable || feedback.metadataIncomplete || !Array.isArray(feedback.revisions))) {
         throw Object.assign(new Error('Could not verify that the GitHub review feedback is still current'), {
           failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
         });
       }
-      if (feedback.changed || digest(feedback.revisions) !== digest(review.feedback.revisions)) {
-        delete mission.reviewRemediation;
-        delete mission.addressedReview;
-        currentReview = undefined;
-        record(mission, 'Runtime', 'Retired superseded review feedback and kept the local work', { candidate: mission.candidate });
-        return false;
+      if (matchesReviewRevisions(known, feedback)) {
+        if (digest(feedback.revisions) === digest(known)) return true;
+        feedback = await remote.refreshReviewFeedback(mission.pr.number, mission.branch, published, { signal });
+        if (matchesReviewRevisions(known, feedback)) {
+          review.feedback = reviewNotes(feedback);
+          if (mission.addressedReview?.candidate === mission.candidate) mission.addressedReview.revisions = feedback.revisions;
+          record(mission, 'Runtime', 'Updated remediation to the remaining active review feedback', { candidate: mission.candidate });
+          return true;
+        }
       }
-      return true;
+      if (!feedback.changed && (feedback.feedbackUnavailable || feedback.metadataIncomplete || !Array.isArray(feedback.revisions))) {
+        throw Object.assign(new Error('Could not verify the remaining GitHub review feedback'), {
+          failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
+        });
+      }
+      delete mission.reviewRemediation;
+      delete mission.addressedReview;
+      currentReview = undefined;
+      record(mission, 'Runtime', 'Retired superseded review feedback and kept the local work', { candidate: mission.candidate });
+      return false;
     }
     function beforeModel() {
       checkTime();
@@ -1063,13 +1076,9 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           try {
             const combinedReview = failure.review && !failure.review.feedbackUnavailable &&
               !matchesReviewRevisions(mission.addressedReview?.revisions ?? [], failure.review);
-            const review = failure.kind === 'github-review-changes' ? reviewNotes(failure) :
+            let review = failure.kind === 'github-review-changes' ? reviewNotes(failure) :
               combinedReview ? reviewNotes(failure.review) : undefined;
-            if (review && (review.metadataIncomplete || review.feedbackOmitted || !review.revisions?.length)) {
-              throw Object.assign(new Error('Could not collect all blocking GitHub review notes before remediation'), {
-                failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
-              });
-            }
+            const incompleteReview = review && (review.metadataIncomplete || review.feedbackOmitted || !review.revisions?.length);
             const investigation = await ask('Mission Owner', `Decide whether and how to recover from this structured failure.
 Use prior findings and completed work. Choose "retry" if repeating the failed operation is justified,
 "engineering" to continue implementation, "assurance" for independent assessment, or "blocked" if no viable path remains.
@@ -1079,6 +1088,8 @@ and surface a blocker when a reviewer decision requires human action or useful f
 Use the current blocker's review notes to decide on remediation. Previous review failures are historical context.
 If supplied review text was excerpted, include reviewContextSufficient as a boolean. Choose blocked when
 the excerpts do not show enough of the requested changes to investigate or resolve them.
+When notes are missing, use the available context for triage. Pursue a separate CI failure only when its
+own evidence justifies that action. Do not treat partial notes as an addressed review.
 Provider policy rejections must be surfaced for review, never retried or routed around.
 Return {action, summary}.
 ${modelGuidance}
@@ -1098,6 +1109,14 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
                 : 'Mission Owner returned an incomplete recovery decision'
             });
             record(mission, 'Mission Owner', 'Investigated execution failure', investigation);
+            if (incompleteReview) {
+              if (failure.kind === 'github-review-changes') {
+                throw Object.assign(new Error('Could not collect all blocking GitHub review notes before remediation'), {
+                  failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
+                });
+              }
+              review = undefined;
+            }
             if (review && !await refreshReview(mission.candidate, review)) {
               return await recheckReview(mission.candidate);
             }

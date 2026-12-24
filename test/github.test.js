@@ -220,6 +220,7 @@ test('the final review read drops resolved threads and tracks comment revisions 
   threads[8].comments.pageInfo = { hasNextPage: true, endCursor: 'thread-page' };
   let bodyReads = 0;
   let editPrior = false;
+  let reopen = false;
   const remote = github({
     repository: 'example/workspace', base: 'main', checks: ['test'], waitMs: 500,
     async execute(_file, args) {
@@ -235,7 +236,7 @@ test('the final review read drops resolved threads and tracks comment revisions 
       bodyReads++;
       return JSON.stringify({ data: {
         repository: { pullRequest },
-        nodes: ids.map(id => id.startsWith('t') ? { id, isResolved: id === 't0' && bodyReads > 1 } :
+        nodes: ids.map(id => id.startsWith('t') ? { id, isResolved: id === 't0' && (reopen ? bodyReads === 1 : bodyReads > 1) } :
           { id, body: 'a'.repeat(1500), ...(id.startsWith('c') && { lastEditedAt: '2026-12-23T12:00:00Z' }) }),
         verified: args.filter(arg => arg.startsWith('verify[]=')).map(arg => arg.slice(9)).map(id => ({
           id, ...(id.startsWith('c') && {
@@ -263,6 +264,10 @@ test('the final review read drops resolved threads and tracks comment revisions 
   assert.ok(metadata.revisions.includes('next-page:2026-12-23T12:00:00Z'));
   assert.equal(metadata.comments, undefined);
   editPrior = true;
+  assert.deepEqual(await remote.refreshReviewFeedback(1, branch, candidate), { changed: true });
+  bodyReads = 0;
+  editPrior = false;
+  reopen = true;
   assert.deepEqual(await remote.refreshReviewFeedback(1, branch, candidate), { changed: true });
 });
 

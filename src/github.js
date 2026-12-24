@@ -195,6 +195,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         for (const id of monitorThreads) {
           const thread = items.get(id);
           if (!thread || thread.isResolved || thread.isOutdated) inactiveThreads.add(id);
+          else if (inactiveThreads.has(id)) return { changed: true };
         }
         for (const item of batch) {
           const node = items.get(item.id);
@@ -364,7 +365,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         // accepting the assurance status for this particular approval.
         if (assuranceKey) {
           rollup = rollup.filter(check => check.name !== assuranceCheck);
-          const run = reviewRecheck
+          const run = reviewRecheck || current.reviewDecision === 'CHANGES_REQUESTED'
             ? await withReviewBudget(number, deadline, signal, reviewSignal => assuranceRun(candidate, assuranceKey, reviewSignal))
             : await assuranceRun(candidate, assuranceKey, signal);
           if (run) rollup.push({ name: assuranceCheck, state: 'SUCCESS', url: run.details_url });
@@ -377,6 +378,10 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         if (current.reviewDecision === 'CHANGES_REQUESTED') {
           try {
             feedback = await withReviewBudget(number, deadline, signal, async reviewSignal => {
+              if (addressedReviewRevisions && !failed.length) {
+                const metadata = await reviewFeedback(number, branch, candidate, reviewSignal, true);
+                if (metadata.changed || matchesReviewRevisions(addressedReviewRevisions, metadata)) return metadata;
+              }
               const feedback = await reviewFeedback(number, branch, candidate, reviewSignal);
               if (feedback.feedbackUnavailable) {
                 const refreshed = await view(number, { signal: reviewSignal });
@@ -394,7 +399,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
             feedback = { feedbackUnavailable: true };
           }
           if (targetAdvanced?.()) throw failure('stale-base-during-ci', 'The target advanced during CI. Integrate and verify again.');
-          if (!failed.length && feedback.changed) {
+          if (feedback.changed) {
             recheckingReview = true;
             if (reviewDrifts++ > 0) await delay(Math.min(pollMs, Math.max(0, deadline - Date.now())), undefined, { signal });
             continue;
