@@ -106,11 +106,11 @@ test('deployment history can recover a success before the deadline across later 
         { id: 15, created_at: '2026-12-24T08:59:00Z' },
         { id: 14, created_at: '2026-12-24T08:58:00Z' }
       ]);
-      if (args[1].endsWith('15/statuses')) return JSON.stringify([
+      if (args[1].includes('15/statuses?')) return JSON.stringify([
         { state: 'success', created_at: '2026-12-24T09:01:00Z' },
         { state: 'queued', created_at: '2026-12-24T08:59:00Z' }
       ]);
-      assert.ok(args[1].endsWith('14/statuses'));
+      assert.ok(args[1].includes('14/statuses?'));
       return JSON.stringify([
         { state: 'inactive', created_at: '2026-12-24T09:02:00Z' },
         { state: 'success', created_at: '2026-12-24T08:58:30Z', environment_url: 'https://staging.example.com' }
@@ -118,6 +118,43 @@ test('deployment history can recover a success before the deadline across later 
     }
   });
   assert.deepEqual(await remote.lookupDeployment(target, { before }), {
+    state: 'success', githubState: 'success', url: 'https://staging.example.com'
+  });
+});
+
+test('a historical deployment lookup pages through both newer attempts and newer statuses', async () => {
+  const before = '2026-12-24T09:00:00Z';
+  const calls = [];
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], deploymentEnvironment: 'staging',
+    async execute(_file, args) {
+      const url = new URL(args[1], 'https://api.github.com/');
+      const page = url.searchParams.get('page');
+      const list = url.pathname.endsWith('/deployments');
+      calls.push([list ? 'deployments' : 'statuses', page]);
+      if (list) return JSON.stringify(page === '1' ?
+        Array.from({ length: 100 }, () => ({ created_at: '2026-12-24T09:01:00Z' })) :
+        [{ id: 2, created_at: '2026-12-24T08:55:00Z' }]);
+      return JSON.stringify(page === '1' ?
+        Array.from({ length: 100 }, () => ({ state: 'success', created_at: '2026-12-24T09:01:00Z' })) :
+        [{ state: 'failure', created_at: '2026-12-24T08:56:00Z' }]);
+    }
+  });
+  assert.equal((await remote.lookupDeployment(target, { before })).state, 'failed');
+  assert.deepEqual(calls, [['deployments', '1'], ['deployments', '2'], ['statuses', '1'], ['statuses', '2']]);
+});
+
+test('a GitHub deployment marked inactive keeps its earlier confirmed outcome', async () => {
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], deploymentEnvironment: 'staging',
+    async execute(_file, args) {
+      if (args[1].includes('deployments?')) return JSON.stringify([{ id: 1 }]);
+      return JSON.stringify([
+        { state: 'inactive' }, { state: 'success', environment_url: 'https://staging.example.com' }
+      ]);
+    }
+  });
+  assert.deepEqual(await remote.lookupDeployment(target), {
     state: 'success', githubState: 'success', url: 'https://staging.example.com'
   });
 });

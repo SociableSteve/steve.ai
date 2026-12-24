@@ -123,19 +123,48 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     return true;
   }
 
-  async function lookupDeployment(mergeCommit, { signal, before } = {}) {
-    const query = new URLSearchParams({ sha: mergeCommit, environment: deploymentEnvironment });
-    const deployments = await read(() => api(`deployments?${query}`, signal), signal);
-    const cutoff = Date.parse(before);
-    const eligible = before ? deployments.filter(deployment => Date.parse(deployment.created_at) <= cutoff) : deployments.slice(0, 1);
-    for (const deployment of eligible) {
-      const statuses = await read(() => api(`deployments/${deployment.id}/statuses`, signal), signal);
-      const status = before ? statuses.find(status => Date.parse(status.created_at) <= cutoff &&
-        ['success', 'failure', 'error'].includes(status.state)) : statuses[0];
-      if (!['success', 'failure', 'error', 'inactive'].includes(status?.state)) continue;
-      const state = status.state === 'inactive' ? 'unconfirmed' : status.state === 'success' ? 'success' : 'failed';
-      return { state, githubState: status.state, url: status.log_url || status.environment_url };
+  async function* deploymentPages(path, params, signal) {
+    const pageSize = 100;
+    for (let page = 1; ; page++) {
+      const query = new URLSearchParams(params);
+      query.set('per_page', String(pageSize));
+      query.set('page', String(page));
+      const entries = await read(() => api(`${path}?${query}`, signal), signal);
+      yield* entries;
+      if (entries.length < pageSize) return;
     }
+  }
+
+  const terminalDeployment = status => ['success', 'failure', 'error'].includes(status?.state);
+  const deploymentOutcome = status => {
+    if (!terminalDeployment(status) && status?.state !== 'inactive') return;
+    const state = status.state === 'inactive' ? 'unconfirmed' : status.state === 'success' ? 'success' : 'failed';
+    return { state, githubState: status.state, url: status.log_url || status.environment_url };
+  };
+  async function findDeploymentStatus(path, before, signal) {
+    const cutoff = Date.parse(before);
+    for await (const status of deploymentPages(path, undefined, signal)) {
+      if (terminalDeployment(status) && (!before || Date.parse(status.created_at) <= cutoff)) return status;
+    }
+  }
+  async function lookupDeployment(mergeCommit, { signal = AbortSignal.timeout(2000), before } = {}) {
+    const query = new URLSearchParams({ sha: mergeCommit, environment: deploymentEnvironment });
+    if (before) {
+      const cutoff = Date.parse(before);
+      for await (const deployment of deploymentPages('deployments', query, signal)) {
+        if (!(Date.parse(deployment.created_at) <= cutoff)) continue;
+        const status = await findDeploymentStatus(`deployments/${deployment.id}/statuses`, before, signal);
+        if (status) return deploymentOutcome(status);
+      }
+      return;
+    }
+    const [deployment] = await read(() => api(`deployments?${query}`, signal), signal);
+    if (!deployment) return;
+    const path = `deployments/${deployment.id}/statuses`;
+    const statuses = await read(() => api(path, signal), signal);
+    const [latest] = statuses;
+    if (latest?.state !== 'inactive') return deploymentOutcome(latest);
+    return deploymentOutcome(statuses.find(terminalDeployment) ?? await findDeploymentStatus(path, undefined, signal) ?? latest);
   }
 
   return {
