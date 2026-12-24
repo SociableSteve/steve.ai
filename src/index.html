@@ -1020,12 +1020,12 @@
       if (lookup.firstPending) return lookup.first;
       return readMissionList(archived).then(result => {
         if (!lookup.isCurrent() || showingArchived !== archived) return;
-        setRefreshStatus(missionRefreshStatus, result ? '' : missionRefreshUnavailable);
-        if (!result) return;
-        renderMissionList(result, archived);
-        if (articles.has(link.id)) {
-          finishMissionLink(link);
-        }
+        if (result) renderMissionList(result, archived);
+        const found = result && articles.has(link.id);
+        const alternate = missionListReads.get(!archived);
+        const unavailable = !result || (!found && alternate && !alternate.result);
+        setRefreshStatus(missionRefreshStatus, unavailable ? missionRefreshUnavailable : '');
+        if (found) finishMissionLink(link);
       });
     }
     const version = ++refreshVersion;

@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createAgents } from '../src/agents.js';
 import { createFactory } from '../src/factory.js';
@@ -461,7 +462,8 @@ test('an older archive response cannot replace a newer visible mission list', as
   });
   try {
     await page.evaluate(() => { location.hash = '#mission-missing'; });
-    await held.promise;
+    await Promise.race([held.promise, delay(3000, undefined, { ref: false })
+      .then(() => assert.fail('The archive recheck did not start'))]);
     archived.push({ id: 'newer', archived: true, status: 'delivered', brief: { objective: 'Newly archived delivery' } });
     const card = page.locator('#mission-newer');
     await card.getByRole('heading', { name: 'Newly archived delivery' }).waitFor({ timeout: 3000 });
