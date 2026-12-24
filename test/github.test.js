@@ -69,6 +69,157 @@ test('a temporary GitHub read failure retries without restarting the CI wait or 
   assert.ok(calls.every(([, command, action]) => command === 'pr' && action === 'view'));
 });
 
+test('deployment observation reads only the configured environment and exact merge commit', async () => {
+  let state = 'in_progress';
+  const calls = [];
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], deploymentEnvironment: 'staging',
+    async execute(file, args) {
+      assert.equal(file, 'gh');
+      assert.equal(args[0], 'api');
+      calls.push(args[1]);
+      if (args[1].includes('deployments?')) return JSON.stringify([{ id: 14 }]);
+      return JSON.stringify([{ state, environment_url: 'https://staging.example.com' }]);
+    }
+  });
+  assert.equal(remote.deploymentEnvironment, 'staging');
+  assert.equal(await remote.lookupDeployment(target), undefined);
+  state = 'success';
+  assert.deepEqual(await remote.lookupDeployment(target), {
+    state: 'success', githubState: 'success', url: 'https://staging.example.com'
+  });
+  assert.deepEqual(calls, [
+    `repos/example/workspace/deployments?sha=${target}&environment=staging`,
+    'repos/example/workspace/deployments/14/statuses',
+    `repos/example/workspace/deployments?sha=${target}&environment=staging`,
+    'repos/example/workspace/deployments/14/statuses'
+  ]);
+});
+
+test('deployment history can recover a success before the deadline across later attempts', async () => {
+  const before = '2026-12-24T09:00:00Z';
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], deploymentEnvironment: 'staging',
+    async execute(_file, args) {
+      if (args[1].includes('deployments?')) return JSON.stringify([
+        { id: 16, created_at: '2026-12-24T09:01:00Z' },
+        { id: 15, created_at: '2026-12-24T08:59:00Z' },
+        { id: 14, created_at: '2026-12-24T08:58:00Z' }
+      ]);
+      if (args[1].includes('15/statuses?')) return JSON.stringify([
+        { state: 'success', created_at: '2026-12-24T09:01:00Z' },
+        { state: 'queued', created_at: '2026-12-24T08:59:00Z' }
+      ]);
+      assert.ok(args[1].includes('14/statuses?'));
+      return JSON.stringify([
+        { state: 'inactive', created_at: '2026-12-24T09:02:00Z' },
+        { state: 'success', created_at: '2026-12-24T08:58:30Z', environment_url: 'https://staging.example.com' }
+      ]);
+    }
+  });
+  assert.deepEqual(await remote.lookupDeployment(target, { before }), {
+    state: 'success', githubState: 'success', url: 'https://staging.example.com'
+  });
+});
+
+test('a historical deployment lookup pages through both newer attempts and newer statuses', async () => {
+  const before = '2026-12-24T09:00:00Z';
+  const calls = [];
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], deploymentEnvironment: 'staging',
+    async execute(_file, args) {
+      const url = new URL(args[1], 'https://api.github.com/');
+      const page = url.searchParams.get('page');
+      const list = url.pathname.endsWith('/deployments');
+      calls.push([list ? 'deployments' : 'statuses', page]);
+      if (list) return JSON.stringify(page === '1' ?
+        Array.from({ length: 100 }, () => ({ created_at: '2026-12-24T09:01:00Z' })) :
+        [{ id: 2, created_at: '2026-12-24T08:55:00Z' }]);
+      return JSON.stringify(page === '1' ?
+        Array.from({ length: 100 }, () => ({ state: 'success', created_at: '2026-12-24T09:01:00Z' })) :
+        [{ state: 'failure', created_at: '2026-12-24T08:56:00Z' }]);
+    }
+  });
+  assert.equal((await remote.lookupDeployment(target, { before })).state, 'failed');
+  assert.deepEqual(calls, [['deployments', '1'], ['deployments', '2'], ['statuses', '1'], ['statuses', '2']]);
+});
+
+test('a GitHub deployment marked inactive keeps its earlier confirmed outcome', async () => {
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], deploymentEnvironment: 'staging',
+    async execute(_file, args) {
+      if (args[1].includes('deployments?')) return JSON.stringify([{ id: 1 }]);
+      return JSON.stringify([
+        { state: 'inactive' }, { state: 'success', environment_url: 'https://staging.example.com' }
+      ]);
+    }
+  });
+  assert.deepEqual(await remote.lookupDeployment(target), {
+    state: 'success', githubState: 'success', url: 'https://staging.example.com'
+  });
+});
+
+test('GitHub billing blocks a required hosted job only when it never started', async () => {
+  const jobId = 42;
+  const detailsUrl = `https://github.com/example/workspace/actions/runs/120/job/${jobId}`;
+  const message = 'The job was not started because recent account payments have failed or your spending limit needs to be increased.';
+  for (const { started, earlier } of [{ started: false }, { started: true }, { started: false, earlier: true }]) {
+    const remote = github({
+      repository: 'example/workspace', base: 'main', checks: ['test'],
+      async execute(_file, args) {
+        if (args[0] === 'pr') return JSON.stringify({
+          ...checked, statusCheckRollup: [
+            ...Array.from({ length: earlier ? 4 : 0 }, (_, i) => ({ name: `optional-${i}`, conclusion: 'FAILURE' })),
+            { name: 'test', conclusion: 'FAILURE', detailsUrl }
+          ]
+        });
+        if (args[1].includes('/annotations')) {
+          return JSON.stringify([{ path: '.github', annotation_level: 'failure', message }]);
+        }
+        assert.equal(args[1], `repos/example/workspace/actions/jobs/${jobId}`);
+        return JSON.stringify({ id: jobId, status: 'completed', conclusion: 'failure', steps: started ? [{ name: 'Build' }] : [] });
+      }
+    });
+    await assert.rejects(remote.waitForChecks(1, branch, candidate), error => {
+      assert.equal(error.failure.kind, started ? 'github-ci-failed' : 'github-actions-billing');
+      assert.equal(error.failure.checks[0].annotations[0].message, message);
+      assert.equal(error.failure.checks[0].url, detailsUrl);
+      return true;
+    });
+  }
+});
+
+test('an assurance key preserves billing evidence without accepting an unkeyed check', async () => {
+  const name = 'factory/independent-assurance';
+  const assuranceKey = 'c'.repeat(64);
+  const detailsUrl = 'https://github.com/example/workspace/actions/runs/120/job/42';
+  let billableFailure = true;
+  let matching = false;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: [name], assuranceWorkflow: 'factory-assurance.yml',
+    async execute(_file, args) {
+      if (args[0] === 'pr') return JSON.stringify({ ...checked, statusCheckRollup: [{ name, conclusion: 'FAILURE', detailsUrl }] });
+      if (args[1].includes('/annotations')) return JSON.stringify(billableFailure ? [{
+        path: '.github', annotation_level: 'failure',
+        message: 'The job was not started because recent account payments have failed or your spending limit needs to be increased.'
+      }] : []);
+      if (args[1].endsWith('/actions/jobs/42')) return JSON.stringify({ id: 42, status: 'completed', conclusion: 'failure', steps: [] });
+      assert.ok(args[1].includes('/check-runs'));
+      return JSON.stringify({ check_runs: matching ? [{
+        external_id: assuranceKey, name, app: { slug: 'github-actions' }, conclusion: 'success'
+      }] : [] });
+    }
+  });
+  const options = { assuranceKey, deferPending: true };
+  await assert.rejects(remote.waitForChecks(1, branch, candidate, options), error =>
+    error.failure.kind === 'github-actions-billing' && error.failure.checks[0].url === detailsUrl);
+  billableFailure = false;
+  await assert.rejects(remote.waitForChecks(1, branch, candidate, options), error => error.failure.kind === 'github-ci-pending');
+  billableFailure = true;
+  matching = true;
+  assert.equal((await remote.waitForChecks(1, branch, candidate, options))[0].state, 'SUCCESS');
+});
+
 test('the CI wait reports missing and active check names until they succeed', async () => {
   const progress = [];
   let polls = 0;
@@ -217,6 +368,33 @@ test('a factory with a durable review monitor can release CI immediately while a
   assert.equal(reads, 1);
 });
 
+test('an unavailable status read defers CI without turning a transport error into a failed check', async () => {
+  for (const [message, expectedReads] of [
+    ['HTTP 502: Bad Gateway', 3],
+    ['Get "https://api.github.com/graphql": unexpected EOF', 3],
+    ['Client.Timeout exceeded while awaiting headers', 3],
+    ['connect: network is unreachable', 3],
+    ['HTTP 429: Too Many Requests', 1],
+    ['You have exceeded a secondary rate limit (HTTP 403)', 1],
+    ['GraphQL: API rate limit exceeded for user ID 1234.', 1],
+    ['Resource not accessible by integration (HTTP 403)', 1]
+  ]) {
+    let reads = 0;
+    const remote = github({
+      repository: 'example/workspace', base: 'main', checks: ['test'], pollMs: 1, waitMs: 500,
+      async execute() { reads++; throw new Error(message); }
+    });
+    await assert.rejects(remote.waitForChecks(1, branch, candidate, { deferPending: true }), error => {
+      if (message.startsWith('Resource not accessible')) return error.failure === undefined && error.message === message;
+      assert.equal(error.failure.kind, 'github-ci-unavailable');
+      assert.equal(error.failure.reason, message);
+      assert.ok(Date.parse(error.failure.until) > Date.now());
+      return true;
+    });
+    assert.equal(reads, expectedReads);
+  }
+});
+
 test('failed checks report the exact check that requires investigation', async () => {
   const broken = { name: 'browser', conclusion: 'FAILURE', detailsUrl: 'https://github.com/example/workspace/actions/runs/1' };
   const remote = github({
@@ -356,6 +534,42 @@ test('the configured assurance workflow dispatches against a matching PR and reu
   assert.equal(calls.filter(args => args[0] === 'workflow').length, 1);
   await assert.rejects(remote.publishAssurance({ ...proof, candidate: target }), error => error.failure.kind === 'github-pr-changed');
   assert.equal(calls.filter(args => args[0] === 'workflow').length, 1);
+});
+
+test('assurance preflight and monitoring classify temporary and permanent read errors without dispatching', async () => {
+  const key = 'c'.repeat(64);
+  const proof = { number: 1, branch, candidate, baseCommit: target, key, summary: 'Verified candidate' };
+  for (const [message, expectedReads, deferrable] of [
+    ['HTTP 502: Bad Gateway', 3, true],
+    ['HTTP 429: Too Many Requests', 1, true],
+    ['GraphQL: API rate limit exceeded for user ID 1234.', 1, true],
+    ['Resource not accessible by integration (HTTP 403)', 1, false]
+  ]) {
+    for (const failedRead of ['pr', 'api']) {
+      const original = new Error(message);
+      let reads = 0;
+      const remote = github({
+        repository: 'example/workspace', base: 'main', checks: ['test'],
+        assuranceWorkflow: 'factory-assurance.yml', pollMs: 1, waitMs: 500,
+        async execute(_file, args) {
+          assert.ok(['pr', 'api'].includes(args[0]), 'A failed preflight must never dispatch the workflow');
+          if (args[0] === failedRead) {
+            reads++;
+            throw original;
+          }
+          return JSON.stringify(checked);
+        }
+      });
+      const matches = error => deferrable ? error.failure?.kind === 'github-ci-unavailable' &&
+        error.failure.reason === message && Date.parse(error.failure.until) > Date.now() : error === original;
+      await assert.rejects(remote.publishAssurance(proof, { deferPending: true }), matches);
+      assert.equal(reads, expectedReads);
+      if (failedRead === 'api') {
+        await assert.rejects(remote.checkAssuranceStatus(candidate, key), matches);
+        assert.equal(reads, expectedReads * 2);
+      }
+    }
+  }
 });
 
 test('an observed target advance ends the CI wait so a candidate can be reconciled', async () => {
