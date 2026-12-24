@@ -63,25 +63,31 @@ test('a rejected model request records actionable details without the API key', 
 });
 
 test('interrupted Product Owner shell work remains visible in the execution record', async t => {
-  const controller = new AbortController();
-  const events = [];
-  const started = [];
   t.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: {
     tool_calls: [{ id: 'inspect', function: { name: 'shell', arguments: '{"command":"cat README.md"}' } }]
   } }] }));
-  const agent = createAgents({
-    apiKey: 'test-key',
-    async executeShell() { controller.abort(new Error('Inspection timed out')); return ''; }
-  });
-  await assert.rejects(agent('Product Owner', 'Inspect the repository.', {}, {
-    directory: '/unused', signal: controller.signal, record: (message, evidence) => events.push({ message, evidence }),
-    toolStarted: evidence => started.push(evidence)
-  }), /Inspection timed out/);
-  assert.deepEqual(started, [{ command: 'cat README.md', turn: 1, toolCallId: 'inspect' }]);
-  assert.ok(!events.some(event => event.message === 'Shell command started'));
-  assert.ok(!events.some(event => event.message === 'Shell command'));
-  assert.deepEqual(events.find(event => event.message === 'Shell command interrupted')?.evidence,
-    { command: 'cat README.md', kind: 'cancelled', turn: 1, toolCallId: 'inspect' });
+  for (const unavailable of [false, true]) {
+    const controller = new AbortController();
+    const events = [];
+    const started = [];
+    const original = new Error('Inspection timed out');
+    const agent = createAgents({
+      apiKey: 'test-key',
+      async executeShell() { controller.abort(original); return ''; }
+    });
+    await assert.rejects(agent('Product Owner', 'Inspect the repository.', {}, {
+      directory: '/unused', signal: controller.signal,
+      record(message, evidence) {
+        events.push({ message, evidence });
+        if (unavailable && message === 'Shell command interrupted') throw new Error('Storage unavailable');
+      },
+      toolStarted: evidence => started.push(evidence)
+    }), error => error === original);
+    assert.deepEqual(started, [{ command: 'cat README.md', turn: 1, toolCallId: 'inspect' }]);
+    assert.ok(!events.some(event => ['Shell command started', 'Shell command'].includes(event.message)));
+    assert.deepEqual(events.find(event => event.message === 'Shell command interrupted')?.evidence,
+      { command: 'cat README.md', kind: 'cancelled', turn: 1, toolCallId: 'inspect' });
+  }
 });
 
 test('an opted-in request start records the model, turn and client identifier before fetch', async t => {
