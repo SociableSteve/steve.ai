@@ -69,6 +69,33 @@ test('a temporary GitHub read failure retries without restarting the CI wait or 
   assert.ok(calls.every(([, command, action]) => command === 'pr' && action === 'view'));
 });
 
+test('deployment observation reads only the configured environment and exact merge commit', async () => {
+  let state = 'in_progress';
+  const calls = [];
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], deploymentEnvironment: 'staging',
+    async execute(file, args) {
+      assert.equal(file, 'gh');
+      assert.equal(args[0], 'api');
+      calls.push(args[1]);
+      if (args[1].includes('deployments?')) return JSON.stringify([{ id: 14 }]);
+      return JSON.stringify([{ state, environment_url: 'https://staging.example.com' }]);
+    }
+  });
+  assert.equal(remote.deploymentEnvironment, 'staging');
+  assert.equal(await remote.lookupDeployment(target), undefined);
+  state = 'success';
+  assert.deepEqual(await remote.lookupDeployment(target), {
+    state: 'success', githubState: 'success', url: 'https://staging.example.com'
+  });
+  assert.deepEqual(calls, [
+    `repos/example/workspace/deployments?sha=${target}&environment=staging`,
+    'repos/example/workspace/deployments/14/statuses',
+    `repos/example/workspace/deployments?sha=${target}&environment=staging`,
+    'repos/example/workspace/deployments/14/statuses'
+  ]);
+});
+
 test('the CI wait reports missing and active check names until they succeed', async () => {
   const progress = [];
   let polls = 0;

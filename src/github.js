@@ -87,9 +87,20 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     return true;
   }
 
+  async function lookupDeployment(mergeCommit, { signal } = {}) {
+    const query = new URLSearchParams({ sha: mergeCommit, environment: deploymentEnvironment });
+    const deployments = await read(() => api(`deployments?${query}`, signal), signal);
+    if (!deployments.length) return;
+    const [status] = await read(() => api(`deployments/${deployments[0].id}/statuses`, signal), signal);
+    if (!['success', 'failure', 'error', 'inactive'].includes(status?.state)) return;
+    const state = status.state === 'inactive' ? 'unconfirmed' : status.state === 'success' ? 'success' : 'failed';
+    return { state, githubState: status.state, url: status.log_url || status.environment_url };
+  }
+
   return {
     remote: `https://github.com/${repository}.git`,
     ...(assuranceWorkflow && { publishAssurance }),
+    ...(deploymentEnvironment && { lookupDeployment, deploymentEnvironment, deploymentWaitMs: waitMs }),
     lookup: view,
     async issue(number, { signal } = {}) {
       if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid issue number');
@@ -268,17 +279,10 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     },
     async deployment(mergeCommit, { signal } = {}) {
       if (!deploymentEnvironment) return { state: 'not-configured' };
-      const query = new URLSearchParams({ sha: mergeCommit, environment: deploymentEnvironment });
       const deadline = Date.now() + waitMs;
       do {
-        const deployments = await read(() => api(`deployments?${query}`, signal), signal);
-        if (deployments.length) {
-          const [status] = await read(() => api(`deployments/${deployments[0].id}/statuses`, signal), signal);
-          if (['success', 'failure', 'error', 'inactive'].includes(status?.state)) {
-            const result = status.state === 'inactive' ? 'unconfirmed' : status.state === 'success' ? 'success' : 'failed';
-            return { state: result, githubState: status.state, url: status.log_url || status.environment_url };
-          }
-        }
+        const result = await lookupDeployment(mergeCommit, { signal });
+        if (result) return result;
         await delay(Math.min(pollMs, Math.max(0, deadline - Date.now())), undefined, { signal });
       } while (Date.now() < deadline);
       return { state: 'unconfirmed' };

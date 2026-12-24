@@ -35,7 +35,8 @@ async function fixture(t, {
   recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [],
   qaFollowUpModel, maxModelCalls, maxRunMs, maxConcurrentMissions, slowBriefing = false, lostMergeResponse = false,
   loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
-  repositoryGuidance, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false, checkProgressUpdates, needsTargetProtection = false, ciWaitMs = 3000
+  repositoryGuidance, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false,
+  checkProgressUpdates, needsTargetProtection = false, ciWaitMs = 3000, observeDeployment = false, deploymentWaitMs = 3000
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
@@ -65,6 +66,8 @@ async function fixture(t, {
   let checksReleased = false;
   let lostLookup = false;
   let checkLookupUnavailable = false;
+  let deploymentResult;
+  let deploymentEnvironment = 'staging';
   let target = initial;
   const options = {
     data, repository, base: 'main', maxModelCalls, maxRunMs, maxConcurrentMissions, escalationModels, reviewPollMs: 50,
@@ -88,7 +91,7 @@ async function fixture(t, {
       }
       if (role === 'Product Owner' && input.commit) {
         assert.equal(readOnly, true);
-        assert.equal(await git(directory, 'rev-parse', 'HEAD'), initial);
+        assert.equal(await git(directory, 'rev-parse', 'HEAD'), await git(remote, 'rev-parse', 'main'));
         assert.equal(await git(directory, 'remote'), '');
         const answer = (await readFile(join(directory, 'answer.txt'), 'utf8')).trim();
         return { answer: `The repository contains answer.txt with the value ${answer}.` };
@@ -337,7 +340,15 @@ async function fixture(t, {
         }
         return candidate;
       },
-      async deployment() { return { state: 'not-configured' }; }
+      async deployment() { return { state: 'not-configured' }; },
+      get deploymentEnvironment() { return observeDeployment ? deploymentEnvironment : undefined; },
+      ...(observeDeployment && {
+        deploymentWaitMs,
+        async lookupDeployment(commit) {
+          assert.equal(commit, await git(remote, 'rev-parse', 'main'));
+          return deploymentResult;
+        }
+      })
     }
   };
   let factory = createFactory(options);
@@ -379,6 +390,8 @@ async function fixture(t, {
     protectTarget() { targetProtected = true; },
     passChecks() { checksReleased = true; },
     setCheckLookupUnavailable(unavailable) { checkLookupUnavailable = unavailable; },
+    confirmDeployment() { deploymentResult = { state: 'success', githubState: 'success' }; },
+    changeDeploymentEnvironment() { deploymentEnvironment = 'production'; },
     failReviewChecks() { failingReviewChecks = true; } };
 }
 
@@ -409,6 +422,37 @@ test('web request progresses through independent assurance, CI, and merge', asyn
   assert.equal(mission.assurance.briefId, mission.briefId);
   assert.equal(await git(remote, 'rev-parse', 'main'), mission.mergeCommit);
   assert.equal(mission.deployment.state, 'not-configured');
+});
+
+test('a pending deployment releases its delivery slot and observes the same merge after restart', async t => {
+  const f = await fixture(t, { observeDeployment: true, maxConcurrentMissions: 1 });
+  const id = await submit(f.url);
+  const merged = await waitFor(f.factory, id, ['delivered']);
+  assert.equal(merged.deployment.state, 'pending');
+  assert.equal(merged.deployment.environment, 'staging');
+  const question = await submit(f.url, 'What does this repo do?');
+  await waitFor(f.factory, question, ['answered']);
+  const reopened = await f.restartAfterShutdown();
+  assert.equal(reopened.detail(id).deployment.state, 'pending');
+  f.confirmDeployment();
+  const delivered = await waitFor(reopened, id, ['delivered'], mission => mission.deployment.state === 'success');
+  assert.equal(delivered.mergeCommit, merged.mergeCommit);
+  assert.equal(f.calls.filter(role => role === 'Merge').length, 1);
+  assert.equal(f.calls.filter(role => role === 'Engineering').length, 1);
+});
+
+test('a deployment wait expires or ends when the configured environment changes', async t => {
+  for (const environmentChanges of [false, true]) {
+    const f = await fixture(t, { observeDeployment: true, deploymentWaitMs: environmentChanges ? 3000 : 120 });
+    const id = await submit(f.url);
+    const merged = await waitFor(f.factory, id, ['delivered']);
+    assert.equal(merged.deployment.state, 'pending');
+    if (environmentChanges) f.changeDeploymentEnvironment();
+    const finished = await waitFor(f.factory, id, ['delivered'], mission => mission.deployment.state === 'unconfirmed');
+    assert.equal(finished.mergeCommit, merged.mergeCommit);
+    assert.equal(finished.deployment.environment, 'staging');
+    assert.match(finished.deployment.reason, environmentChanges ? /environment changed/ : /within the configured wait/);
+  }
 });
 
 test('a QA finding prevents publication even when the Mission Owner recommends delivery', async (t) => {

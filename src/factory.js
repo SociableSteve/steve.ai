@@ -368,6 +368,15 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
       }
       async function finishDelivery() {
         phase(mission, 'deployment', 'Runtime', 'GitHub confirmed merge', { commit: mission.mergeCommit });
+        if (remote.lookupDeployment) {
+          mission.deployment = {
+            state: 'pending', environment: remote.deploymentEnvironment,
+            until: new Date(Date.now() + (remote.deploymentWaitMs ?? maxRunMs)).toISOString()
+          };
+          phase(mission, 'delivered', 'Runtime', 'Waiting for GitHub deployment', { commit: mission.mergeCommit, ...mission.deployment });
+          scheduleGitHubPoll();
+          return;
+        }
         try {
           mission.deployment = await remote.deployment(mission.mergeCommit, { signal });
         } catch (error) {
@@ -926,13 +935,13 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             mission.checkWait = { candidate: mission.candidate, number: mission.pr.number, assuranceKey, until,
               budget: { remainingMs, modelCalls: resources.modelCalls, failedAssessments: [...resources.failedAssessments] } };
             phase(mission, 'awaiting-checks', 'Runtime', 'Waiting for GitHub checks', { url: mission.pr.url, until });
-            scheduleReviewPoll();
+            scheduleGitHubPoll();
             return;
           }
           if (error.failure?.kind === 'github-review-required' && remote.lookup) {
             mission.reviewWait = { candidate: mission.candidate, number: mission.pr.number, assuranceKey };
             phase(mission, 'awaiting-review', 'Runtime', 'Waiting for a required GitHub review', { url: mission.pr.url });
-            scheduleReviewPoll();
+            scheduleGitHubPoll();
             return;
           }
           throw error;
@@ -1059,9 +1068,9 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
   const active = new Map();
   const activeMissions = new Map();
   const runners = new Map();
-  let reviewTimer;
-  let reviewTask;
-  let reviewObserver;
+  let githubPollTimer;
+  let githubPollTask;
+  let githubPollController;
   function pendingReviews() {
     return store.pendingGitHubWaits().filter(mission => (mission.reviewWait ?? mission.checkWait) &&
       mission.target?.repository === repository && mission.target?.base === base);
@@ -1167,20 +1176,78 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       }
     }
   }
-  function scheduleReviewPoll() {
-    if (closing || !remote.lookup || reviewTimer || reviewTask || !pendingReviews().length) return;
-    reviewTimer = setTimeout(() => {
-      reviewTimer = undefined;
-      reviewObserver = new AbortController();
-      reviewTask = reconcileReviews(reviewObserver.signal).catch(error => {
-        console.error(`Could not reconcile GitHub reviews: ${error.message}`);
+  function pendingDeployments() {
+    return store.pendingDeployments().filter(mission => mission.mergeCommit);
+  }
+  async function reconcileDeployment(snapshot, signal) {
+    const deadline = Date.parse(snapshot.deployment.until);
+    let outcome;
+    let lookupError;
+    if (snapshot.target?.repository !== repository || snapshot.target?.base !== base) {
+      outcome = { state: 'unconfirmed', reason: 'The configured GitHub target changed.' };
+    } else if (!remote.lookupDeployment || snapshot.deployment.environment !== remote.deploymentEnvironment) {
+      outcome = { state: 'unconfirmed', reason: 'The configured GitHub deployment environment changed.' };
+    } else if (deadline > Date.now()) {
+      try {
+        outcome = await remote.lookupDeployment(snapshot.mergeCommit, {
+          signal: AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, Math.min(10_000, deadline - Date.now())))])
+        });
+      } catch (error) {
+        lookupError = error;
+      }
+    }
+    if (signal.aborted) return;
+    const mission = read(snapshot.id);
+    const waiting = mission?.deployment;
+    if (mission?.mergeCommit !== snapshot.mergeCommit || waiting?.state !== 'pending' ||
+        waiting.until !== snapshot.deployment.until) return;
+    if (!outcome && !(deadline > Date.now())) {
+      outcome = { state: 'unconfirmed', reason: 'GitHub did not confirm deployment within the configured wait.' };
+    }
+    if (outcome) {
+      mission.deployment = { ...outcome, environment: waiting.environment };
+      record(mission, 'Runtime', 'Recorded GitHub deployment outcome', mission.deployment);
+    } else if (lookupError && !waiting.lookupUnavailable) {
+      waiting.lookupUnavailable = true;
+      record(mission, 'Runtime', 'GitHub deployment status unavailable', { reason: lookupError.message });
+    } else if (!lookupError && waiting.lookupUnavailable) {
+      delete waiting.lookupUnavailable;
+      record(mission, 'Runtime', 'Waiting for GitHub deployment', { commit: mission.mergeCommit, ...waiting });
+    }
+  }
+  async function reconcileDeployments(signal) {
+    const snapshots = pendingDeployments();
+    for (let index = 0; index < snapshots.length && !signal.aborted; index += 3) {
+      const results = await Promise.allSettled(snapshots.slice(index, index + 3).map(mission => reconcileDeployment(mission, signal)));
+      for (const result of results) {
+        if (!signal.aborted && result.status === 'rejected') {
+          console.error(`Could not reconcile a GitHub deployment: ${result.reason.message}`);
+        }
+      }
+    }
+  }
+  function scheduleGitHubPoll() {
+    if (closing || githubPollTimer || githubPollTask ||
+        !(remote.lookup && pendingReviews().length || pendingDeployments().length)) return;
+    githubPollTimer = setTimeout(() => {
+      githubPollTimer = undefined;
+      githubPollController = new AbortController();
+      const { signal } = githubPollController;
+      githubPollTask = Promise.allSettled([
+        remote.lookup && reconcileReviews(signal), reconcileDeployments(signal)
+      ]).then(results => {
+        for (const result of results) {
+          if (!signal.aborted && result.status === 'rejected') {
+            console.error(`Could not reconcile GitHub status: ${result.reason.message}`);
+          }
+        }
       }).finally(() => {
-        reviewObserver = undefined;
-        reviewTask = undefined;
-        scheduleReviewPoll();
+        githubPollController = undefined;
+        githubPollTask = undefined;
+        scheduleGitHubPoll();
       });
     }, reviewPollMs);
-    reviewTimer.unref();
+    githubPollTimer.unref();
   }
   const waitingMissions = new Map();
   let queueTimer;
@@ -1507,18 +1574,18 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     const queuedOrder = mission => mission.queueOrder ?? (Date.parse(mission.createdAt) || 0);
     for (const mission of queuedAtStartup.sort((left, right) => queuedOrder(left) - queuedOrder(right))) start(mission);
   });
-  scheduleReviewPoll();
+  scheduleGitHubPoll();
   let shutdownTask;
   function shutdown() {
     if (shutdownTask) return shutdownTask;
     closing = true;
     const conversationsStopped = conversation.close();
     stopTargetPoll();
-    clearTimeout(reviewTimer);
+    clearTimeout(githubPollTimer);
     clearTimeout(queueTimer);
-    reviewObserver?.abort(stopping);
+    githubPollController?.abort(stopping);
     for (const controller of active.values()) controller.abort(stopping);
-    shutdownTask = Promise.allSettled([conversationsStopped, reviewTask, ...runners.values()]).then(() => store.close());
+    shutdownTask = Promise.allSettled([conversationsStopped, githubPollTask, ...runners.values()]).then(() => store.close());
     return shutdownTask;
   }
   return { list, listVisible, listSummaries, detail, history: store.history, archive, submit, resume, cancel, conversation,
