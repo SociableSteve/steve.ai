@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join, parse as parsePath, resolve } from 'node:path';
 import { accumulateAgentTotals, accumulateModelTotals, estimateModelCost, modelPrices } from './models.js';
@@ -181,6 +181,9 @@ export function missionStore(data, prices = modelPrices()) {
     try {
       writeFileSync(temporary, JSON.stringify(outcome), { mode: 0o600, flag: 'wx', flush: true });
       renameSync(temporary, path);
+      const directory = openSync(location, 'r');
+      try { fsyncSync(directory); }
+      finally { closeSync(directory); }
     } finally {
       rmSync(temporary, { force: true });
     }

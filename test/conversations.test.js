@@ -415,6 +415,64 @@ test('a journaled reply outcome survives a database read failure through shutdow
   assert.deepEqual(reopened.unresolvedReplies(), []);
 });
 
+test('a provider rejection remains blocked when SQLite cannot save the reply before shutdown', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-refusal-outcome-'));
+  t.after(() => rm(data, { force: true, recursive: true }));
+  const store = missionStore(data);
+  t.mock.method(console, 'error', () => {});
+  let readOnly = false;
+  let calls = 0;
+  const beforeExit = conversations({
+    repository: 'example/workspace', base: 'main', maxRunMs: 1000, listMissions: () => [], canResumeMission: () => false,
+    store: {
+      ...store,
+      saveConversation(thread) {
+        if (readOnly) throw new Error('SQLite is read-only');
+        return store.saveConversation(thread);
+      },
+      appendConversationEvent(...args) {
+        if (readOnly) throw new Error('SQLite is read-only');
+        return store.appendConversationEvent(...args);
+      },
+      appendConversationEvents(...args) {
+        if (readOnly) throw new Error('SQLite is read-only');
+        return store.appendConversationEvents(...args);
+      }
+    },
+    async agent(_role, _instructions, _input, { record }) {
+      calls++;
+      readOnly = true;
+      const failure = { kind: 'provider-policy', requestId: 'recorded-refusal', code: 'invalid_prompt' };
+      try { record('Model request rejected', failure); } catch {}
+      throw Object.assign(new Error('The provider rejected the request'), { failure });
+    }
+  });
+  const thread = beforeExit.create();
+  beforeExit.submit(thread.id, 'Check the configured repository.');
+  await new Promise(resolve => setImmediate(resolve));
+  const pendingLog = beforeExit.log(thread.id);
+  assert.equal(pendingLog.thread.status, 'blocked');
+  assert.deepEqual([...pendingLog.events].map(event => event.message), ['Model request rejected', 'Product Owner reply failed']);
+  await beforeExit.close();
+  assert.equal(store.readConversation(thread.id).status, 'working');
+  assert.equal(store.unresolvedReplies()[0][1].event.evidence.failure.requestId, 'recorded-refusal');
+  store.close();
+
+  const nextStore = missionStore(data);
+  t.after(() => nextStore.close());
+  const reopened = conversations({
+    store: nextStore, repository: 'example/workspace', base: 'main', recoverOnStartup: true,
+    listMissions: () => [], canResumeMission: () => false,
+    async agent() { calls++; throw new Error('A blocked reply cannot be replayed'); }
+  });
+  t.after(() => reopened.close());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.equal(reopened.get(thread.id).error.failure.requestId, 'recorded-refusal');
+  assert.throws(() => reopened.retry(thread.id), /requires review/);
+  assert.deepEqual(nextStore.unresolvedReplies(), []);
+});
+
 test('a Product Owner inspects a linked pull request with a deleted branch, failed checks and reviews', async t => {
   const id = 'linked-mission';
   const branch = 'factory/linked-mission';

@@ -114,7 +114,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   const matchesTarget = thread => !thread.target ||
     (thread.target.repository === repository && thread.target.base === base);
   function read(id) {
-    if (uncertainReplies.has(id) && !resolveReplyCommit(id)) {
+    if (uncertainReplies.has(id) && !resolveReplyCommit(id) && !unsaved.has(id)) {
       throw Object.assign(new Error('The factory is checking whether the previous Product Owner reply was saved.'), { status: 503 });
     }
     const problem = unsaved.get(id);
@@ -203,6 +203,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const conversation = pending.get(id)?.conversation ?? read(id);
     if (!conversation) throw new Error('Conversation not found');
     if (!matchesTarget(conversation)) throw new Error('This conversation belongs to a different repository or base branch');
+    flushReplyEvent(conversation);
     const name = typeof title === 'string' ? title.trim().replace(/\s+/g, ' ').toWellFormed() : '';
     if (!name || name.length > 64) throw new Error('Enter a conversation name of up to 64 characters');
     conversation.title = name;
@@ -459,9 +460,13 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       if (!saveReplyEvent(failed, event)) return false;
     }
     uncertainReplies.delete(id);
+    clearReplyJournal(id);
+    return true;
+  }
+
+  function clearReplyJournal(id) {
     try { store.removeUnresolvedReply?.(id); }
     catch (error) { console.error(`Could not remove resolved conversation outcome ${id}: ${error.message}`); }
-    return true;
   }
 
   function saveReplyEvent(conversation, event) {
@@ -472,10 +477,16 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       delete conversation.deferredReplyEvent;
       delete conversation.deferredTurnEvents;
       unsaved.delete(conversation.id);
+      clearReplyJournal(conversation.id);
       return true;
     } catch (error) {
       conversation.deferredReplyEvent = event;
       reportPersistenceFailure(conversation, error);
+      if (unsaved.has(conversation.id) && event.replyAttemptId) {
+        journalReplyOutcome(conversation.id, {
+          event, status: snapshot.status === 'working' ? 'interrupted' : snapshot.status, deferredTurnEvents
+        });
+      }
       return false;
     }
   }

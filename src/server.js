@@ -126,7 +126,11 @@ export function web(factory, { conversationLogToken, exportDrainMs = 5000, expor
             { signal: controller.signal });
           exports.set(transfer, controller);
           try { await transfer; }
-          finally {
+          catch (error) {
+            if (!controller.signal.aborted && !request.aborted && error.code !== 'ERR_STREAM_PREMATURE_CLOSE') {
+              console.error(`Conversation export ${id} failed: ${error.message}`);
+            }
+          } finally {
             response.off('timeout', stopIdleDownload);
             exports.delete(transfer);
           }
