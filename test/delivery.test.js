@@ -37,7 +37,7 @@ async function fixture(t, {
   loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
   repositoryGuidance, requestedChanges, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false, checkProgressUpdates, needsTargetProtection = false, ciWaitMs = 3000,
   actionsBillingBlocked = false, advanceDuringPublication = false, assurancePreflightOutage = false,
-  reviewDuringPush = false
+  reviewDuringPush = false, observeDeployment = false, deploymentWaitMs = 3000, reviewPollMs = 50
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
@@ -92,9 +92,14 @@ async function fixture(t, {
   let checksReleased = false;
   let lostLookup = false;
   let checkLookupUnavailable = false;
+  const deploymentResults = new Map();
+  const deploymentLookups = new Set();
+  let heldLookup;
+  let holdFirstDeployment = false;
+  let deploymentEnvironment = 'staging';
   let target = initial;
   const options = {
-    data, repository, base: 'main', maxModelCalls, maxRunMs, maxConcurrentMissions, escalationModels, reviewPollMs: 50,
+    data, repository, base: 'main', maxModelCalls, maxRunMs, maxConcurrentMissions, escalationModels, reviewPollMs,
     agent: async (role, instructions, input, { directory, readOnly, record, beforeModel, signal, modelOverride }) => {
       beforeModel();
       calls.push(role);
@@ -115,7 +120,7 @@ async function fixture(t, {
       }
       if (role === 'Product Owner' && input.commit) {
         assert.equal(readOnly, true);
-        assert.equal(await git(directory, 'rev-parse', 'HEAD'), initial);
+        assert.equal(await git(directory, 'rev-parse', 'HEAD'), await git(remote, 'rev-parse', 'main'));
         assert.equal(await git(directory, 'remote'), '');
         const answer = (await readFile(join(directory, 'answer.txt'), 'utf8')).trim();
         return { answer: `The repository contains answer.txt with the value ${answer}.` };
@@ -275,6 +280,7 @@ async function fixture(t, {
         if (!unchanged) {
           const stillDefective = defective && !(repair && input.previousAssurance);
           await writeFile(join(directory, 'answer.txt'), stillDefective ? '0\n' : '43\n');
+          if (observeDeployment) await writeFile(join(directory, 'delivery.txt'), String(engineeringInputs.length));
         }
         return { summary: 'Set the answer', verification: 'Read the new value', gaps: [] };
       }
@@ -308,7 +314,7 @@ async function fixture(t, {
       }
       if (target !== initial) {
         await git(directory, 'merge-base', '--is-ancestor', target, input.candidate);
-        assert.equal(await readFile(join(directory, 'target.txt'), 'utf8'), 'Updated target\n');
+        if (!observeDeployment) assert.equal(await readFile(join(directory, 'target.txt'), 'utf8'), 'Updated target\n');
       }
       const answer = (await readFile(join(directory, 'answer.txt'), 'utf8')).trim();
       if (advanceDuringQa && qaDirectories.length === 1) {
@@ -349,6 +355,12 @@ async function fixture(t, {
         return remote;
       },
       async lookup() {
+        if (heldLookup) {
+          const { entered, release } = heldLookup;
+          heldLookup = undefined;
+          entered.resolve();
+          await release.promise;
+        }
         if (checkLookupUnavailable === 'permanent') throw new Error('Resource not accessible by integration (HTTP 403)');
         if (checkLookupUnavailable) throw Object.assign(new Error('GitHub lookup temporarily unavailable'), { failure: {
           kind: 'github-ci-unavailable'
@@ -494,6 +506,7 @@ async function fixture(t, {
           } });
         }
         await git(remote, 'update-ref', 'refs/heads/main', candidate, target);
+        if (observeDeployment) target = candidate;
         if (lostMergeResponse) {
           const branch = await git(remote, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/factory');
           mergedCandidate = { branch, candidate };
@@ -501,7 +514,16 @@ async function fixture(t, {
         }
         return candidate;
       },
-      async deployment() { return { state: 'not-configured' }; }
+      async deployment() { return { state: 'not-configured' }; },
+      get deploymentEnvironment() { return observeDeployment ? deploymentEnvironment : undefined; },
+      get deploymentWaitMs() { return deploymentWaitMs; },
+      ...(observeDeployment && {
+        async lookupDeployment(commit, { signal } = {}) {
+          deploymentLookups.add(commit);
+          if (holdFirstDeployment && deploymentLookups.size === 1) await delay(10_000, undefined, { signal });
+          return deploymentResults.get(commit);
+        }
+      })
     }
   };
   let factory = createFactory(options);
@@ -537,7 +559,7 @@ async function fixture(t, {
     target = await git(remote, 'rev-parse', 'main');
     return target;
   }
-  return { factory, calls, actualModels, git, remote, initial, url, restart, restartAfterShutdown, advanceTarget, qaInputs, engineeringInputs,
+  return { factory, calls, actualModels, git, remote, initial, url, restart, restartAfterShutdown, advanceTarget, qaInputs, engineeringInputs, deploymentLookups,
     publishedHeads, reviewedHeads,
     getPublicationReviewReads: () => publicationReviewReads,
     approveReview() { reviewDecision = 'APPROVED'; },
@@ -546,6 +568,16 @@ async function fixture(t, {
     protectTarget() { targetProtected = true; },
     passChecks() { checksReleased = true; },
     setCheckLookupUnavailable(unavailable) { checkLookupUnavailable = unavailable; },
+    confirmDeployment(commit, state = 'success') { deploymentResults.set(commit, { state }); },
+    setDeploymentWait(ms) { deploymentWaitMs = ms; },
+    holdFirstDeployment() { holdFirstDeployment = true; },
+    holdNextLookup() {
+      const entered = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      heldLookup = { entered, release };
+      return { entered: entered.promise, release: release.resolve };
+    },
+    changeDeploymentEnvironment() { deploymentEnvironment = 'production'; },
     resolveActionsBilling() { actionsBillingBlocked = false; },
     resolveThread(resolved) { oneThreadResolved = resolved; },
     failReviewChecks() {
@@ -581,6 +613,97 @@ test('web request progresses through independent assurance, CI, and merge', asyn
   assert.equal(mission.assurance.briefId, mission.briefId);
   assert.equal(await git(remote, 'rev-parse', 'main'), mission.mergeCommit);
   assert.equal(mission.deployment.state, 'not-configured');
+});
+
+test('a pending deployment releases its delivery slot and observes the same merge after restart', async t => {
+  const f = await fixture(t, { observeDeployment: true, maxConcurrentMissions: 1 });
+  const id = await submit(f.url);
+  const merged = await waitFor(f.factory, id, ['delivered']);
+  assert.equal(merged.deployment.state, 'pending');
+  assert.equal(merged.deployment.environment, 'staging');
+  const secondId = await submit(f.url);
+  const second = await waitFor(f.factory, secondId, ['delivered']);
+  assert.notEqual(second.mergeCommit, merged.mergeCommit);
+  const reopened = await f.restartAfterShutdown();
+  assert.equal(reopened.detail(id).deployment.state, 'pending');
+  assert.equal(reopened.detail(secondId).deployment.state, 'pending');
+  f.confirmDeployment(merged.mergeCommit);
+  f.confirmDeployment(second.mergeCommit, 'failed');
+  const delivered = await waitFor(reopened, id, ['delivered'], mission => mission.deployment.state === 'success');
+  const failed = await waitFor(reopened, secondId, ['delivered'], mission => mission.deployment.state === 'failed');
+  assert.equal(delivered.mergeCommit, merged.mergeCommit);
+  assert.equal(failed.mergeCommit, second.mergeCommit);
+  assert.equal(f.calls.filter(role => role === 'Merge').length, 2);
+  assert.equal(f.calls.filter(role => role === 'Engineering').length, 2);
+});
+
+test('a deployment is observed even when its wait is shorter than the review poll', async t => {
+  const f = await fixture(t, { observeDeployment: true, deploymentWaitMs: 500, reviewPollMs: 30_000 });
+  const merged = await waitFor(f.factory, await submit(f.url), ['delivered']);
+  f.confirmDeployment(merged.mergeCommit);
+  const reopened = await f.restartAfterShutdown();
+  await waitFor(reopened, merged.id, ['delivered'], mission => mission.deployment.state === 'success');
+});
+
+test('a deployment that completes after the first lookup is observed without a restart', async t => {
+  const f = await fixture(t, { observeDeployment: true, deploymentWaitMs: 1000, reviewPollMs: 30_000 });
+  const merged = await waitFor(f.factory, await submit(f.url), ['delivered'], mission => f.deploymentLookups.has(mission.mergeCommit));
+  assert.equal(merged.deployment.state, 'pending');
+  f.confirmDeployment(merged.mergeCommit);
+  await waitFor(f.factory, merged.id, ['delivered'], mission => mission.deployment.state === 'success');
+});
+
+test('deployment observation proceeds while another delivery is waiting for a GitHub read', async t => {
+  const f = await fixture(t, { observeDeployment: true, deploymentWaitMs: 750, pendingChecks: 'park' });
+  const held = f.holdNextLookup();
+  try {
+    const first = await submit(f.url);
+    await waitFor(f.factory, first, ['awaiting-checks']);
+    await held.entered;
+    f.passChecks();
+    const second = await submit(f.url);
+    const merged = await waitFor(f.factory, second, ['delivered']);
+    f.confirmDeployment(merged.mergeCommit);
+    await waitFor(f.factory, second, ['delivered'], mission => mission.deployment.state === 'success');
+  } finally { held.release(); }
+});
+
+test('a stalled deployment lookup does not consume another deployment deadline', async t => {
+  const f = await fixture(t, { observeDeployment: true, deploymentWaitMs: 3000, reviewPollMs: 30_000 });
+  f.holdFirstDeployment();
+  const first = await submit(f.url);
+  const stalled = await waitFor(f.factory, first, ['delivered'], mission => f.deploymentLookups.has(mission.mergeCommit));
+  f.setDeploymentWait(500);
+  const second = await submit(f.url);
+  const merged = await waitFor(f.factory, second, ['delivered']);
+  assert.ok(Date.parse(merged.deployment.until) < Date.parse(stalled.deployment.until));
+  f.confirmDeployment(merged.mergeCommit);
+  await waitFor(f.factory, second, ['delivered'], mission => mission.deployment.state === 'success');
+  assert.equal(f.factory.detail(first).deployment.state, 'pending');
+});
+
+test('startup after the wait recovers a deployment that succeeded within the deadline', async t => {
+  const f = await fixture(t, { observeDeployment: true, deploymentWaitMs: 350 });
+  const id = await submit(f.url);
+  const merged = await waitFor(f.factory, id, ['delivered']);
+  f.confirmDeployment(merged.mergeCommit);
+  const reopened = await f.restartAfterShutdown({ downtimeMs: 400 });
+  assert.ok(Date.parse(merged.deployment.until) < Date.now());
+  await waitFor(reopened, id, ['delivered'], mission => mission.deployment.state === 'success');
+});
+
+test('a deployment wait expires or ends when the configured environment changes', async t => {
+  for (const environmentChanges of [false, true]) {
+    const f = await fixture(t, { observeDeployment: true, deploymentWaitMs: environmentChanges ? 3000 : 120 });
+    const id = await submit(f.url);
+    const merged = await waitFor(f.factory, id, ['delivered']);
+    assert.equal(merged.deployment.state, 'pending');
+    if (environmentChanges) f.changeDeploymentEnvironment();
+    const finished = await waitFor(f.factory, id, ['delivered'], mission => mission.deployment.state === 'unconfirmed');
+    assert.equal(finished.mergeCommit, merged.mergeCommit);
+    assert.equal(finished.deployment.environment, 'staging');
+    assert.match(finished.deployment.reason, environmentChanges ? /environment changed/ : /within the configured wait/);
+  }
 });
 
 test('resolving GitHub Billing resumes the same verified PR without more model calls', async t => {

@@ -730,6 +730,9 @@
       progress = 'Waiting for ' + pending.join(', ') + (remaining > 0 ? ` (+${remaining} more)` : '');
     }
     else if (mission.status === 'awaiting-checks') progress = 'Waiting for GitHub checks';
+    else if (deploymentState === 'pending' && mission.currentActivity === 'GitHub deployment status unavailable') {
+      progress = 'GitHub deployment status is unavailable. The factory will retry.';
+    }
     view.progress.textContent = progress;
     view.progress.hidden = !progress;
     const blocker = mission.blocker?.reason ?? mission.blocker?.failure?.message;
