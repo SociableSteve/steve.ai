@@ -595,6 +595,61 @@ Please explain ${issue.url}! Then #51 and [\`#72\`].`);
   assert.deepEqual(f.factory.list(), []);
 });
 
+test('a configured-repo PR link supplies review evidence without a mission or checkout', async t => {
+  const pulls = [];
+  const current = 'https://github.com/example/workspace/pull/9';
+  const reviews = { decision: 'APPROVED', current: [{ reviewer: 'reviewer', url: current + '#pullrequestreview-1' }] };
+  const f = await fixture(t, async (_role, _instructions, input, { directory }) => {
+    assert.equal(directory, undefined);
+    assert.deepEqual(input.issues, [{ number: 12, title: 'A separate issue' }]);
+    assert.deepEqual(input.missions, []);
+    const [pull] = input.pulls;
+    assert.equal(pull.url, current);
+    assert.equal(pull.title, 'Check the report data');
+    assert.equal(pull.state, 'MERGED');
+    assert.equal(pull.candidate, 'fixture-head');
+    assert.equal(pull.mergeCommit, 'fixture-merge');
+    assert.equal(pull.description.length, 3000);
+    assert.equal(pull.descriptionTruncated, true);
+    if (reviews.headChanged) {
+      assert.equal(pull.headChanged, true);
+      assert.equal(pull.reviewDecision, undefined);
+      assert.equal(pull.reviews, undefined);
+      assert.equal(pull.failedChecks, undefined);
+    } else {
+      assert.deepEqual(pull.reviews, reviews);
+      assert.equal(pull.reviewDecision, reviews.unavailable ? 'REVIEW_REQUIRED' : reviews.decision);
+    }
+    return { action: 'reply', text: `The [linked pull request](${current}) was approved and merged.` };
+  }, async remote => {
+    remote.issue = async number => ({ number, title: 'A separate issue' });
+    remote.lookup = async (number, { includeDescription, signal }) => {
+      signal.throwIfAborted();
+      assert.equal(includeDescription, true);
+      pulls.push(number);
+      return { number, url: current, state: 'MERGED', title: 'Check the report data', body: 'x'.repeat(4000),
+        headRefOid: 'fixture-head', reviewDecision: 'REVIEW_REQUIRED', mergeCommit: { oid: 'fixture-merge' }, statusCheckRollup: [] };
+    };
+    remote.reviewDetails = async () => reviews;
+  });
+  const thread = await f.create();
+  await f.send(thread.id, `What happened with [#77](https://github.com/another/project/pull/77),
+[#9](${current}) and https://github.com/example/workspace/pull/10? Context from issue #12.`);
+  const reply = await until(() => f.detail(thread.id), item => item.status !== 'working');
+  assert.equal(reply.status, 'ready', reply.error?.message);
+  assert.match(reply.messages.at(-1).text, /approved and merged/);
+  for (const refresh of [{ decision: null }, { unavailable: true }, { headChanged: true }]) {
+    for (const key of Object.keys(reviews)) delete reviews[key];
+    Object.assign(reviews, refresh);
+    const followUp = await f.create();
+    await f.send(followUp.id, `What happened with ${current}? Context from issue #12.`);
+    const followUpReply = await until(() => f.detail(followUp.id), item => item.status !== 'working');
+    assert.equal(followUpReply.status, 'ready', followUpReply.error?.message);
+  }
+  assert.deepEqual(pulls, [9, 9, 9, 9]);
+  assert.deepEqual(f.factory.list(), []);
+});
+
 test('independent PO conversations retain context, and only an explicit commission starts delivery', async t => {
   let releaseFirst;
   const firstReply = new Promise(resolve => { releaseFirst = resolve; });
