@@ -739,7 +739,10 @@
       articles.set(mission.id, view);
       details.addEventListener('toggle', () => {
         if (details.open) loadDetails(mission.id, view);
-        else if (linkedMission?.id === mission.id && linkedMission.provisional) linkedMission.dismissed = true;
+        else {
+          if (openedMissionLink?.id === mission.id) openedMissionLink = undefined;
+          if (linkedMission?.id === mission.id && linkedMission.provisional) linkedMission.dismissed = true;
+        }
       });
     }
     view.mission = mission;
@@ -1111,7 +1114,6 @@
     const archived = showingArchived;
     if (reuseLookup && link && missionLookup?.link === link && missionLookup.archived === archived) {
       const lookup = missionLookup;
-      if (lookup.firstPending) return lookup.first;
       return readMissionList(archived).then(result => {
         if (!lookup.isCurrentView() || showingArchived !== archived) return;
         if (linkedMission === link && link.provisional && articles.has(link.id) && !articles.get(link.id).details.open) {
@@ -1131,8 +1133,7 @@
     const version = ++refreshVersion;
     const isCurrentView = () => version === refreshVersion && (!link || location.hash === link.hash);
     const isCurrent = () => isCurrentView() && linkedMission === link;
-    const lookup = { link, archived, isCurrent, isCurrentView, firstPending: true,
-      first: readMissionList(archived).finally(() => { lookup.firstPending = false; }) };
+    const lookup = { link, archived, isCurrent, isCurrentView, first: readMissionList(archived) };
     const task = refreshMissionList(lookup);
     if (!link) return task;
     missionLookup = lookup;

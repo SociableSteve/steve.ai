@@ -529,6 +529,40 @@ test('an older archive response cannot replace a newer visible mission list', as
   } finally { released.resolve(); }
 });
 
+test('returning to missions refreshes the visible list while the first link read is stalled', async t => {
+  const linked = { id: 'target', status: 'implementation', brief: { objective: 'Linked delivery' } };
+  const newer = { id: 'newer', status: 'delivered', brief: { objective: 'New delivery' } };
+  const active = [];
+  const server = web({ listSummaries: archived => archived ? [] : active, history: id => ({ id, events: [] }) })
+    .listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const held = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  await page.route('**/api/missions', async route => {
+    const response = await route.fetch();
+    held.resolve();
+    await released.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  try {
+    await page.goto(`http://127.0.0.1:${server.address().port}/#mission-target`);
+    await held.promise;
+    active.push(linked, newer);
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.getByRole('heading', { name: 'New delivery' }).waitFor({ timeout: 3000 });
+    released.resolve();
+    await page.locator('#mission-target > details[open]').waitFor();
+    assert.equal(await page.getByRole('heading', { name: 'New delivery' }).isVisible(), true);
+  } finally { released.resolve(); }
+});
+
 test('a stale active response cannot reopen a mission just moved to the archive', async t => {
   const previous = { id: 'previous', status: 'delivered', archived: true, brief: { objective: 'Older delivery' } };
   const moving = { id: 'moving', status: 'delivered', brief: { objective: 'Moving delivery' } };
@@ -577,6 +611,11 @@ test('an open linked mission follows its card when a later refresh finds it was 
   const details = closedPage.locator('#mission-moving > details');
   await details.and(closedPage.locator('[open]')).waitFor();
   await details.locator('summary').first().click();
+  await details.evaluate(async card => {
+    if (card.open) throw new Error('The linked mission did not close');
+    card.open = true;
+    await new Promise(resolve => card.addEventListener('toggle', resolve, { once: true }));
+  });
   mission.archived = true;
   await details.waitFor({ state: 'detached' });
   assert.equal(await closedPage.getByRole('button', { name: 'View archived missions' }).getAttribute('aria-pressed'), 'false');
