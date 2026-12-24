@@ -96,13 +96,40 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
   const failedCheckDetails = (rollup, { signal } = {}) => Promise.all(
     failedChecks(describeChecks(rollup), checks).slice(0, 4).map(check => addAnnotations(check, signal))
   );
+  async function writerOpinions(pull, args, branch, candidate, signal) {
+    const query = `query($owner:String!,$name:String!,$number:Int!,$opinionAfter:String!){
+      repository(owner:$owner,name:$name){pullRequest(number:$number){
+        headRefOid headRefName baseRefName isCrossRepository state reviewDecision
+        latestOpinionatedReviews(first:100,writersOnly:true,after:$opinionAfter) {
+          pageInfo { hasNextPage endCursor } nodes { id lastEditedAt state author { login } url }
+        }
+      }}
+    }`;
+    let page = pull.latestOpinionatedReviews;
+    const opinions = [...page.nodes];
+    const cursors = new Set();
+    while (page.pageInfo?.hasNextPage) {
+      const cursor = page.pageInfo.endCursor;
+      if (!cursor || cursors.has(cursor)) return;
+      cursors.add(cursor);
+      const response = await read(() => gh(['api', 'graphql', '-f', `query=${query}`, ...args,
+        '-f', `opinionAfter=${cursor}`], signal), signal);
+      const current = response.data?.repository?.pullRequest;
+      if (response.errors?.length || !current?.latestOpinionatedReviews || !matchesCandidate(current, branch, candidate) ||
+          current.reviewDecision !== pull.reviewDecision) return;
+      page = current.latestOpinionatedReviews;
+      opinions.push(...page.nodes);
+    }
+    return opinions;
+  }
+
   async function reviewFeedback(number, branch, candidate, signal, metadataOnly = false, confirmPagination = true) {
     const [owner, name] = repository.split('/');
     const query = `query($owner:String!,$name:String!,$number:Int!,$after:String) {
       repository(owner:$owner,name:$name) {
         pullRequest(number:$number) {
           headRefOid headRefName baseRefName isCrossRepository state reviewDecision
-          latestOpinionatedReviews(first:20,writersOnly:true) { pageInfo { hasNextPage } nodes { id lastEditedAt state author { login } url } }
+          latestOpinionatedReviews(first:20,writersOnly:true) { pageInfo { hasNextPage endCursor } nodes { id lastEditedAt state author { login } url } }
           reviewThreads(first:25,after:$after) {
             pageInfo { hasNextPage endCursor }
             nodes {
@@ -122,7 +149,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     const details = recheck => `query($owner:String!,$name:String!,$number:Int!,$ids:[ID!]!${recheck ? ',$verify:[ID!]!' : ''}) {
       repository(owner:$owner,name:$name) { pullRequest(number:$number) {
         headRefOid headRefName baseRefName isCrossRepository state reviewDecision
-        latestOpinionatedReviews(first:20,writersOnly:true) { nodes { id lastEditedAt state author { login } } }
+        latestOpinionatedReviews(first:20,writersOnly:true) { pageInfo { hasNextPage endCursor } nodes { id lastEditedAt state author { login } } }
       } }
       nodes(ids:$ids) {
         id
@@ -149,6 +176,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     let metadataIncomplete = false;
     let extraCommentPages = 0;
     let threadPages = 0;
+    let paginatedOpinions = false;
     async function loadThread(thread, reviewers) {
       const collected = [];
       let connection = thread.comments;
@@ -184,14 +212,16 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         const pull = response.data?.repository?.pullRequest;
         if (!pull) return { feedbackUnavailable: true };
         if (!matching(pull)) return { changed: true };
-        const blocking = pull.latestOpinionatedReviews.nodes.filter(review => review.state === 'CHANGES_REQUESTED');
+        const opinions = await writerOpinions(pull, pullArgs, branch, candidate, signal);
+        if (!opinions) return unstable;
+        const blocking = opinions.filter(review => review.state === 'CHANGES_REQUESTED');
         const snapshot = reviewerSet(blocking);
         if (expectedReviewers !== undefined && snapshot !== expectedReviewers) return unstable;
         expectedReviewers = snapshot;
         reviews = blocking.map(summary);
         const reviewers = new Set(blocking.map(review => review.author?.login).filter(Boolean));
         comments = comments.filter(comment => reviewers.has(comment.reviewer));
-        metadataIncomplete ||= Boolean(pull.latestOpinionatedReviews.pageInfo?.hasNextPage);
+        paginatedOpinions ||= Boolean(pull.latestOpinionatedReviews.pageInfo?.hasNextPage);
         for (const thread of pull.reviewThreads.nodes) {
           if (thread.isResolved || thread.isOutdated) continue;
           comments.push(...await loadThread(thread, reviewers));
@@ -202,7 +232,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       metadataIncomplete ||= Boolean(after);
       if (metadataOnly) {
         const revisions = [...reviews, ...comments].map(revision).sort();
-        if (confirmPagination && !metadataIncomplete && (threadPages > 1 || extraCommentPages > 0)) {
+        if (confirmPagination && !metadataIncomplete && (paginatedOpinions || threadPages > 1 || extraCommentPages > 0)) {
           const confirmation = await reviewFeedback(number, branch, candidate, signal, true, false);
           if (confirmation.changed || confirmation.feedbackUnavailable) return confirmation;
           if (confirmation.metadataIncomplete || JSON.stringify(confirmation.revisions) !== JSON.stringify(revisions)) return unstable;
@@ -230,7 +260,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         const pull = data?.repository?.pullRequest;
         if (!pull) return { feedbackUnavailable: true };
         if (!matching(pull)) return { changed: true };
-        const blocking = pull.latestOpinionatedReviews.nodes.filter(review => review.state === 'CHANGES_REQUESTED');
+        const opinions = await writerOpinions(pull, pullArgs, branch, candidate, signal);
+        if (!opinions) return unstable;
+        const blocking = opinions.filter(review => review.state === 'CHANGES_REQUESTED');
         if (reviewerSet(blocking) !== expectedReviewers) return unstable;
         const reviewerIds = new Set(blocking.map(review => review.id));
         const reviewers = new Set(blocking.map(review => review.author?.login).filter(Boolean));
@@ -409,12 +441,13 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       const query = `query($owner:String!,$name:String!,$number:Int!,$after:String){
         repository(owner:$owner,name:$name){pullRequest(number:$number){
           headRefOid headRefName baseRefName isCrossRepository state reviewDecision
-          latestOpinionatedReviews(first:100,writersOnly:true){nodes{id lastEditedAt state author{login}} pageInfo{hasNextPage}}
+          latestOpinionatedReviews(first:100,writersOnly:true){nodes{id lastEditedAt state author{login}} pageInfo{hasNextPage endCursor}}
           reviewThreads(first:40,after:$after){pageInfo{hasNextPage endCursor} nodes{
             id isResolved isOutdated path comments(last:20){${commentFields}}
           }}
         }}
       }`;
+      const pullArgs = ['-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${number}`];
       const threadQuery = `query($id:ID!,$before:String!){node(id:$id){... on PullRequestReviewThread {
         id isResolved isOutdated path comments(last:20,before:$before){${commentFields}}
       }}}`;
@@ -426,15 +459,16 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           let approvals;
           let blockingReviewIds;
           let cursor;
-          let paginatedComments = false;
+          const threadCursors = new Set();
+          let paginated = false;
           const revision = item => `${item.id}:${item.lastEditedAt ?? ''}`;
-          for (let page = 0; page < 3; page++) {
-            const response = await read(() => gh(['api', 'graphql', '-f', `query=${query}`, '-f', `owner=${owner}`,
-              '-f', `name=${name}`, '-F', `number=${number}`, ...(cursor ? ['-f', `after=${cursor}`] : [])], reviewSignal), reviewSignal);
+          for (;;) {
+            const response = await read(() => gh(['api', 'graphql', '-f', `query=${query}`, ...pullArgs, ...(cursor ? ['-f', `after=${cursor}`] : [])], reviewSignal), reviewSignal);
             const pull = response.data?.repository?.pullRequest;
-            if (!pull || response.errors?.length || !matchesCandidate(pull, branch, candidate) ||
-                pull.latestOpinionatedReviews.pageInfo.hasNextPage) return;
-            const reviews = pull.latestOpinionatedReviews.nodes;
+            if (!pull || response.errors?.length || !matchesCandidate(pull, branch, candidate)) return;
+            paginated ||= Boolean(pull.latestOpinionatedReviews.pageInfo?.hasNextPage);
+            const reviews = await writerOpinions(pull, pullArgs, branch, candidate, reviewSignal);
+            if (!reviews) return;
             const blocking = pull.reviewDecision === 'CHANGES_REQUESTED'
               ? reviews.filter(review => review.state === 'CHANGES_REQUESTED') : [];
             const currentRevisions = blocking.map(revision).sort();
@@ -458,7 +492,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
                 const before = entries.pageInfo.startCursor;
                 if (!before || cursors.has(before)) return;
                 cursors.add(before);
-                paginatedComments = true;
+                paginated = true;
                 const older = await read(() => gh(['api', 'graphql', '-f', `query=${threadQuery}`,
                   '-f', `id=${thread.id}`, '-f', `before=${before}`], reviewSignal), reviewSignal);
                 const current = older.data?.node;
@@ -468,10 +502,12 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
               }
             }
             if (!pull.reviewThreads.pageInfo.hasNextPage) return [
-              { comments, reviewers, reviewRevisions, approvals, blockingReviewIds }, page > 0 || paginatedComments
+              { comments, reviewers, reviewRevisions, approvals, blockingReviewIds }, paginated
             ];
             cursor = pull.reviewThreads.pageInfo.endCursor;
-            if (!cursor) return;
+            if (!cursor || threadCursors.has(cursor)) return;
+            threadCursors.add(cursor);
+            paginated = true;
           }
         }
         const first = await scan();
@@ -690,7 +726,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           : readCheckStatus(() => assuranceRun(candidate, assuranceKey, signal), options);
         const assuranceFailures = assuranceKey ? failedChecks(rawRollup, requiredChecks)
           .filter(check => check.name === assuranceCheck) : [];
-        if (assuranceFailures.length && (failed.length || !feedback || reviewAddressed)) {
+        if (assuranceFailures.length) {
           try {
             assurance = await readAssurance();
             assuranceRead = true;
@@ -708,13 +744,25 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           const displayed = failed.slice(0, 4);
           const requiredFailures = failed.filter(check => requiredChecks.includes(check.name));
           if (assuranceRead && !assurance) requiredFailures.push(...assuranceFailures);
+          const remaining = deadline - Date.now();
+          const enrichmentBudget = remaining > 0 ? AbortSignal.timeout(remaining) : AbortSignal.abort();
+          const enrichmentSignal = signal ? AbortSignal.any([signal, enrichmentBudget]) : enrichmentBudget;
+          const required = new Set(requiredFailures);
           const annotated = new Map(await Promise.all([...new Set([...displayed, ...requiredFailures])]
-            .map(async check => [check, await addAnnotations(check, signal)])));
-          const checks = displayed.map(check => annotated.get(check));
-          const billing = (await Promise.all(requiredFailures.map(async check => {
-            const detail = annotated.get(check);
-            if (await actionsBillingBlocked(detail, signal)) return detail;
-          }))).filter(Boolean);
+            .map(async check => {
+              let detail = check;
+              try {
+                enrichmentSignal.throwIfAborted();
+                detail = await addAnnotations(check, enrichmentSignal);
+                return [check, { detail, billing: required.has(check) && await actionsBillingBlocked(detail, enrichmentSignal) }];
+              } catch (error) {
+                signal?.throwIfAborted();
+                if (!enrichmentBudget.aborted) throw error;
+                return [check, { detail, billing: false }];
+              }
+            })));
+          const checks = displayed.map(check => annotated.get(check).detail);
+          const billing = requiredFailures.filter(check => annotated.get(check).billing).map(check => annotated.get(check).detail);
           if (billing.length) {
             throw failure('github-actions-billing', 'GitHub could not start a required check because Actions billing is blocked. Check Billing & plans on GitHub.',
               { checks: [...new Set([...billing, ...checks])].slice(0, 4), url: current.url,

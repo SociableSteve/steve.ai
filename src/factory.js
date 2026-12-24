@@ -1139,7 +1139,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         return latest.split(/\s/)[0] === currentBase();
       }
       async function continueWithAssurance(guidance) {
-        if (['ci', 'merge'].includes(mission.status) && mission.pr?.number) {
+        if (remote.lookup && ['ci', 'merge'].includes(mission.status) && mission.pr?.number) {
           mission.pendingReview ??= { candidate: mission.candidate, number: mission.pr.number };
         }
         mission.recovery = { action: 'assurance', guidance };
@@ -1228,7 +1228,8 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           const priorOutdated = new Set(checkpoint.outdated);
           const added = comments.filter(comment => comment.outdated && !comment.resolved &&
             !priorOutdated.has(comment.threadId) && !known.has(comment.revision ?? comment.id) &&
-            !approvals.includes(comment.reviewer) && comment.state !== 'APPROVED' &&
+            !approvals.includes(comment.reviewer) &&
+            (comment.state !== 'APPROVED' || reviewers.includes(comment.reviewer) && !checkpoint.reviewers.includes(comment.reviewer)) &&
             (reviewers.includes(comment.reviewer) || checkpoint.blockingReviewIds?.includes(comment.reviewId) ||
               (comment.state === 'CHANGES_REQUESTED' && checkpoint.reviewers.includes(comment.reviewer))));
           if (added.length) {
@@ -1239,6 +1240,10 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
                 comments: batch.map(({ path, url }) => ({ path, url })) }
             });
           }
+        }
+        if (pull.headRefOid === checkpoint.replacement) {
+          if (mission.retiredReview) mission.retiredReview.candidate = checkpoint.replacement;
+          if (mission.reviewRemediation) mission.reviewRemediation.publishedCandidate = checkpoint.replacement;
         }
         delete mission.publicationReviewCheckpoint;
         save(mission);
@@ -1347,7 +1352,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           }
           checkTime();
           if (!await requireCurrentBase()) {
-            mission.pendingReview ??= { candidate: mission.candidate, number: mission.pr.number };
+            if (remote.lookup) mission.pendingReview ??= { candidate: mission.candidate, number: mission.pr.number };
             return await continueWithAssurance('The target advanced during PR publication. Integrate and verify again.');
           }
           delete mission.pendingOperatorRequest;

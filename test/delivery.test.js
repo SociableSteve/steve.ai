@@ -395,8 +395,9 @@ async function fixture(t, {
             await delay(10_000, undefined, { signal });
           }
           const known = { id: 'old', reviewer: 'reviewer', outdated: true, resolved: false };
-          return { reviewers: ['reviewer'], comments: candidate === publishedCandidate.candidate ? [known] : [
-            known, { id: 'new', reviewer: 'reviewer', outdated: true, resolved: false, path: 'answer.txt',
+          const beforePush = candidate === publishedCandidate.candidate;
+          return { reviewers: beforePush ? ['reviewer'] : ['reviewer', 'newly-blocking'], comments: beforePush ? [known] : [
+            known, { id: 'new', reviewer: 'newly-blocking', outdated: true, resolved: false, path: 'answer.txt', state: 'APPROVED',
               url: 'https://github.com/owner/test/pull/1#discussion_r1' },
             { id: 'approved', reviewer: 'reviewer', outdated: true, resolved: false, state: 'APPROVED' },
             { id: 'resolved', reviewer: 'reviewer', outdated: true, resolved: true }

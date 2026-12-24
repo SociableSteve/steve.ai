@@ -100,6 +100,30 @@ test('a paginated publication comment snapshot rejects a revision changed during
   assert.equal(scans, 2);
 });
 
+test('publication review scans follow more than three thread pages and reject a repeated cursor', async () => {
+  let repeat = false;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'],
+    async execute(_file, args) {
+      const page = Number(args.find(arg => arg.startsWith('after='))?.slice(6) ?? 0);
+      const reachedEnd = page === 4;
+      const pullRequest = {
+        ...checked, reviewDecision: 'CHANGES_REQUESTED', latestOpinionatedReviews: { nodes: [] },
+        reviewThreads: {
+          nodes: reachedEnd ? [{
+            id: 'final-thread', path: 'answer.txt', comments: { nodes: [{ id: 'final-note' }], pageInfo: {} }
+          }] : [{ isResolved: true }],
+          pageInfo: { hasNextPage: !reachedEnd, endCursor: String(repeat && page === 1 ? page : page + 1) }
+        }
+      };
+      return JSON.stringify({ data: { repository: { pullRequest } } });
+    }
+  });
+  assert.deepEqual((await remote.publicationComments(1, branch, candidate)).comments.map(note => note.id), ['final-note']);
+  repeat = true;
+  assert.equal(await remote.publicationComments(1, branch, candidate), undefined);
+});
+
 test('publication comment snapshots read and confirm earlier pages inside an unresolved thread', async () => {
   const pages = [];
   const latest = { id: 'thread', path: 'answer.txt', isOutdated: true, isResolved: false };
@@ -308,6 +332,34 @@ test('an assurance key preserves billing evidence without accepting an unkeyed c
   billableFailure = true;
   matching = true;
   assert.equal((await remote.waitForChecks(1, branch, candidate, options))[0].state, 'SUCCESS');
+});
+
+test('a billing-blocked assurance job retains outstanding review feedback', async () => {
+  const name = 'factory/independent-assurance';
+  const detailsUrl = 'https://github.com/example/workspace/actions/runs/120/job/42';
+  const pullRequest = {
+    ...checked, reviewDecision: 'CHANGES_REQUESTED', statusCheckRollup: [{ name, conclusion: 'FAILURE', detailsUrl }],
+    latestOpinionatedReviews: { nodes: [{ id: 'review', state: 'CHANGES_REQUESTED', author: { login: 'reviewer' } }] },
+    reviewThreads: { nodes: [], pageInfo: {} }
+  };
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: [name], assuranceWorkflow: 'factory-assurance.yml',
+    async execute(_file, args) {
+      if (args[0] === 'pr') return JSON.stringify(pullRequest);
+      if (args[1] === 'graphql') return JSON.stringify({
+        data: { repository: { pullRequest }, nodes: [{ id: 'review', body: 'Add a regression case.' }] }
+      });
+      if (args[1].includes('/annotations')) return JSON.stringify([{
+        path: '.github', annotation_level: 'failure',
+        message: 'The job was not started because recent account payments have failed or your spending limit needs to be increased.'
+      }]);
+      if (args[1].endsWith('/actions/jobs/42')) return JSON.stringify({ id: 42, status: 'completed', conclusion: 'failure', steps: [] });
+      return JSON.stringify({ check_runs: [] });
+    }
+  });
+  await assert.rejects(remote.waitForChecks(1, branch, candidate, { assuranceKey: 'a'.repeat(64) }), error =>
+    error.failure.kind === 'github-actions-billing' && error.failure.review.revisions.includes('review:') &&
+    error.failure.checks[0].url === detailsUrl);
 });
 
 test('the CI wait reports missing and active check names until they succeed', async () => {
@@ -612,6 +664,29 @@ test('the final review read drops resolved threads and tracks comment revisions 
   assert.ok(reopened.revisions.includes('c0:2026-12-23T12:00:00Z'));
 });
 
+test('blocking writer opinions on a later page supply bounded review feedback', async () => {
+  const reviewer = { id: 'blocking', state: 'CHANGES_REQUESTED', author: { login: 'reviewer' } };
+  const pull = { ...checked, reviewDecision: 'CHANGES_REQUESTED' };
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'],
+    async execute(_file, args) {
+      const next = args.includes('opinionAfter=next');
+      const pullRequest = {
+        ...pull, latestOpinionatedReviews: {
+          nodes: next ? [reviewer] : [{ id: 'approved', state: 'APPROVED', author: { login: 'approver' } }],
+          pageInfo: { hasNextPage: !next, endCursor: 'next' }
+        },
+        reviewThreads: { nodes: [], pageInfo: {} }
+      };
+      return JSON.stringify({ data: { repository: { pullRequest }, nodes: [{ id: reviewer.id, body: 'Please add a test.' }] } });
+    }
+  });
+  const feedback = await remote.refreshReviewFeedback(1, branch, candidate);
+  assert.deepEqual(feedback.revisions, ['blocking:']);
+  assert.equal(feedback.metadataIncomplete, false);
+  assert.equal(feedback.reviews[0].body, 'Please add a test.');
+});
+
 test('addressed review cannot bypass CI and a CI failure carries current review evidence', async () => {
   let conclusion;
   const pullRequest = {
@@ -790,6 +865,28 @@ test('later CI polls stay within the original review recheck deadline', async ()
   });
   await assert.rejects(remote.waitForChecks(1, branch, candidate),
     error => error.failure?.kind === 'github-review-recheck-timeout');
+  assert.equal(interrupted, true);
+});
+
+test('slow CI annotations cannot extend the deadline after a review recheck', async () => {
+  const detailsUrl = 'https://github.com/example/workspace/actions/runs/120/job/42';
+  let interrupted = false;
+  let pulls = 0;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], waitMs: 100,
+    async execute(_file, args, { signal }) {
+      if (args[0] === 'pr') return JSON.stringify({
+        ...checked, reviewDecision: ++pulls === 1 ? 'CHANGES_REQUESTED' : 'APPROVED',
+        statusCheckRollup: [{ name: 'test', conclusion: 'FAILURE', detailsUrl }]
+      });
+      if (args[1] === 'graphql') return JSON.stringify({ data: { repository: { pullRequest: { ...checked, reviewDecision: 'APPROVED' } } } });
+      try { await delay(1000, undefined, { signal }); }
+      catch (error) { interrupted = true; throw error; }
+      return '[]';
+    }
+  });
+  await assert.rejects(remote.waitForChecks(1, branch, candidate), error =>
+    error.failure.kind === 'github-ci-failed' && error.failure.checks[0].url === detailsUrl);
   assert.equal(interrupted, true);
 });
 
