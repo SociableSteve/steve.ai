@@ -473,6 +473,8 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
           }
         });
       }
+      let explicitlyRequestedIssue;
+      let resolvedRequestedIssue;
       if (lookupIssue || lookupPull) {
         const references = messages.filter(message => message.role === 'Human').reverse()
           .map(message => repositoryReferences(message.text, repository));
@@ -489,11 +491,17 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
           const number = /\bissue\s+#?(\d+)\b/i.exec(latestMessage)?.[1];
           if (number) references[0] = { ...references[0], issues: [Number(number)] };
         }
+        if (explicitIssueRequest || issueUrlOnly) explicitlyRequestedIssue = references[0]?.issues[0];
         async function collect(key, lookup, limit) {
           const numbers = [...new Set(references.flatMap(reference => reference[key]))].slice(0, limit);
           if (!lookup || !numbers.length) return;
           input[key] = await Promise.all(numbers.map(async number => {
-            try { return await lookup(number, { signal }); }
+            try {
+              const result = await lookup(number, { signal });
+              if (key === 'issues' && number === explicitlyRequestedIssue && result && !result.unavailable &&
+                  Number(result.number) === number) resolvedRequestedIssue = number;
+              return result;
+            }
             catch {
               signal.throwIfAborted();
               return { number, unavailable: true };
@@ -510,6 +518,8 @@ Return {action:"inspect", missionId} when you need evidence from a linked missio
 Omit missionId to inspect the configured base for general repository questions.`);
       signal.throwIfAborted();
       let issue = conversation.inspectionSelection ? undefined : validate(decision, missions, true);
+      if (!issue && decision.action === 'commission' && decision.issueNumber !== undefined &&
+          decision.issueNumber !== resolvedRequestedIssue) issue = 'Issue-based commission must reference the successfully resolved issue explicitly requested by the user';
       if (issue) throw new Error(issue);
       if (decision.action === 'inspect') {
         const mission = available.find(item => item.id === decision.missionId && item.pr);
@@ -524,6 +534,8 @@ Inspect relevant files before you respond. Cite inspected files with absolute Gi
 https://github.com/${repository}/blob/${inspection.commit}/ and include relevant check or review links when useful.`, directory, inspection));
         signal.throwIfAborted();
         issue = validate(decision, missions);
+        if (!issue && decision.action === 'commission' && decision.issueNumber !== undefined &&
+            decision.issueNumber !== resolvedRequestedIssue) issue = 'Issue-based commission must reference the successfully resolved issue explicitly requested by the user';
         if (issue) throw new Error(issue);
       }
       if (closed) return;
@@ -542,7 +554,8 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         const prior = store.previousReplyEvents?.(conversation.id, sourceMessageId, replyChainId, replyAttemptId) ?? [];
         return [...prior, ...modelEvents];
       }
-      if (decision.action === 'commission') commission(complete, reply, decision.brief, deliveryEvents(), decision.issueNumber);
+      if (decision.action === 'commission') commission(complete, reply, decision.brief, deliveryEvents(),
+        decision.issueNumber === resolvedRequestedIssue ? resolvedRequestedIssue : undefined);
       else if (decision.action === 'resume') resumeMission(complete, reply, decision.missionId, deliveryEvents());
       else if (decision.action === 'answer') {
         const question = linked.find(mission => mission.id === decision.missionId);

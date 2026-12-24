@@ -1067,6 +1067,28 @@ test('an issue URL embedded in an explicit work request initiates issue-based co
   assert.match(observed.instructions, /explicitly asks.*issue/i);
   assert.equal(conversation.status, 'ready');
   assert.equal(f.factory.list()[0].originatingIssue, 126);
+  assert.match(f.factory.list()[0].brief.constraints.join(' '), /#126/);
+});
+
+test('an unresolved explicit issue cannot be attached to a commission', async t => {
+  const f = await fixture(t, async () => ({ action: 'commission', text: 'I will implement unrelated work.', issueNumber: 999,
+    brief: { ...brief, constraints: ['Originating issue: #999'] } }), async remote => { remote.issue = async () => undefined; });
+  const thread = await f.create();
+  await f.send(thread.id, 'Let’s work on issue 123');
+  const conversation = await until(() => f.detail(thread.id), item => item.status !== 'working');
+  assert.notEqual(conversation.status, 'ready');
+  assert.deepEqual(f.factory.list(), []);
+});
+
+test('a commission cannot claim an unrelated issue despite successful issue resolution', async t => {
+  const requested = { number: 123, title: 'Requested', body: 'Keep filters after reopening.' };
+  const f = await fixture(t, async () => ({ action: 'commission', text: 'I will implement issue 456.', issueNumber: 456,
+    brief: { ...brief, constraints: ['Originating issue: #456'] } }), async remote => { remote.issue = async number => number === 123 ? requested : undefined; });
+  const thread = await f.create();
+  await f.send(thread.id, 'Let’s work on issue 123');
+  const conversation = await until(() => f.detail(thread.id), item => item.status !== 'working');
+  assert.notEqual(conversation.status, 'ready');
+  assert.deepEqual(f.factory.list(), []);
 });
 
 test('a resolved but materially incomplete issue requires clarification rather than commissioning', async t => {
