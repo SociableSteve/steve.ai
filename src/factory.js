@@ -300,11 +300,13 @@ Set sufficient false if omitted context could change the required work.`, {
     }
     function parkForProvider(failure) {
       const retryAt = Date.parse(failure?.rateLimitRetryAt);
+      const receivedAt = Date.parse(failure?.receivedAt);
+      const providerDelay = retryAt - receivedAt;
       const remainingMs = Math.floor(deadline - performance.now());
       const delays = mission.providerCooldowns ?? 0;
       if (!signal.aborted && !terminalDecision && failure?.kind === 'transient' && failure.httpStatus === 429 &&
-          failure.code === 'rate_limit_exceeded' && !requiresReview(failure) &&
-          Number.isFinite(retryAt) && retryAt > Date.now() && retryAt <= Date.now() + 60 * 60_000 &&
+          failure.code === 'rate_limit_exceeded' && failure.retryDeferred && !requiresReview(failure) &&
+          receivedAt <= Date.now() && providerDelay > 0 && providerDelay <= 60 * 60_000 &&
           delays < providerCooldownLimit && remainingMs > 0 &&
           (maxModelCalls === undefined || resources.modelCalls < maxModelCalls)) {
         mission.providerCooldowns = delays + 1;
