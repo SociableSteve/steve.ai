@@ -109,6 +109,11 @@ export function missionStore(data, prices = modelPrices()) {
   const insertEvent = db.prepare('INSERT INTO mission_event VALUES (?, ?, ?)');
   const get = db.prepare('SELECT body FROM mission WHERE id = ?');
   const eventsAfter = db.prepare('SELECT body FROM mission_event WHERE mission_id = ? AND sequence > ? ORDER BY sequence');
+  const lastMissionEvent = db.prepare('SELECT max(sequence) AS sequence FROM mission_event WHERE mission_id = ?');
+  const missionEventBatch = db.prepare(`
+    SELECT sequence, body FROM mission_event WHERE mission_id = ? AND sequence > ? AND sequence <= ?
+    ORDER BY sequence LIMIT 32
+  `);
   const eventCount = db.prepare('SELECT coalesce(max(sequence), 0) AS total FROM mission_event WHERE mission_id = ?');
   const eventRange = db.prepare(`SELECT body FROM mission_event WHERE mission_id = ?
     AND sequence > ? AND sequence <= ? ORDER BY sequence`);
@@ -132,6 +137,21 @@ export function missionStore(data, prices = modelPrices()) {
   }
   const events = (id, after = 0) => eventsAfter.all(id, after).map(row => priced(parse(row)));
   const hydrate = mission => ({ ...mission, events: events(mission.id) });
+  function eventSnapshot(id, last, selectBatch, readEvent = parse) {
+    const through = last.get(id).sequence ?? 0;
+    const batch = after => selectBatch.all(id, after, through)
+      .map(row => ({ sequence: row.sequence, event: readEvent(row) }));
+    const first = batch(0);
+    return (function* () {
+      let rows = first;
+      while (rows.length) {
+        for (const { event } of rows) yield event;
+        const cursor = rows.at(-1).sequence;
+        if (cursor >= through) return;
+        rows = batch(cursor);
+      }
+    })();
+  }
   function transaction(fn) {
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -328,21 +348,7 @@ export function missionStore(data, prices = modelPrices()) {
     removeUnresolvedReply,
     appendConversationEvents,
     appendConversationEvent: (id, event, updatedConversation) => appendConversationEvents(id, [event], updatedConversation),
-    conversationEvents(id) {
-      const through = lastConversationEvent.get(id).sequence ?? 0;
-      const batch = after => conversationEventBatch.all(id, after, through)
-        .map(row => ({ sequence: row.sequence, event: parse(row) }));
-      const first = batch(0);
-      return (function* () {
-        let rows = first;
-        while (rows.length) {
-          for (const { event } of rows) yield event;
-          const cursor = rows.at(-1).sequence;
-          if (cursor >= through) return;
-          rows = batch(cursor);
-        }
-      })();
-    },
+    conversationEvents: id => eventSnapshot(id, lastConversationEvent, conversationEventBatch),
     readConversation: id => {
       const row = getConversation.get(id);
       return row && parse(row);
@@ -381,6 +387,11 @@ export function missionStore(data, prices = modelPrices()) {
       const { total } = eventCount.get(id);
       const { start, end } = historyRange(total, query);
       return { ...parse(row), after: start, total, events: eventRange.all(id, start, end).map(row => priced(parse(row))) };
+    },
+    exportMission(id) {
+      const row = get.get(id);
+      return row && { metadata: parse(row),
+        events: eventSnapshot(id, lastMissionEvent, missionEventBatch, event => priced(parse(event))) };
     },
     save,
     append(mission, events, conversation) {
