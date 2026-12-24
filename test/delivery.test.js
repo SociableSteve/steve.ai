@@ -155,10 +155,12 @@ async function fixture(t, {
       }
       if (role === 'Mission Owner' && ['ci-only', 'ci-only-first'].includes(requestedChanges) && input.blocker?.failure?.kind === 'github-ci-failed') {
         assert.equal(input.blocker.failure.review.feedbackUnavailable, true);
+        assert.equal(input.blocker.failure.review.revisions, undefined);
         return { action: 'engineering', focus: 'ci', summary: 'Repair the independently diagnosed workflow error.' };
       }
       if (role === 'Mission Owner' && input.blocker?.failure?.kind === 'github-review-changes') {
         assert.deepEqual(input.blocker.failure.comments, feedback.comments);
+        assert.equal(input.blocker.failure.revisions, undefined);
         if (requestedChanges.startsWith('approved-during-')) {
           reviewDecision = 'APPROVED';
           if (requestedChanges === 'approved-during-block-decision') {
@@ -463,7 +465,7 @@ async function fixture(t, {
           throw Object.assign(new Error('CI failed while review was pending'), { failure: {
             kind: 'github-ci-failed', ...(['ci-only', 'ci-only-first'].includes(requestedChanges) && {
               checks: [{ name: 'test', state: 'FAILURE' }],
-              review: { feedbackUnavailable: true }
+              review: { feedbackUnavailable: true, revisions: Array.from({ length: 1000 }, (_, i) => `historical-${i}:`) }
             })
           } });
         }

@@ -553,7 +553,7 @@ test('changes requested expose blocking review summaries and unresolved current 
     assert.equal(error.failure.feedbackTruncated, true);
     return true;
   });
-  assert.equal(pages, 6);
+  assert.equal(pages, 4);
 });
 
 test('review feedback read after approval does not trigger remediation', async () => {
@@ -677,16 +677,20 @@ test('the final review read drops resolved threads and tracks comment revisions 
 test('blocking writer opinions on a later page supply bounded review feedback', async () => {
   const reviewer = { id: 'blocking', state: 'CHANGES_REQUESTED', author: { login: 'reviewer' } };
   const pull = { ...checked, reviewDecision: 'CHANGES_REQUESTED' };
+  let opinionPages = 0;
   const remote = github({
     repository: 'example/workspace', base: 'main', checks: ['test'],
     async execute(_file, args) {
       const next = args.includes('opinionAfter=next');
+      if (next) opinionPages++;
       const pullRequest = {
         ...pull, latestOpinionatedReviews: {
           nodes: next ? [reviewer] : [{ id: 'approved', state: 'APPROVED', author: { login: 'approver' } }],
           pageInfo: { hasNextPage: !next, endCursor: 'next' }
         },
-        reviewThreads: { nodes: [], pageInfo: {} }
+        reviewThreads: { nodes: [], pageInfo: {
+          hasNextPage: !args.includes('after=threads'), endCursor: 'threads'
+        } }
       };
       return JSON.stringify({ data: { repository: { pullRequest }, nodes: [{ id: reviewer.id, body: 'Please add a test.' }] } });
     }
@@ -695,6 +699,7 @@ test('blocking writer opinions on a later page supply bounded review feedback', 
   assert.deepEqual(feedback.revisions, ['blocking:']);
   assert.equal(feedback.metadataIncomplete, false);
   assert.equal(feedback.reviews[0].body, 'Please add a test.');
+  assert.equal(opinionPages, 2);
 });
 
 test('addressed review cannot bypass CI and a CI failure carries current review evidence', async () => {

@@ -29,6 +29,10 @@ const stopRecovery = failure => requiresReview(failure) || failure?.retryDeferre
     'github-git-authentication', 'github-target-protection-required', 'github-actions-billing',
     'github-review-feedback-unavailable', 'github-publication-review-race', 'github-review-remediation-no-progress',
     'assurance-no-progress'].includes(failure?.kind);
+function modelFailure({ revisions, addressedReviewRevisions, review, ...failure } = {}) {
+  return review ? { ...failure, review: modelFailure(review) } : failure;
+}
+
 function historicalFailure(failure) {
   if (failure?.review) {
     const { review, ...details } = failure;
@@ -1524,12 +1528,12 @@ Return {action, summary}.
 ${modelGuidance}
 For engineering or assurance you may optionally include {model, modelReason}.`, {
               brief: mission.brief, plan: mission.plan, modelPolicy,
-              blocker: mission.blocker,
+              blocker: { ...mission.blocker, failure: modelFailure(failure) },
               candidate: mission.candidate, assurance: mission.assurance, productDecisions,
               completedWork: mission.events.filter(event => ['Candidate captured', 'Independent assessment recorded',
                 'Integrated current target branch'].includes(event.message)).slice(-6),
               previousFailures: mission.events.filter(event => event.message === 'Execution failure detected')
-                .slice(-6).map(event => historicalFailure(event.evidence.failure))
+                .slice(-6).map(event => modelFailure(historicalFailure(event.evidence.failure)))
             }, undefined, {
               validate: value => nonempty(value?.summary) &&
                 ['retry', 'engineering', 'assurance', 'blocked'].includes(value.action) &&

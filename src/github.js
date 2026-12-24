@@ -184,9 +184,11 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     const summary = ({ id, author, url, lastEditedAt }) => ({ id, reviewer: author?.login, url, lastEditedAt });
     const revision = ({ id, lastEditedAt }) => `${id}:${lastEditedAt ?? ''}`;
     const reviewerSet = reviews => JSON.stringify(reviews.map(revision).sort());
-    let expectedReviewers;
+    const blocking = opinions => opinions.filter(review => review.state === 'CHANGES_REQUESTED');
+    let firstOpinions;
     let reviews = [];
-    let comments = [];
+    let reviewers;
+    const comments = [];
     let after;
     let metadataIncomplete = false;
     let paginatedComments = false;
@@ -229,16 +231,15 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         const pull = response.data?.repository?.pullRequest;
         if (!pull) return { feedbackUnavailable: true };
         if (!matching(pull)) return { changed: true };
-        const opinions = await writerOpinions(pull, pullArgs, branch, candidate, signal);
-        if (!opinions) return unstable;
-        const blocking = opinions.filter(review => review.state === 'CHANGES_REQUESTED');
-        const snapshot = reviewerSet(blocking);
-        if (expectedReviewers !== undefined && snapshot !== expectedReviewers) return unstable;
-        expectedReviewers = snapshot;
-        reviews = blocking.map(summary);
-        const reviewers = new Set(blocking.map(review => review.author?.login).filter(Boolean));
-        comments = comments.filter(comment => reviewers.has(comment.reviewer));
-        paginatedOpinions ||= Boolean(pull.latestOpinionatedReviews.pageInfo?.hasNextPage);
+        const firstBlockers = reviewerSet(blocking(pull.latestOpinionatedReviews.nodes));
+        if (firstOpinions === undefined) {
+          const opinions = await writerOpinions(pull, pullArgs, branch, candidate, signal);
+          if (!opinions) return unstable;
+          reviews = blocking(opinions).map(summary);
+          reviewers = new Set(reviews.map(review => review.reviewer).filter(Boolean));
+          firstOpinions = firstBlockers;
+          paginatedOpinions = Boolean(pull.latestOpinionatedReviews.pageInfo?.hasNextPage);
+        } else if (firstOpinions !== firstBlockers) return unstable;
         for (const thread of pull.reviewThreads.nodes) {
           if (thread.isResolved || thread.isOutdated) continue;
           comments.push(...await loadThread(thread, reviewers));
@@ -281,12 +282,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         const pull = data?.repository?.pullRequest;
         if (!pull) return { feedbackUnavailable: true };
         if (!matching(pull)) return { changed: true };
-        const opinions = await writerOpinions(pull, pullArgs, branch, candidate, signal);
-        if (!opinions) return unstable;
-        const blocking = opinions.filter(review => review.state === 'CHANGES_REQUESTED');
-        if (reviewerSet(blocking) !== expectedReviewers) return unstable;
-        const reviewerIds = new Set(blocking.map(review => review.id));
-        const reviewers = new Set(blocking.map(review => review.author?.login).filter(Boolean));
+        if (reviewerSet(blocking(pull.latestOpinionatedReviews.nodes)) !== firstOpinions) return unstable;
         const items = new Map((data.nodes ?? []).filter(Boolean).map(item => [item.id, item]));
         for (const id of monitorThreads) {
           const thread = items.get(id);
@@ -296,9 +292,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         }
         for (const item of batch) {
           const node = items.get(item.id);
-          const active = item.threadId ? !inactiveThreads.has(item.threadId) && reviewers.has(item.reviewer) :
-            reviewerIds.has(item.id);
-          if (!active) continue;
+          if (item.threadId && inactiveThreads.has(item.threadId)) continue;
           if (!node) return unstable;
           if ((node.lastEditedAt ?? null) !== (item.lastEditedAt ?? null)) return unstable;
           bodies.set(item.id, node.body);
@@ -310,7 +304,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           if (!node || (node.lastEditedAt ?? null) !== (item.lastEditedAt ?? null)) return unstable;
         }
       }
-      const snapshot = await reviewFeedback(number, branch, candidate, signal, true);
+      const snapshot = await reviewFeedback(number, branch, candidate, signal, true, false);
       if (snapshot.changed || snapshot.feedbackUnavailable) return snapshot;
       if (JSON.stringify(snapshot.revisions) !== JSON.stringify([...reviews, ...comments].map(revision).sort()) ||
           snapshot.metadataIncomplete !== metadataIncomplete || inactiveThreads.size) return unstable;
