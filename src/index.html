@@ -465,13 +465,16 @@
   }
   function providerRejection(failure) {
     if (!failure || !(failure.kind?.startsWith('provider-') || failure.rejectionUnclassified ||
+        failure.clientRequestId ||
         failure.kind === 'transient' && failure.httpStatus)) return null;
     const heading = failure.kind === 'provider-policy' ? 'Provider policy rejection' :
       failure.rejectionUnclassified ? 'Unclassified provider rejection' :
+      failure.kind === 'model-transport' ? 'Provider connection failed' :
       failure.kind === 'transient' ? 'Temporary provider failure' :
-      failure.kind === 'provider-quota' ? 'Provider quota exhausted' : 'Provider request rejected';
+      failure.kind === 'provider-quota' ? 'Provider quota exhausted' :
+      failure.kind?.startsWith('provider-') ? 'Provider request rejected' : 'Model execution details';
     const advice = failure.kind === 'provider-policy'
-      ? 'The provider did not identify the exact trigger. Use the request ID and timestamp when asking OpenAI to investigate.'
+      ? 'The provider did not identify the exact trigger. Use the available request IDs and timestamp when asking OpenAI to investigate.'
       : failure.rejectionUnclassified ? 'The provider response did not contain enough information to classify the rejection.'
       : failure.httpStatus === 401 ? 'Check the API credential configured for this factory.'
       : failure.httpStatus === 403 ? 'Check the API project’s permissions and access to the configured model.'
@@ -484,7 +487,8 @@
     const { heading, failure, advice } = rejection;
     add(parent, 'h4', heading);
     const event = events.findLast(item => item.evidence && item.evidence.kind === failure.kind &&
-      (failure.requestId ? item.evidence.requestId === failure.requestId : item.role === failure.role));
+      (failure.clientRequestId ? item.evidence.clientRequestId === failure.clientRequestId :
+        failure.requestId ? item.evidence.requestId === failure.requestId : item.role === failure.role));
     const turn = failure.turn ?? failure.request?.turn ?? event?.evidence?.request?.turn;
     const requestBytes = failure.bodyBytes ?? failure.request?.bodyBytes ?? event?.evidence?.request?.bodyBytes;
     const recordedAt = failure.receivedAt ?? event?.at;
@@ -501,16 +505,22 @@
       const id = add(parent, 'p', 'Request ID ');
       add(id, 'code', failure.requestId);
     }
+    if (failure.clientRequestId) {
+      const id = add(parent, 'p', 'Client request ID ');
+      add(id, 'code', failure.clientRequestId);
+    }
     const signalLabels = { 'error-code': 'Provider error code', 'error-message': 'Provider error message',
       'finish-reason': 'Content filter finish reason', refusal: 'Model refusal' };
     if (signalLabels[failure.policySignal]) add(parent, 'p', signalLabels[failure.policySignal]);
     if (advice) add(parent, 'p', advice);
-    if ((metadata.length || failure.requestId || signalLabels[failure.policySignal]) && globalThis.navigator?.clipboard) {
+    if ((metadata.length || failure.requestId || failure.clientRequestId || signalLabels[failure.policySignal]) &&
+        globalThis.navigator?.clipboard) {
       const copy = add(parent, 'button', 'Copy diagnostic details');
       const status = add(parent, 'span');
       status.setAttribute('role', 'status');
       copy.addEventListener('click', async () => {
         const detail = [heading, metadata.join(' · '), failure.requestId && `Request ID ${failure.requestId}`,
+          failure.clientRequestId && `Client request ID ${failure.clientRequestId}`,
           recordedAt && `Observed at ${recordedAt}`, signalLabels[failure.policySignal]].filter(Boolean).join('\n');
         try {
           await navigator.clipboard.writeText(detail);

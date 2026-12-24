@@ -65,9 +65,9 @@ function reviewRequired(failure) {
 }
 
 function diagnostics(failure, at) {
-  const { kind, httpStatus, code, requestId, model, turn, bodyBytes, policySignal, receivedAt, rejectionUnclassified,
+  const { kind, httpStatus, code, requestId, clientRequestId, model, turn, bodyBytes, policySignal, receivedAt, rejectionUnclassified,
     parameter, stage } = failure;
-  return { kind, httpStatus, code, requestId, model, role: 'Product Owner', parameter, stage,
+  return { kind, httpStatus, code, requestId, clientRequestId, model, role: 'Product Owner', parameter, stage,
     turn: turn ?? failure.request?.turn, bodyBytes: bodyBytes ?? failure.request?.bodyBytes,
     policySignal, receivedAt: receivedAt ?? at, rejectionUnclassified };
 }
