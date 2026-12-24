@@ -866,6 +866,11 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             return await recoverTarget('The target advanced before PR publication. Integrate and verify again.');
           }
           mission.pr = await remote.publish(mission, { signal });
+          if (mission.pr.recoveredPublication) {
+            record(mission, 'Runtime', 'Recovered the pull request after an unconfirmed publication response', {
+              url: mission.pr.url, candidate: mission.candidate
+            });
+          }
           checkTime();
           if (!await requireCurrentBase()) {
             return await recoverTarget('The target advanced during PR publication. Integrate and verify again.');
