@@ -70,6 +70,12 @@ export function missionStore(data, prices = modelPrices()) {
     SELECT sequence, body FROM conversation_event WHERE conversation_id = ? AND sequence > ? AND sequence <= ?
     ORDER BY sequence LIMIT 32
   `);
+  const lastProviderEvent = db.prepare(`
+    SELECT json_extract(body, '$.message') AS message FROM conversation_event
+    WHERE conversation_id = ? AND json_extract(body, '$.replyAttemptId') = ?
+      AND json_extract(body, '$.message') IN ('Model request started', 'Model response')
+    ORDER BY sequence DESC LIMIT 1
+  `);
   const allConversations = db.prepare(`
     SELECT body FROM conversation WHERE json_extract(body, '$.status') = 'working'
       OR json_type(body, '$.deferredReplyEvent') = 'object'
@@ -235,6 +241,8 @@ export function missionStore(data, prices = modelPrices()) {
       const row = getConversation.get(id);
       return row && parse(row);
     },
+    providerReplyPending: (id, attemptId) =>
+      lastProviderEvent.get(id, attemptId)?.message === 'Model request started',
     pendingConversations: () => allConversations.all().map(parse),
     conversationSummaries: () => conversationSummaries.all().map(parse),
     conversationMissions: id => conversationMissions.all(id).map(parse),

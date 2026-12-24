@@ -109,13 +109,19 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   const pending = new Map();
   const unsaved = new Map();
   const uncertainReplies = new Map(store.unresolvedReplies?.());
+  const savedJournals = new Set(uncertainReplies.keys());
+  const reconcileAfter = new Map();
   const interrupted = [];
   let closed = false;
   const matchesTarget = thread => !thread.target ||
     (thread.target.repository === repository && thread.target.base === base);
   function read(id) {
     if (uncertainReplies.has(id) && !resolveReplyCommit(id) && !unsaved.has(id)) {
-      throw Object.assign(new Error('The factory is checking whether the previous Product Owner reply was saved.'), { status: 503 });
+      const outcome = uncertainReplies.get(id);
+      const message = outcome?.event?.replyAttemptId ?
+        'The factory is checking whether the previous Product Owner reply was saved.' :
+        `Check FACTORY_DATA/conversation-outcome-${id}.json and restart the factory. The previous reply outcome could not be read.`;
+      throw Object.assign(new Error(message), { status: 503 });
     }
     const problem = unsaved.get(id);
     return problem ? { ...problem, messages: [...problem.messages] } : store.readConversation(id);
@@ -128,14 +134,17 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
       saveReplyEvent(conversation, conversation.deferredReplyEvent);
       continue;
     }
-    const blocked = reviewRequired(conversation.error?.failure);
+    const requestUnconfirmed = conversation.activeReplyAttemptId &&
+      store.providerReplyPending?.(conversation.id, conversation.activeReplyAttemptId);
+    const blocked = reviewRequired(conversation.error?.failure) || requestUnconfirmed;
     const source = conversation.messages.at(-1);
     const shouldRecover = !blocked && !conversation.cancelRequested && matchesTarget(conversation) && recoverOnStartup && !conversation.recoveredOnStartup &&
       source?.role === 'Human';
     if (!shouldRecover) {
       conversation.status = blocked ? 'blocked' : 'interrupted';
-      conversation.error ??= { message: conversation.cancelRequested ? stoppedReply :
-        'The factory restarted before the Product Owner replied.' };
+      conversation.error ??= { message: requestUnconfirmed ?
+        'The provider request outcome was not saved before restart. Review the execution log for this reply.' :
+        conversation.cancelRequested ? stoppedReply : 'The factory restarted before the Product Owner replied.' };
       delete conversation.cancelRequested;
     }
     const replyAttemptId = conversation.activeReplyAttemptId;
@@ -172,7 +181,8 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     for (const id of uncertainReplies.keys()) resolveReplyCommit(id);
     return store.conversationSummaries().map(summary => {
       const problem = unsaved.get(summary.id);
-      return problem ? { ...summary, status: problem.status, updatedAt: problem.updatedAt } : summary;
+      if (problem) return { ...summary, status: problem.status, updatedAt: problem.updatedAt };
+      return uncertainReplies.has(summary.id) ? { ...summary, status: 'blocked' } : summary;
     });
   }
   function get(id, after = 0) {
@@ -186,10 +196,11 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   }
 
   function log(id) {
-    const saved = read(id);
+    const outcomeUnresolved = uncertainReplies.has(id) && !resolveReplyCommit(id);
+    const saved = unsaved.get(id) ?? store.readConversation(id);
     if (!saved) return;
     const { deferredTurnEvents = [], deferredReplyEvent } = saved;
-    const thread = { ...publicThread(saved), target: saved.target ?? target };
+    const thread = { ...publicThread(saved), target: saved.target ?? target, ...(outcomeUnresolved && { outcomeUnresolved }) };
     const storedEvents = store.conversationEvents(id);
     return { thread, events: (function* () {
       yield* storedEvents;
@@ -441,32 +452,46 @@ Inspect relevant files before you respond, and cite their paths and relevant che
   }
 
   function journalReplyOutcome(id, outcome) {
-    if (!outcome) return;
-    try { store.saveUnresolvedReply?.(id, outcome); }
-    catch (error) { console.error(`Could not retain conversation outcome ${id}: ${error.message}`); }
+    if (!outcome || savedJournals.has(id) || !store.saveUnresolvedReply) return;
+    try {
+      store.saveUnresolvedReply(id, outcome);
+      savedJournals.add(id);
+    } catch (error) {
+      console.error(`Could not retain conversation outcome ${id}: ${error.message}`);
+    }
   }
 
-  function resolveReplyCommit(id) {
+  function resolveReplyCommit(id, force = false) {
     const outcome = uncertainReplies.get(id);
-    if (!outcome?.event?.replyAttemptId) return false;
+    if (!outcome?.event?.replyAttemptId || (!force && Date.now() < reconcileAfter.get(id))) return false;
+    const postpone = () => {
+      reconcileAfter.set(id, Date.now() + 5000);
+      return false;
+    };
     const { event, status, deferredTurnEvents } = outcome;
     let saved;
     try { saved = store.readConversation(id); }
-    catch { return false; }
+    catch { return postpone(); }
     if (saved?.activeReplyAttemptId === event.replyAttemptId) {
       const failed = { ...saved, status, updatedAt: event.at, error: event.evidence, deferredTurnEvents };
       delete failed.activeReplyAttemptId;
       delete failed.cancelRequested;
-      if (!saveReplyEvent(failed, event)) return false;
+      if (!saveReplyEvent(failed, event)) return postpone();
     }
     uncertainReplies.delete(id);
+    reconcileAfter.delete(id);
     clearReplyJournal(id);
     return true;
   }
 
   function clearReplyJournal(id) {
-    try { store.removeUnresolvedReply?.(id); }
-    catch (error) { console.error(`Could not remove resolved conversation outcome ${id}: ${error.message}`); }
+    if (!savedJournals.has(id)) return;
+    try {
+      store.removeUnresolvedReply(id);
+      savedJournals.delete(id);
+    } catch (error) {
+      console.error(`Could not remove resolved conversation outcome ${id}: ${error.message}`);
+    }
   }
 
   function saveReplyEvent(conversation, event) {
@@ -541,7 +566,7 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       for (const { controller } of running) controller.abort(new Error('The factory stopped.'));
       await Promise.allSettled(running.map(({ task }) => task));
       for (const [id, outcome] of uncertainReplies) {
-        if (!resolveReplyCommit(id)) journalReplyOutcome(id, outcome);
+        if (!resolveReplyCommit(id, true)) journalReplyOutcome(id, outcome);
       }
       for (const conversation of unsaved.values()) {
         if (conversation.deferredReplyEvent) saveReplyEvent(conversation, conversation.deferredReplyEvent);
