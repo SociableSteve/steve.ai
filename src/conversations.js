@@ -4,7 +4,8 @@ import { providerRequestPending } from './models.js';
 import { repositoryGuidanceInstructions } from './repository-guidance.js';
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
-const publicThread = ({ activeReplyAttemptId, deferredReplyEvent, deferredTurnEvents, ...thread }) => thread;
+const publicThread = ({ activeReplyAttemptId, deferredReplyEvent, deferredTurnEvents, safeReplyRecovery,
+  providerEvidencePending, ...thread }) => thread;
 const stoppedReply = 'The Product Owner reply was stopped.';
 const pendingQuestion = mission => mission.status === 'clarification' && !mission.archived && mission.productQuestion;
 const uuid = value => typeof value === 'string' &&
@@ -119,73 +120,105 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   const uncertainReplies = new Map(store.unresolvedReplies?.());
   const savedJournals = new Map([...uncertainReplies].map(([id, outcome]) => [id, outcome?.event?.replyAttemptId]));
   const reconcileAfter = new Map();
-  const interrupted = [];
+  const interrupted = new Map();
+  const evidenceRetries = new Map();
+  const evidenceUnavailable = Symbol('Unavailable provider evidence');
   const persistenceBackoffMs = 5000;
   const unconfirmedReply = 'The provider request outcome was not saved. Review the execution log for this reply.';
+  const reviewMessage = failure => reviewRequired(failure) ? 'The provider rejection in this conversation requires review' :
+    'The unconfirmed provider request outcome requires review';
   let persistenceTimer;
   let closed = false;
+  let initializing = true;
   const matchesTarget = thread => !thread.target ||
     (thread.target.repository === repository && thread.target.base === base);
+  const canRecoverReply = thread => recoverOnStartup && !thread.recoveredOnStartup && !thread.cancelRequested &&
+    !reviewRequired(thread.error?.failure) && matchesTarget(thread) && thread.messages.at(-1)?.role === 'Human';
   function providerOutcomeUnconfirmed(id, attemptId) {
     try { return store.providerReplyPending?.(id, attemptId); }
     catch (error) {
       console.error(`Could not verify the provider outcome for conversation ${id}: ${error.message}`);
-      return true;
+      return evidenceUnavailable;
     }
   }
-  function read(id) {
-    if (uncertainReplies.has(id) && !resolveReplyCommit(id) && !unsaved.has(id)) {
+  function read(id, { acceptanceOnly = false } = {}) {
+    if (!acceptanceOnly && uncertainReplies.has(id) && !resolveReplyCommit(id) && !unsaved.has(id)) {
       const outcome = uncertainReplies.get(id);
-      const message = outcome?.event?.replyAttemptId ?
+      const message = outcome?.event?.replyAttemptId || outcome?.stageValidationPending ?
         'The factory is checking whether the previous Product Owner reply was saved.' :
-        `Check FACTORY_DATA/conversation-outcome-${id}.json and restart the factory. The previous reply outcome could not be read.`;
+        `Check FACTORY_DATA for files beginning with conversation-outcome-${id}.json and restart the factory. The previous reply outcome could not be read.`;
       throw Object.assign(new Error(message), { status: 503 });
     }
-    const problem = unsaved.get(id);
+    const problem = unsaved.get(id) ?? evidenceRetries.get(id);
     return problem ? { ...problem, messages: [...problem.messages] } : store.readConversation(id);
   }
 
-  for (const id of uncertainReplies.keys()) resolveReplyCommit(id);
-  for (const conversation of store.pendingConversations()) {
-    if (uncertainReplies.has(conversation.id)) continue;
-    if (conversation.deferredReplyEvent) {
-      saveReplyEvent(conversation, conversation.deferredReplyEvent);
-      continue;
+  function recoverInterrupted(conversation) {
+    const requestUnconfirmed = !conversation.cancelRequested && !reviewRequired(conversation.error?.failure) && (!conversation.safeReplyRecovery &&
+      (!conversation.activeReplyAttemptId || providerOutcomeUnconfirmed(conversation.id, conversation.activeReplyAttemptId)));
+    if (requestUnconfirmed === evidenceUnavailable) {
+      conversation.status = 'blocked';
+      conversation.providerEvidencePending = true;
+      conversation.error = { message: unconfirmedReply };
+      evidenceRetries.set(conversation.id, conversation);
+      try { store.saveConversation(conversation); }
+      catch (error) { console.error(`Could not retain the pending provider evidence check: ${error.message}`); }
+      schedulePersistence();
+      return;
     }
-    const requestUnconfirmed = !conversation.cancelRequested && conversation.activeReplyAttemptId &&
-      providerOutcomeUnconfirmed(conversation.id, conversation.activeReplyAttemptId);
+    evidenceRetries.delete(conversation.id);
+    if (conversation.providerEvidencePending) {
+      conversation.status = 'working';
+      delete conversation.providerEvidencePending;
+      delete conversation.error;
+    }
     const blocked = reviewRequired(conversation.error?.failure) || requestUnconfirmed;
     const source = conversation.messages.at(-1);
-    const shouldRecover = !blocked && !conversation.cancelRequested && matchesTarget(conversation) && recoverOnStartup && !conversation.recoveredOnStartup &&
-      source?.role === 'Human';
+    if (conversation.status !== 'working') return;
+    const shouldRecover = !blocked && canRecoverReply(conversation);
     if (!shouldRecover) {
       conversation.status = blocked ? 'blocked' : 'interrupted';
       conversation.error ??= { message: requestUnconfirmed ?
         unconfirmedReply :
-        conversation.cancelRequested ? stoppedReply : 'The factory restarted before the Product Owner replied.' };
+        conversation.cancelRequested ? stoppedReply : 'The factory restarted before the Product Owner replied.',
+        ...(requestUnconfirmed?.evidence && { failure: diagnostics({
+          ...requestUnconfirmed.evidence, kind: 'model-transport'
+        }, requestUnconfirmed.at) }) };
       delete conversation.cancelRequested;
     }
     const replyAttemptId = conversation.activeReplyAttemptId;
     delete conversation.activeReplyAttemptId;
+    if (shouldRecover) conversation.safeReplyRecovery = true;
+    else delete conversation.safeReplyRecovery;
     if (replyAttemptId) {
       const saved = saveReplyEvent(conversation, {
         at: new Date().toISOString(), role: 'Runtime', message: 'Product Owner reply interrupted',
         evidence: conversation.error ?? { message: 'The factory restarted before this reply attempt completed.' },
         replyAttemptId, sourceMessageId: source?.id
       });
-      if (!saved) continue;
+      if (!saved) return;
     } else if (!shouldRecover) {
       try { store.saveConversation(conversation); }
       catch (error) { reportPersistenceFailure(conversation, error); }
     }
-    if (shouldRecover) interrupted.push(conversation);
+    if (shouldRecover) {
+      if (initializing) interrupted.set(conversation.id, conversation);
+      else finishDelayedRecovery(conversation);
+    }
   }
+  for (const id of uncertainReplies.keys()) resolveReplyCommit(id);
+  for (const conversation of store.pendingConversations()) {
+    if (uncertainReplies.has(conversation.id)) continue;
+    if (conversation.deferredReplyEvent && !saveReplyEvent(conversation, conversation.deferredReplyEvent)) continue;
+    if (conversation.status === 'working' || conversation.providerEvidencePending) recoverInterrupted(conversation);
+  }
+  initializing = false;
 
   function create(id = randomUUID()) {
     const at = new Date().toISOString();
     if (closed) throw new Error('The factory is stopping');
     if (!uuid(id)) throw new Error('Enter a valid conversation ID');
-    const saved = read(id);
+    const saved = read(id, { acceptanceOnly: true }) ?? read(id);
     if (saved) {
       if (!matchesTarget(saved)) throw new Error('This conversation belongs to a different repository or base branch');
       return publicThread(saved);
@@ -198,7 +231,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   function list() {
     for (const id of uncertainReplies.keys()) resolveReplyCommit(id);
     return store.conversationSummaries().map(summary => {
-      const problem = unsaved.get(summary.id);
+      const problem = unsaved.get(summary.id) ?? evidenceRetries.get(summary.id);
       if (problem) return { ...summary, status: problem.status, updatedAt: problem.updatedAt };
       return uncertainReplies.has(summary.id) ? { ...summary, status: 'blocked' } : summary;
     });
@@ -215,7 +248,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
 
   function log(id) {
     const outcomeUnresolved = uncertainReplies.has(id) && !resolveReplyCommit(id);
-    const saved = unsaved.get(id) ?? store.readConversation(id);
+    const saved = unsaved.get(id) ?? evidenceRetries.get(id) ?? store.readConversation(id);
     if (!saved) return;
     const journal = outcomeUnresolved && uncertainReplies.get(id);
     const matchingOutcome = journal?.event?.replyAttemptId && journal.event.replyAttemptId === saved.activeReplyAttemptId ? journal : undefined;
@@ -226,30 +259,45 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
       : saved;
     const thread = { ...publicThread(snapshot), target: saved.target ?? target, ...(outcomeUnresolved && { outcomeUnresolved }) };
     const storedEvents = store.conversationEvents(id);
+    const deferredEvents = deferredReplyEvent ? [...deferredTurnEvents, deferredReplyEvent] : deferredTurnEvents;
     return { thread, events: (function* () {
-      yield* storedEvents;
-      yield* deferredTurnEvents;
-      if (deferredReplyEvent) yield deferredReplyEvent;
+      const pendingIds = new Set(deferredEvents.map(event => event.eventId).filter(Boolean));
+      for (const event of storedEvents) {
+        pendingIds.delete(event.eventId);
+        yield event;
+      }
+      for (const event of deferredEvents) {
+        if (!event.eventId || pendingIds.delete(event.eventId)) yield event;
+      }
     })() };
   }
 
   function rename(id, title) {
     if (closed) throw new Error('The factory is stopping');
-    const conversation = pending.get(id)?.conversation ?? read(id);
+    const saved = pending.get(id)?.conversation ?? read(id);
+    const conversation = pending.get(id)?.conversation ?? saved;
     if (!conversation) throw new Error('Conversation not found');
     if (!matchesTarget(conversation)) throw new Error('This conversation belongs to a different repository or base branch');
-    flushReplyEvent(conversation);
     const name = typeof title === 'string' ? title.trim().replace(/\s+/g, ' ').toWellFormed() : '';
     if (!name || name.length > 64) throw new Error('Enter a conversation name of up to 64 characters');
-    conversation.title = name;
-    conversation.customTitle = true;
-    conversation.updatedAt = new Date().toISOString();
-    store.saveConversation(conversation);
+    flushReplyEvent(conversation);
+    const renamed = { ...conversation, title: name, customTitle: true, updatedAt: new Date().toISOString() };
+    try { store.saveConversation(renamed); }
+    catch (error) {
+      if (conversation.safeReplyRecovery) {
+        unsaved.set(id, conversation);
+        schedulePersistence();
+      }
+      throw error;
+    }
+    Object.assign(conversation, renamed);
+    if (evidenceRetries.has(id)) evidenceRetries.set(id, conversation);
     unsaved.delete(id);
+    finishDelayedRecovery(conversation);
     return { id, title: name };
   }
 
-  async function respond(conversation, controller) {
+  async function respond(conversation, controller, timer) {
     const signal = controller.signal;
     const replyAttemptId = conversation.activeReplyAttemptId;
     const sourceMessageId = conversation.messages.at(-1)?.id;
@@ -287,7 +335,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
         const prompt = repositoryGuidance ? `${instructions}\n${repositoryGuidanceInstructions}` : instructions;
         function recordStart(message, evidence) {
           store.appendConversationEvent(conversation.id, {
-            at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
+            eventId: randomUUID(), at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
             replyAttemptId, sourceMessageId
           });
         }
@@ -307,7 +355,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
             recordStart('Shell command started', evidence);
           },
           record(message, evidence) {
-            const event = { at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
+            const event = { eventId: randomUUID(), at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
               replyAttemptId, sourceMessageId };
             requestPending = providerRequestPending(event) ?? requestPending;
             turnEvents.push(event);
@@ -380,42 +428,53 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         }
       } else store.saveConversation(complete);
     } catch (error) {
-      const observed = turnEvents.findLast(event => event.evidence?.kind === error.failure?.kind &&
-        event.evidence?.requestId === error.failure?.requestId);
-      const storedFailure = conversation.error?.failure;
-      const failure = reviewRequired(error.failure) || (!storedFailure && error.failure)
-        ? diagnostics(error.failure, observed?.at ?? storedFailure?.receivedAt) : storedFailure;
-      const requiresReview = reviewRequired(failure);
-      const cancelled = conversation.cancelRequested === true;
-      const requestUnconfirmed = !cancelled && !requiresReview && requestPending;
-      const blocked = requiresReview || requestUnconfirmed;
-      delete conversation.activeReplyAttemptId;
-      const interrupted = !blocked && (closed || cancelled);
-      const at = new Date().toISOString();
-      const evidence = { message: requiresReview ? (conversation.error?.message ?? error.message) :
-        requestUnconfirmed ? unconfirmedReply : cancelled ? stoppedReply : signal.aborted ? signal.reason.message : error.message, failure };
-      if (!closed || blocked || cancelled) {
-        conversation.status = blocked ? 'blocked' : cancelled ? 'interrupted' : 'failed';
-        delete conversation.cancelRequested;
-        conversation.updatedAt = at;
-        conversation.error = evidence;
-      }
-      const event = {
-        at, role: 'Runtime', message: interrupted ? 'Product Owner reply interrupted' : 'Product Owner reply failed',
-        evidence, replyAttemptId, sourceMessageId
-      };
-      if (reply) {
-        // The reply and a queued mission can commit before starting the mission
-        // fails. Keep the original failure pending until the attempt can be read.
-        const outcome = {
-          event, status: conversation.status === 'working' ? 'interrupted' : conversation.status,
-          deferredTurnEvents: conversation.deferredTurnEvents
+      try {
+        const observed = turnEvents.findLast(event => event.evidence?.kind === error.failure?.kind &&
+          event.evidence?.requestId === error.failure?.requestId);
+        const storedFailure = conversation.error?.failure;
+        const interruption = requestPending && (conversation.deferredTurnEvents?.findLast(event =>
+          event.message === 'Model transport failed') ?? turnEvents.findLast(event => event.message === 'Model request interrupted'));
+        const failure = reviewRequired(error.failure) || (!storedFailure && error.failure)
+          ? diagnostics(error.failure, observed?.at ?? storedFailure?.receivedAt) : storedFailure ??
+            (interruption && diagnostics({ ...interruption.evidence, kind: 'model-transport' }, interruption.at) || undefined);
+        const requiresReview = reviewRequired(failure);
+        const cancelled = conversation.cancelRequested === true;
+        const requestUnconfirmed = !cancelled && !requiresReview && requestPending;
+        const blocked = requiresReview || requestUnconfirmed;
+        delete conversation.activeReplyAttemptId;
+        if (closed && !blocked && !cancelled) conversation.safeReplyRecovery = true;
+        const interrupted = !blocked && (closed || cancelled);
+        const at = new Date().toISOString();
+        const evidence = { message: requiresReview ? (conversation.error?.message ?? error.message) :
+          requestUnconfirmed ? unconfirmedReply : cancelled ? stoppedReply : signal.aborted ? signal.reason.message : error.message, failure };
+        if (!closed || blocked || cancelled) {
+          conversation.status = blocked ? 'blocked' : cancelled ? 'interrupted' : 'failed';
+          delete conversation.cancelRequested;
+          conversation.updatedAt = at;
+          conversation.error = evidence;
+        }
+        const event = {
+          eventId: randomUUID(), at, role: 'Runtime', message: interrupted ? 'Product Owner reply interrupted' : 'Product Owner reply failed',
+          evidence, replyAttemptId, sourceMessageId
         };
-        uncertainReplies.set(conversation.id, outcome);
-        if (!resolveReplyCommit(conversation.id)) journalReplyOutcome(conversation.id, outcome);
-      } else {
-        saveReplyEvent(conversation, event);
+        if (reply) {
+          // The reply and a queued mission can commit before starting the mission
+          // fails. Keep the original failure pending until the attempt can be read.
+          const outcome = {
+            event, status: conversation.status === 'working' ? 'interrupted' : conversation.status,
+            deferredTurnEvents: conversation.deferredTurnEvents
+          };
+          uncertainReplies.set(conversation.id, outcome);
+          if (!resolveReplyCommit(conversation.id)) journalReplyOutcome(conversation.id, outcome);
+        } else {
+          saveReplyEvent(conversation, event);
+        }
+      } catch (persistenceError) {
+        reportPersistenceFailure(conversation, persistenceError);
       }
+    } finally {
+      clearTimeout(timer);
+      pending.delete(conversation.id);
     }
   }
 
@@ -428,19 +487,20 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         productQuestions.some(item => !uuid(item?.missionId) || !uuid(item?.questionId)))) {
       throw new Error('Enter valid displayed product question IDs');
     }
-    const conversation = read(id);
-    if (!conversation) throw new Error('Conversation not found');
-    if (!matchesTarget(conversation)) throw new Error('This conversation belongs to a different repository or base branch');
+    const saved = read(id, { acceptanceOnly: true });
+    if (!saved) throw new Error('Conversation not found');
+    if (!matchesTarget(saved)) throw new Error('This conversation belongs to a different repository or base branch');
     const content = request.trim();
-    const accepted = conversation.messages.find(message => message.id === requestId);
+    const accepted = saved.messages.find(message => message.id === requestId);
     if (accepted) {
       if (accepted.role !== 'Human' || accepted.text !== content) {
         throw Object.assign(new Error('This message request ID has already been accepted with different content'), { status: 409 });
       }
-      return conversation.id;
+      return saved.id;
     }
-    if (pending.has(id)) throw new Error('The Product Owner is still replying in this conversation');
-    if (conversation.status === 'blocked') throw new Error('The provider rejection in this conversation requires review');
+    const conversation = uncertainReplies.has(id) ? read(id) : saved;
+    if (pending.has(id) || conversation.safeReplyRecovery) throw new Error('The Product Owner is still replying in this conversation');
+    if (conversation.status === 'blocked') throw new Error(reviewMessage(conversation.error?.failure));
     flushReplyEvent(conversation);
     if (!conversation.messages.length && !conversation.customTitle) {
       const title = content.split(/[\r\n]/, 1)[0];
@@ -458,28 +518,28 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     conversation.status = 'working';
     conversation.updatedAt = new Date().toISOString();
     conversation.activeReplyAttemptId = randomUUID();
+    delete conversation.safeReplyRecovery;
     delete conversation.error;
     store.saveConversation(conversation);
     unsaved.delete(conversation.id);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error('The Product Owner response reached the time limit.')), maxRunMs);
     timer.unref();
-    const task = Promise.resolve().then(() => respond(conversation, controller))
-      .catch(error => reportPersistenceFailure(conversation, error))
-      .finally(() => {
-        clearTimeout(timer);
-        pending.delete(conversation.id);
-      });
+    const task = Promise.resolve().then(() => respond(conversation, controller, timer));
     pending.set(conversation.id, { controller, task, conversation });
     return conversation.id;
   }
 
   function reportPersistenceFailure(conversation, error) {
     const failure = conversation.error?.failure;
-    conversation.status = conversation.status === 'blocked' || reviewRequired(failure) ? 'blocked' :
-      conversation.deferredReplyEvent?.message === 'Product Owner reply interrupted' ? 'interrupted' : 'failed';
+    conversation.status = conversation.safeReplyRecovery ? 'working' :
+      conversation.status === 'blocked' || reviewRequired(failure) ? 'blocked' :
+      conversation.status === 'interrupted' || conversation.deferredReplyEvent?.message === 'Product Owner reply interrupted'
+        ? 'interrupted' : 'failed';
     conversation.updatedAt = new Date().toISOString();
-    conversation.error = { message: 'The factory could not save the Product Owner reply.', failure };
+    if (conversation.error?.message !== stoppedReply) {
+      conversation.error = { message: 'The factory could not save the Product Owner reply.', failure };
+    }
     delete conversation.activeReplyAttemptId;
     console.error(`Conversation ${conversation.id} could not persist its reply: ${error.message}`);
     let durable = false;
@@ -496,19 +556,28 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
 
   function schedulePersistence() {
     if (closed || persistenceTimer ||
-        (!unsaved.size && ![...uncertainReplies.values()].some(outcome => outcome?.event?.replyAttemptId))) return;
+        (!unsaved.size && !evidenceRetries.size && ![...uncertainReplies.values()].some(outcome =>
+          outcome?.event?.replyAttemptId || outcome?.stageValidationPending))) return;
     persistenceTimer = setTimeout(() => {
       persistenceTimer = undefined;
       for (const [id, outcome] of uncertainReplies) {
         if (!resolveReplyCommit(id)) journalReplyOutcome(id, outcome);
       }
+      for (const [id, snapshot] of evidenceRetries) {
+        try {
+          const current = store.readConversation(id);
+          if (current?.activeReplyAttemptId === snapshot.activeReplyAttemptId) recoverInterrupted(current);
+          else evidenceRetries.delete(id);
+        } catch (error) { console.error(`Could not recheck provider evidence for ${id}: ${error.message}`); }
+      }
       for (const [id, conversation] of unsaved) {
         if (conversation.deferredReplyEvent) {
-          saveReplyEvent(conversation, conversation.deferredReplyEvent);
+          if (saveReplyEvent(conversation, conversation.deferredReplyEvent)) finishDelayedRecovery(conversation);
         } else {
           try {
             store.saveConversation(conversation);
             unsaved.delete(id);
+            finishDelayedRecovery(conversation);
           } catch { /* Retry when storage is available. */ }
         }
       }
@@ -529,26 +598,54 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
   }
 
   function resolveReplyCommit(id, force = false) {
-    const outcome = uncertainReplies.get(id);
-    if (!outcome?.event?.replyAttemptId || (!force && Date.now() < reconcileAfter.get(id))) return false;
+    let outcome = uncertainReplies.get(id);
+    if (!force && Date.now() < reconcileAfter.get(id)) return false;
     const postpone = () => {
       reconcileAfter.set(id, Date.now() + persistenceBackoffMs);
       schedulePersistence();
       return false;
     };
-    const { event, status, deferredTurnEvents } = outcome;
+    if (outcome?.stageValidationPending) {
+      let staged;
+      try { staged = store.unresolvedReplies(id).find(([key]) => key === id); }
+      catch { return postpone(); }
+      outcome = staged?.[1];
+      if (outcome?.stageValidationPending) return postpone();
+      if (!staged) {
+        let saved;
+        try { saved = store.readConversation(id); }
+        catch { return postpone(); }
+        uncertainReplies.delete(id);
+        reconcileAfter.delete(id);
+        clearReplyJournal(id);
+        if (!initializing && !closed && saved && !pending.has(id) && !saved.deferredReplyEvent &&
+            (saved.status === 'working' || saved.providerEvidencePending)) recoverInterrupted(saved);
+        return true;
+      }
+      uncertainReplies.set(id, outcome);
+    }
+    if (!outcome?.event?.replyAttemptId) return false;
+    const { event, status, deferredTurnEvents, safeReplyRecovery } = outcome;
     let saved;
     try { saved = store.readConversation(id); }
     catch { return postpone(); }
     if (saved?.activeReplyAttemptId === event.replyAttemptId) {
-      const failed = { ...saved, status, updatedAt: event.at, error: event.evidence, deferredTurnEvents };
+      const stopped = safeReplyRecovery && saved.cancelRequested;
+      const safe = safeReplyRecovery && !stopped;
+      const failed = { ...saved, status: safe ? 'working' : status, updatedAt: event.at,
+        error: stopped ? { message: stoppedReply } : safe ? undefined : event.evidence, deferredTurnEvents,
+        safeReplyRecovery: safe || undefined };
       delete failed.activeReplyAttemptId;
       delete failed.cancelRequested;
       if (!saveReplyEvent(failed, event)) return postpone();
+      saved = failed;
     }
     uncertainReplies.delete(id);
     reconcileAfter.delete(id);
     clearReplyJournal(id);
+    if (saved && !closed && !initializing && !pending.has(id) && !saved.deferredReplyEvent && !saved.safeReplyRecovery &&
+        (saved.status === 'working' || saved.providerEvidencePending)) recoverInterrupted(saved);
+    else if (saved) finishDelayedRecovery(saved);
     return true;
   }
 
@@ -563,8 +660,9 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
   }
 
   function saveReplyEvent(conversation, event) {
+    event.eventId ??= randomUUID();
     const { deferredReplyEvent, deferredTurnEvents, ...snapshot } = conversation;
-    if (deferredReplyEvent && snapshot.status !== 'working') snapshot.error = event.evidence;
+    if (deferredReplyEvent && snapshot.status !== 'working' && snapshot.error?.message !== stoppedReply) snapshot.error = event.evidence;
     try {
       if (deferredTurnEvents?.length) store.appendConversationEvents(conversation.id, [...deferredTurnEvents, event], snapshot);
       else store.appendConversationEvent(conversation.id, event, snapshot);
@@ -583,7 +681,8 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       const durable = reportPersistenceFailure(conversation, error);
       if (!durable && event.replyAttemptId) {
         journalReplyOutcome(conversation.id, {
-          event, status: snapshot.status === 'working' ? 'interrupted' : snapshot.status, deferredTurnEvents
+          event, status: snapshot.status === 'working' ? 'interrupted' : snapshot.status, deferredTurnEvents,
+          ...(snapshot.safeReplyRecovery && { safeReplyRecovery: true })
         });
       }
       return false;
@@ -599,7 +698,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
   function retry(id) {
     const conversation = read(id);
     if (conversation?.status === 'blocked' || reviewRequired(conversation?.error?.failure)) {
-      throw new Error('The provider rejection in this conversation requires review');
+      throw new Error(reviewMessage(conversation?.error?.failure));
     }
     if (conversation && !matchesTarget(conversation)) throw new Error('This conversation belongs to a different repository or base branch');
     if (!conversation || pending.has(id) || !['failed', 'interrupted'].includes(conversation.status) ||
@@ -614,7 +713,28 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
   function cancel(id) {
     if (closed) throw new Error('The factory is stopping');
     const running = pending.get(id);
-    if (!running) throw new Error('This conversation has no active reply to stop');
+    if (!running) {
+      const conversation = unsaved.get(id) ?? store.readConversation(id);
+      if (!conversation || !matchesTarget(conversation)) throw new Error('This conversation has no active reply to stop');
+      if (!conversation.safeReplyRecovery) {
+        const outcome = uncertainReplies.get(id);
+        if (!outcome?.safeReplyRecovery || outcome.event.replyAttemptId !== conversation.activeReplyAttemptId) {
+          throw new Error('This conversation has no active reply to stop');
+        }
+        store.saveConversation({ ...conversation, cancelRequested: true });
+        return id;
+      }
+      const stopped = { ...conversation, status: 'interrupted', updatedAt: new Date().toISOString(),
+        error: { message: stoppedReply } };
+      delete stopped.safeReplyRecovery;
+      store.saveConversation(stopped);
+      interrupted.delete(id);
+      if (stopped.deferredReplyEvent) {
+        unsaved.set(id, stopped);
+        schedulePersistence();
+      } else unsaved.delete(id);
+      return id;
+    }
     if (!running.conversation.cancelRequested) {
       store.saveConversation({ ...running.conversation, cancelRequested: true });
       running.conversation.cancelRequested = true;
@@ -623,14 +743,27 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     return id;
   }
 
-  if (interrupted.length) queueMicrotask(() => {
-    if (closed) return;
-    for (const conversation of interrupted) {
-      conversation.recoveredOnStartup = true;
-      try { start(conversation); }
-      catch (error) { reportPersistenceFailure(conversation, error); }
+  function recoverReply(conversation) {
+    if (closed || pending.has(conversation.id)) return;
+    conversation.recoveredOnStartup = true;
+    try { start(conversation); }
+    catch (error) { reportPersistenceFailure(conversation, error); }
+  }
+  function finishDelayedRecovery(conversation) {
+    if (closed || initializing || !conversation.safeReplyRecovery || conversation.deferredReplyEvent ||
+        pending.has(conversation.id)) return;
+    interrupted.delete(conversation.id);
+    if (canRecoverReply(conversation)) {
+      recoverReply(conversation);
+      return;
     }
-  });
+    delete conversation.safeReplyRecovery;
+    conversation.status = 'interrupted';
+    conversation.error = { message: 'The factory restarted before the Product Owner replied.' };
+    try { store.saveConversation(conversation); }
+    catch (error) { reportPersistenceFailure(conversation, error); }
+  }
+  if (interrupted.size) queueMicrotask(() => interrupted.forEach(finishDelayedRecovery));
 
   return {
     create, get, list, log, rename, submit, retry, cancel,

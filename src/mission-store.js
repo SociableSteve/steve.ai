@@ -1,13 +1,20 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { dirname, join, parse as parsePath, resolve } from 'node:path';
+import { basename, dirname, join, parse as parsePath, resolve } from 'node:path';
 import { accumulateAgentTotals, accumulateModelTotals, estimateModelCost, modelPrices, providerRequestPending } from './models.js';
 
 const outcomeName = /^conversation-outcome-([0-9a-f-]{36})\.json$/i;
+const stagedOutcomeName = /^conversation-outcome-([0-9a-f-]{36})\.json\.[0-9a-f-]{36}$/i;
 const quietEvents = new Set(['Model response', 'Reported delivery outcome', 'Recorded product guidance', 'GitHub check progress changed']);
 
 export function isActivity(message) { return !quietEvents.has(message); }
+
+export function historyRange(total, { after, before, limit }) {
+  const end = before === null ? total : Math.min(before, total);
+  const start = after === null ? Math.max(0, end - limit) : Math.min(after, total);
+  return { start, end: Math.min(end, start + limit) };
+}
 
 export function missionStore(data, prices = modelPrices()) {
   const location = resolve(data);
@@ -40,6 +47,7 @@ export function missionStore(data, prices = modelPrices()) {
   }
   const pricingSignature = createHash('sha256')
     .update(JSON.stringify([...prices].sort(([a], [b]) => a.localeCompare(b))))
+    .update('agent execution counts v1')
     .digest('hex');
   const db = new DatabaseSync(databasePath);
   db.exec(`
@@ -55,6 +63,9 @@ export function missionStore(data, prices = modelPrices()) {
     CREATE INDEX IF NOT EXISTS conversation_event_attempt ON conversation_event (
       conversation_id, json_extract(body, '$.replyAttemptId'), sequence DESC
     );
+    CREATE UNIQUE INDEX IF NOT EXISTS conversation_event_identity ON conversation_event (
+      conversation_id, json_extract(body, '$.eventId')
+    );
     CREATE TABLE IF NOT EXISTS mission_event (
       mission_id TEXT NOT NULL REFERENCES mission(id),
       sequence INTEGER NOT NULL,
@@ -67,8 +78,11 @@ export function missionStore(data, prices = modelPrices()) {
   const appendConversationEvent = db.prepare(`
     INSERT INTO conversation_event
     SELECT ?, coalesce(max(sequence), 0) + 1, ? FROM conversation_event WHERE conversation_id = ?
+      ON CONFLICT (conversation_id, json_extract(body, '$.eventId')) DO NOTHING
   `);
   const lastConversationEvent = db.prepare('SELECT max(sequence) AS sequence FROM conversation_event WHERE conversation_id = ?');
+  const hasConversationEvent = db.prepare(
+    "SELECT 1 FROM conversation_event WHERE conversation_id = ? AND json_extract(body, '$.eventId') = ?");
   const conversationEventBatch = db.prepare(`
     SELECT sequence, body FROM conversation_event WHERE conversation_id = ? AND sequence > ? AND sequence <= ?
     ORDER BY sequence LIMIT 32
@@ -81,9 +95,11 @@ export function missionStore(data, prices = modelPrices()) {
   const allConversations = db.prepare(`
     SELECT body FROM conversation WHERE json_extract(body, '$.status') = 'working'
       OR json_type(body, '$.deferredReplyEvent') = 'object'
+      OR json_extract(body, '$.providerEvidencePending') = 1
   `);
   const conversationSummaries = db.prepare(`
-    SELECT json_remove(body, '$.messages', '$.error', '$.activeReplyAttemptId', '$.deferredReplyEvent', '$.deferredTurnEvents') AS body
+    SELECT json_remove(body, '$.messages', '$.error', '$.activeReplyAttemptId', '$.deferredReplyEvent', '$.deferredTurnEvents',
+      '$.safeReplyRecovery', '$.providerEvidencePending') AS body
     FROM conversation ORDER BY json_extract(body, '$.updatedAt') DESC, rowid DESC
   `);
   const conversationMissions = db.prepare(`
@@ -98,8 +114,15 @@ export function missionStore(data, prices = modelPrices()) {
     SELECT sequence, body FROM mission_event WHERE mission_id = ? AND sequence > ? AND sequence <= ?
     ORDER BY sequence LIMIT 32
   `);
+  const eventCount = db.prepare('SELECT coalesce(max(sequence), 0) AS total FROM mission_event WHERE mission_id = ?');
+  const eventRange = db.prepare(`SELECT body FROM mission_event WHERE mission_id = ?
+    AND sequence > ? AND sequence <= ? ORDER BY sequence`);
   const all = db.prepare('SELECT body FROM mission ORDER BY rowid DESC');
   const pendingGitHubWaits = db.prepare("SELECT body FROM mission WHERE json_extract(body, '$.status')  IN ('awaiting-review', 'awaiting-checks')");
+  const pendingDeployments = db.prepare(`
+    SELECT body FROM mission WHERE json_extract(body, '$.status') = 'delivered'
+      AND json_extract(body, '$.deployment.state') = 'pending'
+  `);
   const summaries = db.prepare(`
     SELECT body, coalesce((SELECT max(sequence) FROM mission_event WHERE mission_id = mission.id), 0) AS eventCount
     FROM mission WHERE coalesce(json_extract(body, '$.archived'), 0) = ? ORDER BY rowid DESC
@@ -166,8 +189,8 @@ export function missionStore(data, prices = modelPrices()) {
         save(mission);
       });
     }
-    // Reprice historical events without rewriting their evidence. A price-card
-    // change must be reflected in both the detailed history and the summaries.
+    // Recompute historical summaries after a rate or aggregation change while
+    // keeping the original evidence available in the run log.
     const staleTotals = db.prepare(`
       SELECT id FROM mission
       WHERE json_extract(body, '$.pricingSignature') IS NOT ?
@@ -202,57 +225,108 @@ export function missionStore(data, prices = modelPrices()) {
     if (!outcomeName.test(name)) throw new Error('Invalid conversation outcome ID');
     return join(location, name);
   }
+  const stagedOutcomeFiles = new Map();
+  function syncOutcomeDirectory() {
+    const directory = openSync(location, 'r');
+    try { fsyncSync(directory); }
+    finally { closeSync(directory); }
+  }
 
   function saveUnresolvedReply(id, outcome) {
     const path = outcomePath(id);
     const temporary = path + '.' + randomUUID();
+    let flushed = false;
     try {
       writeFileSync(temporary, JSON.stringify(outcome), { mode: 0o600, flag: 'wx', flush: true });
+      flushed = true;
+      const staged = stagedOutcomeFiles.get(id) ?? [];
+      stagedOutcomeFiles.set(id, [...staged, basename(temporary)]);
+      syncOutcomeDirectory();
       renameSync(temporary, path);
-      const directory = openSync(location, 'r');
-      try { fsyncSync(directory); }
-      finally { closeSync(directory); }
+      stagedOutcomeFiles.set(id, staged);
+      syncOutcomeDirectory();
     } finally {
-      rmSync(temporary, { force: true });
+      if (!flushed) rmSync(temporary, { force: true });
     }
   }
 
-  function unresolvedReplies() {
-    const results = [];
+  function readOutcome(path) {
+    const file = lstatSync(path);
+    if (!file.isFile() || file.nlink !== 1 || (owner !== undefined && (file.uid !== owner || (file.mode & 0o777) !== 0o600))) {
+      throw new Error('Conversation outcome file is not private');
+    }
+    const outcome = JSON.parse(readFileSync(path, 'utf8'));
+    const event = outcome?.event;
+    if (!['blocked', 'failed', 'interrupted'].includes(outcome?.status) ||
+        typeof event?.replyAttemptId !== 'string' || !event.replyAttemptId ||
+        !['Product Owner reply interrupted', 'Product Owner reply failed'].includes(event.message) ||
+        typeof event.at !== 'string' || !Number.isFinite(Date.parse(event.at)) ||
+        typeof event.evidence?.message !== 'string' ||
+        (outcome.safeReplyRecovery !== undefined && (outcome.safeReplyRecovery !== true ||
+          outcome.status !== 'interrupted' || event.message !== 'Product Owner reply interrupted')) ||
+        (outcome.deferredTurnEvents !== undefined && (!Array.isArray(outcome.deferredTurnEvents) ||
+          outcome.deferredTurnEvents.some(entry => !entry || typeof entry.role !== 'string' ||
+            typeof entry.message !== 'string' || typeof entry.at !== 'string' ||
+            !Number.isFinite(Date.parse(entry.at)) || entry.replyAttemptId !== event.replyAttemptId)))) {
+      throw new Error('Conversation outcome file is incomplete');
+    }
+    return outcome;
+  }
+
+  function unresolvedReplies(conversationId) {
+    const files = new Map();
     for (const name of readdirSync(location)) {
-      const match = outcomeName.exec(name);
+      const match = outcomeName.exec(name) ?? stagedOutcomeName.exec(name);
       if (!match) continue;
       const id = match[1];
+      if (conversationId !== undefined && id !== conversationId) continue;
+      if (!files.has(id)) files.set(id, []);
+      files.get(id).push(name);
+    }
+    return [...files].map(([id, names]) => {
       try {
-        const file = lstatSync(outcomePath(id));
-        if (!file.isFile() || file.nlink !== 1 || (owner !== undefined && (file.uid !== owner || (file.mode & 0o777) !== 0o600))) {
-          throw new Error('Conversation outcome file is not private');
+        const canonical = outcomePath(id);
+        const staged = names.filter(name => stagedOutcomeName.test(name));
+        if (!staged.length) return [id, readOutcome(canonical)];
+        stagedOutcomeFiles.set(id, staged);
+        const records = names.map(name => ({ name, outcome: readOutcome(join(location, name)) }));
+        let active, deferred, committed;
+        try {
+          const row = getConversation.get(id);
+          const conversation = row && parse(row);
+          active = conversation?.activeReplyAttemptId;
+          deferred = conversation?.deferredReplyEvent?.eventId;
+          committed = records.every(({ outcome }) => outcome.event.eventId &&
+            (outcome.event.eventId === deferred || hasConversationEvent.get(id, outcome.event.eventId)));
+        } catch { return [id, { stageValidationPending: true }]; }
+        if (committed) {
+          removeUnresolvedReply(id);
+          return;
         }
-        const outcome = JSON.parse(readFileSync(outcomePath(id), 'utf8'));
-        const event = outcome?.event;
-        if (!['blocked', 'failed', 'interrupted'].includes(outcome?.status) ||
-            typeof event?.replyAttemptId !== 'string' || !event.replyAttemptId ||
-            !['Product Owner reply interrupted', 'Product Owner reply failed'].includes(event.message) ||
-            typeof event.at !== 'string' || !Number.isFinite(Date.parse(event.at)) ||
-            typeof event.evidence?.message !== 'string' ||
-            (outcome.deferredTurnEvents !== undefined && !Array.isArray(outcome.deferredTurnEvents))) {
-          throw new Error('Conversation outcome file is incomplete');
+        const matching = records.filter(({ outcome }) => outcome.event.replyAttemptId === active).map(({ outcome }) => outcome);
+        if (!matching.length || records.some(({ name, outcome }) => stagedOutcomeName.test(name) && outcome.event.replyAttemptId !== active) ||
+            new Set(matching.map(outcome => JSON.stringify(outcome))).size !== 1) {
+          throw new Error('Staged conversation outcome does not identify a single active reply');
         }
-        results.push([id, outcome]);
+        return [id, matching[0]];
       } catch (error) {
         console.error(`Could not read conversation outcome ${id}: ${error.message}`);
-        // Keep this conversation out of automatic recovery until its outcome can be checked.
-        results.push([id, undefined]);
+        return [id, undefined];
       }
-    }
-    return results;
+    }).filter(Boolean);
+  }
+
+  function removeUnresolvedReply(id) {
+    rmSync(outcomePath(id), { force: true });
+    for (const name of stagedOutcomeFiles.get(id) ?? []) rmSync(join(location, name), { force: true });
+    stagedOutcomeFiles.delete(id);
   }
 
   return {
     saveConversation,
     saveUnresolvedReply,
     unresolvedReplies,
-    removeUnresolvedReply: id => rmSync(outcomePath(id), { force: true }),
+    removeUnresolvedReply,
     appendConversationEvents,
     appendConversationEvent: (id, event, updatedConversation) => appendConversationEvents(id, [event], updatedConversation),
     conversationEvents: id => eventSnapshot(id, lastConversationEvent, conversationEventBatch),
@@ -261,9 +335,14 @@ export function missionStore(data, prices = modelPrices()) {
       return row && parse(row);
     },
     providerReplyPending(id, attemptId) {
+      const diagnostics = new Map();
       for (const row of replyAttemptEvents.iterate(id, attemptId)) {
-        const pending = providerRequestPending(parse(row));
-        if (pending !== undefined) return pending;
+        const event = parse(row);
+        const pending = providerRequestPending(event);
+        const requestId = event.evidence?.clientRequestId;
+        if (pending !== undefined) return pending ? diagnostics.get(requestId) ?? event : false;
+        if (requestId && !diagnostics.has(requestId) &&
+            ['Model transport failed', 'Model request interrupted'].includes(event.message)) diagnostics.set(requestId, event);
       }
       return false;
     },
@@ -272,6 +351,7 @@ export function missionStore(data, prices = modelPrices()) {
     conversationMissions: id => conversationMissions.all(id).map(parse),
     list: () => all.all().map(row => hydrate(parse(row))),
     pendingGitHubWaits: () => pendingGitHubWaits.all().map(parse),
+    pendingDeployments: () => pendingDeployments.all().map(parse),
     listSummaries: archived => summaries.all(Number(archived)).map(row => ({ ...parse(row), eventCount: row.eventCount })),
     active: idleStatuses => all.all().map(parse).filter(mission => !idleStatuses.has(mission.status)).map(hydrate),
     read: id => {
@@ -282,6 +362,13 @@ export function missionStore(data, prices = modelPrices()) {
       const row = get.get(id);
       return row && { ...parse(row), events: events(id, after) };
     },
+    historyPage(id, query) {
+      const row = get.get(id);
+      if (!row) return;
+      const { total } = eventCount.get(id);
+      const { start, end } = historyRange(total, query);
+      return { ...parse(row), after: start, total, events: eventRange.all(id, start, end).map(row => priced(parse(row))) };
+    },
     exportMission(id) {
       const row = get.get(id);
       return row && { metadata: parse(row), events: eventSnapshot(id, lastMissionEvent, missionEventBatch) };
@@ -289,15 +376,17 @@ export function missionStore(data, prices = modelPrices()) {
     save,
     append(mission, events, conversation) {
       const pricedEvents = events.map(priced);
-      mission.modelTotals = accumulateModelTotals(mission.modelTotals, pricedEvents);
-      mission.agentTotals = accumulateAgentTotals(mission.agentTotals, pricedEvents);
+      const modelTotals = accumulateModelTotals(structuredClone(mission.modelTotals), pricedEvents);
+      const agentTotals = accumulateAgentTotals(structuredClone(mission.agentTotals), pricedEvents);
       transaction(() => {
         if (conversation) saveConversation(conversation);
-        save(mission);
+        save({ ...mission, modelTotals, agentTotals });
         for (const [index, event] of events.entries()) {
           insertEvent.run(mission.id, mission.events.length + index + 1, JSON.stringify(event));
         }
       });
+      mission.modelTotals = modelTotals;
+      mission.agentTotals = agentTotals;
       for (const event of events) mission.events.push(event);
     },
     close: () => db.close()

@@ -77,7 +77,7 @@ An explicit GitHub PR URL from the configured repository can also supply status,
 
 For each reply, the runtime can read up to three distinct configured-repository issues referenced in recent human messages, starting with the latest turn. References can be issue URLs, qualified issue numbers, or `#number`. The runtime supplies bounded issue details as evidence and marks failed lookups as unavailable. Issue lookups do not change the repository or start delivery on their own.
 
-The runtime keeps conversations, mission state, and sequenced mission events in SQLite. Mission Control reads summaries and requests details on demand. Run logs preserve individual model and shell events. Estimated usage is aggregated by run and agent role when token counts and model rates are available.
+The runtime keeps conversations, mission state, and sequenced mission events in SQLite. Mission Control reads summaries and requests details on demand. It uses sequence-based pages for recent and older events and reads the full history when a search or role filter needs it. Run logs preserve individual model and shell events. Model usage, estimated cost and the number of executions per role are aggregated with the event append. The card and breakdown table can read these totals without loading the run history.
 
 Product Owner execution events are persisted as they occur and linked to the human message and reply attempt. A failed reply's reason stays in the log after a retry. The conversation export streams a fixed snapshot in bounded event batches. Idle downloads time out after 30 seconds. Graceful shutdown gives active downloads up to five seconds to finish before releasing their SQLite connection.
 
@@ -93,9 +93,11 @@ When a delivery decision requires human direction, the Product Owner can pause t
 
 The PO owns the final delivery decision, with the runtime carrying out authorised GitHub and existing deployment operations. Review findings must be evaluated against mission intent and evidence rather than followed blindly.
 
-A mission waiting for GitHub checks releases its active slot after recording its published candidate, assurance key, check deadline and remaining run budget. The runtime polls the exact PR after a restart. When the checks finish or the review decision needs work, the mission rejoins the queue and verifies the head and target before proceeding. On expiry the mission keeps its published candidate for an explicit resume.
+A mission waiting for GitHub checks releases its active slot after recording its published candidate, assurance key, check deadline and remaining run budget. Temporary check-status read failures and GitHub API throttling use the same wait, including on the first status read. The runtime polls the exact PR after a restart. When the checks finish or the review decision needs work, the mission rejoins the queue and verifies the head and target before proceeding. On expiry the mission keeps its published candidate for an explicit resume.
 
 Once required checks pass, a mission waiting on GitHub review releases its active run and keeps the published candidate and approval evidence. The runtime polls the PR after a restart and resumes GitHub verification when the review state changes or CI fails. Changed candidates or bases still require fresh verification.
+
+After GitHub confirms the merge, the mission releases its slot and stores the merge commit, deployment environment and observation deadline. Each deployment is observed independently of other deployments and GitHub review polling. If observation resumes after the deadline, a bounded final read can recover an outcome GitHub recorded within the observation window. A deployment timeout without evidence or a change to the configured GitHub target or environment records an unconfirmed outcome.
 
 A credential challenge on a read of the configured GitHub repository can retry once with the same credentials before recording a blocker. If GitHub authentication prevented publication, a manual resume can continue with the existing unpublished candidate after a successful target fetch. The runtime reuses approval and independent QA only when the workspace, candidate, brief and target match that evidence, then applies the normal publication gates.
 

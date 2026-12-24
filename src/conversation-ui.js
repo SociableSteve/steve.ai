@@ -306,6 +306,7 @@
       renderConversation(offset ? { ...thread, messages: history } : thread);
     } else {
       const summary = summaryResult.status === 'fulfilled' ? threads.find(thread => thread.id === id) : undefined;
+      if (summary && selected?.id === id) selected = { ...selected, logAvailable: summary.logAvailable };
       renderLogLink(summary ?? selected ?? undefined);
       const failure = threadResult.reason;
       message = failure?.status ? failure.message : 'Live conversation updates are unavailable. Retrying…';
@@ -462,9 +463,6 @@
 
   window.addEventListener('hashchange', route);
   void route();
-  async function pollConversations() {
-    if (!conversationWorkspace.hidden) await load();
-    setTimeout(pollConversations, 1500);
-  }
-  setTimeout(pollConversations, 1500);
+  pollVisibleWorkspace(conversationWorkspace, load, refreshStatus, 'Live conversation updates are unavailable. Retrying…');
+  pollVisibleWorkspace(missionsWorkspace, refresh, missionRefreshStatus, 'Live mission updates are unavailable. Retrying…');
 })();

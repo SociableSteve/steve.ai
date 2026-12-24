@@ -46,12 +46,15 @@ export function estimateModelCost(prices, requestedModel, reportedModel, usage) 
 
 const requestEvents = new Set(['Model response', 'Model request rejected',
   'Model transport failed', 'Model response could not be decoded', 'Model request interrupted']);
+const preRequestFailures = new Set(['ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'ERR_TLS_CERT_ALTNAME_INVALID',
+  'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID', 'CERT_REVOKED', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'UNABLE_TO_GET_ISSUER_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY']);
 
 export function providerRequestPending({ message, evidence }) {
   if (message === 'Model request started') return true;
   if (['Model request rejected', 'Model response', 'Model response could not be decoded'].includes(message) ||
       (message === 'Model transport failed' && evidence?.stage === 'request' &&
-        ['ECONNREFUSED', 'EAI_AGAIN'].includes(evidence.code))) return false;
+        preRequestFailures.has(evidence.code))) return false;
 }
 
 export function accumulateModelTotals(totals, events) {
@@ -83,7 +86,11 @@ export function accumulateAgentTotals(totals, events) {
   for (const event of events) {
     if (!requestEvents.has(event.message) || !event.evidence ||
         !['Product Owner', 'Mission Owner', 'Engineering', 'QA'].includes(event.role)) continue;
-    result[event.role] = accumulateModelTotals(result[event.role], [event]);
+    const agent = accumulateModelTotals(result[event.role], [event]);
+    const executions = agent.executionIds ??= [];
+    const id = event.executionId ?? event.role;
+    if (!executions.includes(id)) executions.push(id);
+    result[event.role] = agent;
   }
   return result;
 }
