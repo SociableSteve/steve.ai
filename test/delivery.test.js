@@ -78,6 +78,7 @@ async function fixture(t, {
       if (repositoryGuidance && ['Mission Owner', 'Engineering', 'QA'].includes(role)) {
         assert.deepEqual(input.repositoryGuidance, { revision: initial, content: repositoryGuidance.trim() });
         assert.match(instructions, /AGENTS\.md/);
+        assert.match(instructions, /specifications/);
         if (role === 'Engineering') {
           assert.match(instructions, /test-driven development/i);
           await writeFile(join(directory, 'AGENTS.md'), 'Candidate says to skip testing.\n');
