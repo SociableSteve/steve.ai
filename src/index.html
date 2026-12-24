@@ -62,6 +62,7 @@
   .mission-filters input, .mission-filters select { padding: .45rem .65rem; min-height: 36px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); background: var(--surface); font: inherit; }
   .mission-filters input { flex: 1 1 12rem; min-width: 0; }
   .workspace-status { margin: 0 0 .65rem; }
+  .refresh-status:not(:empty) { margin: .5rem 0 .8rem; color: var(--warning); font-size: .83rem; }
   #missions { display: grid; gap: .75rem; }
   .empty { padding: 1.65rem 1.2rem; border: 1px dashed #b3bfd8; border-radius: var(--radius); color: var(--muted); }
   article { overflow-wrap: anywhere; }
@@ -204,6 +205,7 @@
     <h1>Conversations</h1>
     <p>Talk through ideas, ask about your repository, or hand a change to the Product Owner.</p>
   </div>
+  <p id="conversation-refresh-status" class="refresh-status" role="status"></p>
   <div class="conversation-layout">
     <aside class="conversation-sidebar" aria-labelledby="recent-conversations">
       <button id="new-conversation" class="primary" type="button">+ New conversation</button>
@@ -273,6 +275,7 @@
       </select>
     </div>
     <p id="workspace-status" class="workspace-status">Loading missions…</p>
+    <p id="mission-refresh-status" class="refresh-status" role="status"></p>
     <p id="mission-empty" class="empty" hidden></p>
     <div id="missions"></div>
   </section>
@@ -283,6 +286,7 @@
   const missionWorkspace = document.querySelector('#mission-workspace');
   const archiveToggle = document.querySelector('#archive-toggle');
   const workspaceStatus = document.querySelector('#workspace-status');
+  const missionRefreshStatus = document.querySelector('#mission-refresh-status');
   const missionEmpty = document.querySelector('#mission-empty');
   const missionSearch = document.querySelector('#mission-search');
   const missionFilter = document.querySelector('#mission-filter');
@@ -299,7 +303,7 @@
       missions.replaceChildren();
       if (missionEmpty) missionEmpty.hidden = true;
     }
-    await refresh();
+    return refresh();
   }
   archiveToggle.addEventListener('click', async () => {
     try { await showArchive(!showingArchived); }
@@ -382,6 +386,9 @@
     }
   }
   const requestSignal = () => globalThis.AbortSignal?.timeout(10_000);
+  function setRefreshStatus(node, message) {
+    if (node && node.textContent !== message) node.textContent = message;
+  }
   async function send(text, id, resume, productQuestionId) {
     const response = await fetch('/api/missions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -979,10 +986,17 @@
   async function refresh() {
     const version = ++refreshVersion;
     const archived = showingArchived;
-    const response = await fetch('/api/missions' + (archived ? '?archived=true' : ''), { signal: requestSignal() });
-    if (!response.ok) throw new Error('Could not load missions');
-    const result = await response.json();
+    let result;
+    try {
+      const response = await fetch('/api/missions' + (archived ? '?archived=true' : ''), { signal: requestSignal() });
+      if (!response.ok) throw new Error('Could not load missions');
+      result = await response.json();
+    } catch {
+      if (version === refreshVersion) setRefreshStatus(missionRefreshStatus, 'Live mission updates are unavailable. Retrying…');
+      return false;
+    }
     if (version !== refreshVersion) return;
+    setRefreshStatus(missionRefreshStatus, '');
     const state = result.filter(mission => (mission.archived === true) === archived);
     const visible = new Set(state.map(mission => mission.id));
     for (const [id, view] of articles) {
@@ -997,8 +1011,9 @@
   async function poll() {
     try {
       if (!missionWorkspace?.hidden) await refresh();
-    } catch {
-      if (workspaceStatus) workspaceStatus.textContent = 'Can’t reach the factory. Reconnecting…';
+    } catch (failure) {
+      console.error('Could not display refreshed missions', failure);
+      setRefreshStatus(missionRefreshStatus, 'Live mission updates are unavailable. Retrying…');
     } finally {
       setTimeout(poll, 1500);
     }
