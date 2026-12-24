@@ -213,7 +213,10 @@ export function web(factory, { conversationLogToken, exportDrainMs = 5000, expor
           passed: mission.verification.passed, findings: mission.verification.findings, gaps: mission.verification.gaps
         },
         deploymentState: mission.deploymentState, targetCheckBlocked: mission.targetCheckBlocked, merged: mission.merged,
-        providerRetryAt: mission.providerRetryAt
+        providerRetryAt: mission.providerRetryAt,
+        checkProgress: mission.checkProgress && {
+          pendingCount: mission.checkProgress.pendingCount, pending: mission.checkProgress.pending.slice(0, 3)
+        }
       })));
     }
     if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });

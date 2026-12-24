@@ -5,7 +5,7 @@ import { dirname, join, parse as parsePath, resolve } from 'node:path';
 import { accumulateAgentTotals, accumulateModelTotals, estimateModelCost, modelPrices } from './models.js';
 
 const outcomeName = /^conversation-outcome-([0-9a-f-]{36})\.json$/i;
-const quietEvents = new Set(['Model response', 'Reported delivery outcome', 'Recorded product guidance']);
+const quietEvents = new Set(['Model response', 'Reported delivery outcome', 'Recorded product guidance', 'GitHub check progress changed']);
 
 export function isActivity(message) { return !quietEvents.has(message); }
 

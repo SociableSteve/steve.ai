@@ -689,6 +689,11 @@
       ? 'GitHub review status is unavailable. The factory will retry.'
       : 'Delivery resumes automatically after GitHub review';
     else if (mission.status === 'ci' && mission.currentActivity === 'Waiting for a required GitHub review') progress = 'Waiting for required review';
+    else if (mission.status === 'ci' && mission.checkProgress?.pendingCount) {
+      const { pending, pendingCount } = mission.checkProgress;
+      const remaining = pendingCount - pending.length;
+      progress = 'Waiting for ' + pending.join(', ') + (remaining > 0 ? ` (+${remaining} more)` : '');
+    }
     view.progress.textContent = progress;
     view.progress.hidden = !progress;
     const blocker = mission.blocker?.reason ?? mission.blocker?.failure?.message;
