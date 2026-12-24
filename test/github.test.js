@@ -14,12 +14,14 @@ const checked = {
 
 test('a lost PR creation response is recovered through a fresh read without creating twice', async () => {
   const calls = [];
+  let createArgs;
   let lists = 0;
   const remote = github({
     repository: 'example/workspace', base: 'main', checks: ['test'], pollMs: 1,
     async execute(_file, args) {
       const action = args[1];
       calls.push(action);
+      if (action === 'create') createArgs = args;
       if (action === 'create') throw new Error('Connection reset after PR creation');
       if (action === 'list') return JSON.stringify(++lists < 3 ? [] : [
         { ...checked, number: 8, isCrossRepository: true }, checked
@@ -29,9 +31,26 @@ test('a lost PR creation response is recovered through a fresh read without crea
       return JSON.stringify(checked);
     }
   });
-  const result = await remote.publish({ branch, candidate, brief: { objective: 'Report fix', requirements: ['Update docs'] }, id: 'mission' });
+  const result = await remote.publish({ branch, candidate, brief: { objective: 'Report fix', requirements: ['Update docs'] }, id: 'mission', originatingIssue: 123 });
   assert.deepEqual(result, { ...checked, recoveredPublication: true });
+  assert.match(createArgs[createArgs.indexOf('--body') + 1], /Closes #123/);
+  assert.doesNotMatch(createArgs[createArgs.indexOf('--body') + 1], /Closes #456/);
   assert.deepEqual(calls, ['list', 'create', 'list', 'list', 'view']);
+});
+
+test('PR description omits issue closing syntax without resolved issue provenance', async () => {
+  let body;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'],
+    async execute(_file, args) {
+      if (args[1] === 'list') return '[]';
+      if (args[1] === 'create') { body = args[args.indexOf('--body') + 1]; return 'https://github.com/example/workspace/pull/2'; }
+      if (args[1] === 'view') return JSON.stringify({ ...checked, number: 2, url: 'https://github.com/example/workspace/pull/2' });
+      assert.fail(`Unexpected GitHub command: ${args[1]}`);
+    }
+  });
+  await remote.publish({ branch, candidate, brief: { objective: 'Report fix', requirements: ['Update docs'] }, id: 'mission' });
+  assert.doesNotMatch(body, /Closes #\d+/);
 });
 
 test('publication replay can locate an open PR on the mission branch before pushing', async () => {

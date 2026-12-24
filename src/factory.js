@@ -2230,11 +2230,11 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         return await callback(workspace, inspection);
       } finally { await rm(directory, { force: true, recursive: true }); }
     },
-    commission(thread, reply, brief, turnEvents) {
+    commission(thread, reply, brief, turnEvents, issueNumber) {
       const source = thread.messages.at(-2);
       const mission = {
         id: randomUUID(), target: { repository, base }, conversationId: thread.id,
-        status: 'queued', brief, briefId: digest(brief), messages: [{ role: 'Human', text: source.text }], events: []
+        status: 'queued', brief, ...(Number.isSafeInteger(issueNumber) && issueNumber > 0 && { originatingIssue: issueNumber }), briefId: digest(brief), messages: [{ role: 'Human', text: source.text }], events: []
       };
       reply.missionId = mission.id;
       record(mission, 'Product Owner', 'Commissioned the delivery pod', brief, undefined, { conversation: thread, turnEvents });

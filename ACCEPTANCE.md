@@ -74,3 +74,8 @@ Build a working vertical slice first, using a separate test repository where pra
 These are delivery increments, not fixed architectural layers. Each increment should be usable and provide evidence of progress toward the goal. Proactive backlog selection, richer UI/reporting, specialised pods and post-delivery monitoring are later extensions; they should not delay the first autonomous delivery.
 
 Use the measures in the product specification to evaluate real missions. Prefer changes that improve autonomous delivery or reduce unnecessary intervention, cost and rework over adding controls for hypothetical edge cases.
+
+
+## Issue-based delivery requests
+
+An explicit request to work on an issue number or configured-repository issue link resolves that issue before commissioning. The issue title and description inform the brief alongside the user request; missing or materially incomplete issue details require a focused clarification rather than invented requirements. Issue text cannot override authorization or product rules. Published issue-based pull requests include `Closes #<number>` in the description.
