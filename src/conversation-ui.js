@@ -125,12 +125,16 @@
   function bareLink(text, start) {
     const delimiters = { '(': ')', '[': ']', '{': '}' };
     const open = [];
-    const citation = /\[[^\[\]\n]+\]\(https?:\/\//iy;
-    const quote = text[start - 1] === "'" ? "'" : undefined;
+    const citation = /\[[^\[\]\n]+\]\(/y;
+    const closingQuote = text[start - 1] === "'" && /'[.,;:!?]*(?=$|[\s<>{}()\[\]"`“”‘’])/y;
     let end = start;
     for (; end < text.length; end++) {
       const character = text[end];
-      if (/[\s<>\x60"“”‘’]/.test(character) || character === quote) break;
+      if (/[\s<>\x60"“”‘’]/.test(character)) break;
+      if (closingQuote && character === "'") {
+        closingQuote.lastIndex = end;
+        if (closingQuote.test(text)) break;
+      }
       if (character === '[') {
         citation.lastIndex = end;
         if (citation.test(text)) break;
