@@ -4,6 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { basename, dirname, join, parse as parsePath, resolve } from 'node:path';
 import { accumulateAgentTotals, accumulateModelTotals, estimateModelCost, modelPrices, providerRequestPending } from './models.js';
 
+import { matchesSavedProviderWait, providerRetryTime, providerWaitEvent, validProviderRetryBudget } from './provider-retry.js';
+
 const outcomeName = /^conversation-outcome-([0-9a-f-]{36})\.json$/i;
 const stagedOutcomeName = /^conversation-outcome-([0-9a-f-]{36})\.json\.[0-9a-f-]{36}$/i;
 const quietEvents = new Set(['Model response', 'Reported delivery outcome', 'Recorded product guidance', 'GitHub check progress changed']);
@@ -268,11 +270,19 @@ export function missionStore(data, prices = modelPrices()) {
     }
     const outcome = JSON.parse(readFileSync(path, 'utf8'));
     const event = outcome?.event;
-    if (!['blocked', 'failed', 'interrupted'].includes(outcome?.status) ||
+    const waiting = outcome?.status === 'waiting-provider';
+    const waitMatches = waiting && event?.message === providerWaitEvent &&
+      typeof outcome.providerRetryAt === 'string' && Number.isFinite(Date.parse(outcome.providerRetryAt)) &&
+      outcome.providerRetryAt === event.evidence?.retryAt &&
+      Date.parse(outcome.providerRetryAt) === providerRetryTime(event.evidence?.failure) &&
+      validProviderRetryBudget(outcome.providerRetryBudget);
+    const terminalMatches = ['blocked', 'failed', 'interrupted'].includes(outcome?.status) &&
+      ['Product Owner reply interrupted', 'Product Owner reply failed'].includes(event?.message) &&
+      typeof event.evidence?.message === 'string' && outcome.providerRetryAt === undefined;
+    if ((!waitMatches && !terminalMatches) ||
         typeof event?.replyAttemptId !== 'string' || !event.replyAttemptId ||
-        !['Product Owner reply interrupted', 'Product Owner reply failed'].includes(event.message) ||
         typeof event.at !== 'string' || !Number.isFinite(Date.parse(event.at)) ||
-        typeof event.evidence?.message !== 'string' ||
+        (outcome.providerRetryBudget !== undefined && !validProviderRetryBudget(outcome.providerRetryBudget)) ||
         (outcome.safeReplyRecovery !== undefined && (outcome.safeReplyRecovery !== true ||
           outcome.status !== 'interrupted' || event.message !== 'Product Owner reply interrupted')) ||
         (outcome.deferredTurnEvents !== undefined && (!Array.isArray(outcome.deferredTurnEvents) ||
@@ -312,17 +322,19 @@ export function missionStore(data, prices = modelPrices()) {
           return;
         }
         const records = names.map(name => ({ name, outcome: readOutcome(join(location, name)) }));
-        const deferred = conversation?.deferredReplyEvent?.eventId;
+        const deferred = new Set([conversation?.deferredReplyEvent, ...(conversation?.deferredTurnEvents ?? [])]
+          .map(event => event?.eventId).filter(Boolean));
         try {
           unresolved = records.filter(({ outcome }) => !outcome.event.eventId ||
-            outcome.event.eventId !== deferred && !hasConversationEvent.get(id, outcome.event.eventId));
+            !deferred.has(outcome.event.eventId) && !hasConversationEvent.get(id, outcome.event.eventId));
         } catch { return [id, { stageValidationPending: true }]; }
         if (!unresolved.length) {
           removeUnresolvedReply(id);
           return;
         }
-        const matching = unresolved.filter(({ outcome }) => outcome.event.replyAttemptId === active).map(({ outcome }) => outcome);
-        if (!matching.length || unresolved.some(({ name, outcome }) => stagedOutcomeName.test(name) && outcome.event.replyAttemptId !== active) ||
+        const matches = outcome => outcome.event.replyAttemptId === active || matchesSavedProviderWait(conversation, outcome);
+        const matching = unresolved.filter(({ outcome }) => matches(outcome)).map(({ outcome }) => outcome);
+        if (!matching.length || unresolved.some(({ name, outcome }) => stagedOutcomeName.test(name) && !matches(outcome)) ||
             new Set(matching.map(outcome => JSON.stringify(outcome))).size !== 1) {
           throw new Error('Staged conversation outcome does not identify a single active reply');
         }

@@ -2340,6 +2340,51 @@ test('conversation cooldowns preserve both active time and the model-call budget
   assert.equal(failed.messages.length, 1);
 });
 
+test('a rate limit journal restores its deadline and call budget after SQLite becomes available', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-journaled-cooldown-'));
+  const store = missionStore(data);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  const attempt = 'waiting-attempt';
+  const failure = replyRateLimit(500).failure;
+  const retryAt = failure.rateLimitRetryAt;
+  const budget = { calls: 1, remainingMs: 500, cooldowns: 1 };
+  store.saveConversation({
+    id, status: 'working', activeReplyAttemptId: attempt,
+    messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }]
+  });
+  store.saveUnresolvedReply(id, { status: 'waiting-provider', providerRetryAt: retryAt, providerRetryBudget: budget,
+    event: { eventId: 'waiting-event', replyAttemptId: attempt, sourceMessageId: 'source', role: 'Runtime',
+      at: failure.receivedAt, message: 'Product Owner reply waiting for the provider rate limit', evidence: { retryAt, failure } }
+  });
+  let calls = 0;
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', recoverOnStartup: true, maxModelCalls: 1,
+    maxRunMs: 100, store, listMissions: () => [],
+    async agent(_role, _instructions, _input, { beforeModel }) {
+      beforeModel();
+      calls++;
+      return { action: 'reply', text: 'Should never run' };
+    }
+  });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  assert.equal(owner.get(id).status, 'waiting-provider');
+  assert.equal(owner.get(id).providerRetryAt, retryAt);
+  assert.deepEqual(store.readConversation(id).providerRetryBudget, budget);
+  t.mock.timers.tick(300);
+  assert.equal(owner.get(id).status, 'waiting-provider');
+  t.mock.timers.tick(201);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 0);
+  assert.equal(owner.get(id).status, 'failed');
+  assert.match(owner.get(id).error.message, /model call limit/);
+  assert.deepEqual(store.unresolvedReplies(), []);
+});
+
 test('a Product Owner cooldown resumes after its deferred evidence becomes durable', async t => {
   t.mock.method(console, 'error', () => {});
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
@@ -2388,6 +2433,47 @@ test('a Product Owner cooldown resumes after its deferred evidence becomes durab
   assert.equal(owner.get(id).status, 'ready');
   assert.equal([...store.conversationEvents(id)].filter(event =>
     event.message === 'Product Owner reply waiting for the provider rate limit').length, 1);
+});
+
+test('stopping a cooldown preserves the deferred wait event and records the stop in order', async t => {
+  t.mock.method(console, 'error', () => {});
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const data = await mkdtemp(join(tmpdir(), 'steve-stopped-deferred-cooldown-'));
+  const store = missionStore(data);
+  let calls = 0;
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', maxRunMs: 1000, listMissions: () => [],
+    store: {
+      ...store,
+      appendConversationEvent(id, event, thread) {
+        if (event.message === 'Product Owner reply waiting for the provider rate limit') throw new Error('Evidence write failed');
+        store.appendConversationEvent(id, event, thread);
+      }
+    },
+    async agent(_role, _instructions, _input, { beforeModel }) {
+      beforeModel();
+      if (++calls === 1) throw replyRateLimit(300);
+      return { action: 'reply', text: 'The report is ready.' };
+    }
+  });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  const { id } = owner.create();
+  owner.submit(id, 'Check the report.');
+  await new Promise(resolve => setImmediate(resolve));
+  owner.cancel(id);
+  owner.retry(id);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(owner.get(id).status, 'ready');
+  const [wait, stop] = [...store.conversationEvents(id)].filter(event =>
+    ['Product Owner reply waiting for the provider rate limit', 'Product Owner reply interrupted'].includes(event.message));
+  assert.equal(wait.message, 'Product Owner reply waiting for the provider rate limit');
+  assert.equal(stop.message, 'Product Owner reply interrupted');
+  assert.equal(wait.replyAttemptId, stop.replyAttemptId);
+  assert.equal(stop.evidence.message, 'The Product Owner reply was stopped.');
 });
 
 test('startup resumes a parked reply after an older outcome journal is reconciled', async t => {

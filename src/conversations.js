@@ -2,13 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { marked } from 'marked';
 import { providerRequestPending } from './models.js';
 import { repositoryGuidanceInstructions } from './repository-guidance.js';
-import { providerCooldownLimit, providerRetryTime } from './provider-retry.js';
+import { matchesSavedProviderWait, providerCooldownLimit, providerRetryTime, providerWaitEvent } from './provider-retry.js';
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const publicThread = ({ activeReplyAttemptId, deferredReplyEvent, deferredTurnEvents, providerRetryBudget,
   safeReplyRecovery, providerEvidencePending, ...thread }) => thread;
 const providerWait = 'waiting-provider';
-const providerWaitEvent = 'Product Owner reply waiting for the provider rate limit';
 const stoppedReply = 'The Product Owner reply was stopped.';
 const pendingQuestion = mission => mission.status === 'clarification' && !mission.archived && mission.productQuestion;
 const uuid = value => typeof value === 'string' &&
@@ -80,7 +79,8 @@ function diagnostics(failure, at, observedRequest) {
   };
   return { kind, httpStatus, code, requestId, clientRequestId, model, role: 'Product Owner', parameter, stage,
     turn: turn ?? failure.request?.turn, bodyBytes: bodyBytes ?? failure.request?.bodyBytes,
-    policySignal, receivedAt: receivedAt ?? at, rejectionUnclassified, requestShape };
+    policySignal, receivedAt: receivedAt ?? at, rejectionUnclassified, requestShape,
+    ...(providerRetryTime(failure) !== undefined && { retryDeferred: true, rateLimitRetryAt: failure.rateLimitRetryAt }) };
 }
 
 function repositoryReferences(message, repository) {
@@ -371,7 +371,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
           }, checkpointBudget() ? conversation : undefined);
         }
         return agent('Product Owner', prompt, { ...input, inspection: inspection && evidence, repositoryGuidance }, {
-          directory, readOnly: true, signal,
+          directory, readOnly: true, signal, durableProviderCooldown: true,
           validate: decision => validate(decision, missions, !directory),
           beforeModel() {
             signal.throwIfAborted();
@@ -636,7 +636,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     store.saveConversation(conversation);
     unsaved.delete(conversation.id);
     const controller = new AbortController();
-    const activeMs = conversation.providerRetryBudget?.remainingMs ?? maxRunMs;
+    const activeMs = Math.min(maxRunMs ?? Infinity, conversation.providerRetryBudget?.remainingMs ?? maxRunMs);
     const deadline = performance.now() + activeMs;
     if (activeMs <= 0) controller.abort(new Error('The Product Owner response reached the time limit.'));
     const timer = setTimeout(() => controller.abort(new Error('The Product Owner response reached the time limit.')), activeMs);
@@ -745,21 +745,25 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       uncertainReplies.set(id, outcome);
     }
     if (!outcome?.event?.replyAttemptId) return false;
-    const { event, status, deferredTurnEvents, safeReplyRecovery } = outcome;
+    const { event, status, deferredTurnEvents, safeReplyRecovery, providerRetryAt, providerRetryBudget } = outcome;
     let saved;
     try { saved = store.readConversation(id); }
     catch { return postpone(); }
-    if (saved?.activeReplyAttemptId === event.replyAttemptId) {
-      const stopped = safeReplyRecovery && saved.cancelRequested;
+    const waiting = status === providerWait;
+    if (saved?.activeReplyAttemptId === event.replyAttemptId || matchesSavedProviderWait(saved, outcome)) {
+      const stopped = (safeReplyRecovery || waiting) && saved.cancelRequested;
       const safe = safeReplyRecovery && !stopped;
-      const failed = { ...saved, status: safe ? 'working' : status, updatedAt: event.at,
-        error: stopped ? { message: stoppedReply } : safe ? undefined : event.evidence, deferredTurnEvents,
-        safeReplyRecovery: safe || undefined };
-      delete failed.activeReplyAttemptId;
-      delete failed.providerEvidencePending;
-      delete failed.cancelRequested;
-      if (!saveReplyEvent(failed, event)) return postpone();
-      saved = failed;
+      const restored = { ...saved, status: stopped ? 'interrupted' : safe ? 'working' : status, updatedAt: event.at,
+        error: stopped ? { message: stoppedReply } : safe || waiting ? undefined : event.evidence,
+        deferredTurnEvents, safeReplyRecovery: safe || undefined,
+        providerRetryAt: stopped ? undefined : providerRetryAt, providerRetryBudget: stopped ? undefined : providerRetryBudget ?? saved.providerRetryBudget };
+      delete restored.activeReplyAttemptId;
+      delete restored.providerEvidencePending;
+      delete restored.cancelRequested;
+      const stopEvent = stopped && waiting ? stopCooldownEvent(restored, event) : undefined;
+      if (stopEvent) restored.deferredTurnEvents = [...(deferredTurnEvents ?? []), event];
+      if (!saveReplyEvent(restored, stopEvent ?? event, { scheduleCooldown: false })) return postpone();
+      saved = restored;
     }
     uncertainReplies.delete(id);
     reconcileAfter.delete(id);
@@ -787,7 +791,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     }
   }
 
-  function saveReplyEvent(conversation, event) {
+  function saveReplyEvent(conversation, event, { scheduleCooldown = true } = {}) {
     event.eventId ??= randomUUID();
     const { deferredReplyEvent, deferredTurnEvents, ...snapshot } = conversation;
     const waitingForProvider = snapshot.status === providerWait && event.message === providerWaitEvent;
@@ -808,19 +812,22 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       clearReplyJournal(conversation.id);
       if (waitingForProvider) {
         delete conversation.error;
-        if (!closed) scheduleProviderRetry(conversation);
+        if (!closed && scheduleCooldown) scheduleProviderRetry(conversation);
       }
       return true;
     } catch (error) {
       conversation.deferredReplyEvent = event;
       const durable = reportPersistenceFailure(conversation, error);
       if (!durable && event.replyAttemptId) {
-        const outcome = event.message === providerWaitEvent
-          ? { event: { ...event, message: waitingForProvider ? 'Product Owner reply failed' : 'Product Owner reply interrupted', evidence: {
-            message: snapshot.error?.message ?? 'The factory could not save the provider retry schedule.', failure: event.evidence?.failure
-          } }, status: waitingForProvider ? 'failed' : snapshot.status, deferredTurnEvents }
-          : { event, status: snapshot.status === 'working' ? 'interrupted' : snapshot.status, deferredTurnEvents,
-            ...(snapshot.safeReplyRecovery && { safeReplyRecovery: true }) };
+        const interruptedCooldown = event.message === providerWaitEvent && !waitingForProvider;
+        const outcome = {
+          event: interruptedCooldown ? stopCooldownEvent(snapshot, event) : event,
+          status: snapshot.status === 'working' ? 'interrupted' : snapshot.status,
+          deferredTurnEvents: interruptedCooldown ? [...(deferredTurnEvents ?? []), event] : deferredTurnEvents,
+          ...(snapshot.safeReplyRecovery && { safeReplyRecovery: true }),
+          ...(snapshot.providerRetryBudget && { providerRetryBudget: snapshot.providerRetryBudget }),
+          ...(waitingForProvider && { providerRetryAt: snapshot.providerRetryAt })
+        };
         journalReplyOutcome(conversation.id, outcome);
       }
       return false;
@@ -849,6 +856,14 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     return start(conversation);
   }
 
+  function stopCooldownEvent(conversation, cooldownEvent) {
+    return {
+      eventId: randomUUID(), at: conversation.updatedAt, role: 'Runtime',
+      message: 'Product Owner reply interrupted', evidence: conversation.error,
+      replyAttemptId: cooldownEvent?.replyAttemptId, sourceMessageId: conversation.messages.at(-1)?.id
+    };
+  }
+
   function cancel(id) {
     if (closed) throw new Error('The factory is stopping');
     const running = pending.get(id);
@@ -869,12 +884,13 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       delete stopped.safeReplyRecovery;
       delete stopped.providerRetryAt;
       delete stopped.providerRetryBudget;
-      if (cooling && !stopped.deferredReplyEvent) {
-        store.appendConversationEvent(id, {
-          at: stopped.updatedAt, role: 'Runtime', message: 'Product Owner reply interrupted', evidence: stopped.error,
-          sourceMessageId: stopped.messages.at(-1)?.id
-        }, stopped);
-      } else store.saveConversation(stopped);
+      if (cooling && stopped.deferredReplyEvent) {
+        const cooldownEvent = stopped.deferredReplyEvent;
+        stopped.deferredTurnEvents = [...(stopped.deferredTurnEvents ?? []), cooldownEvent];
+        stopped.deferredReplyEvent = stopCooldownEvent(stopped, cooldownEvent);
+        store.saveConversation(stopped);
+      } else if (cooling) store.appendConversationEvent(id, stopCooldownEvent(stopped), stopped);
+      else store.saveConversation(stopped);
       clearTimeout(cooldowns.get(id));
       cooldowns.delete(id);
       interrupted.delete(id);

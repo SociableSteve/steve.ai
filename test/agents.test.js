@@ -437,6 +437,21 @@ test('temporary model throttling retries the same turn but policy and exhausted 
   }
 });
 
+test('a short conversation rate limit is deferred for durable scheduling', async t => {
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ error: { code: 'rate_limit_exceeded' } }, { status: 429, headers: { 'retry-after': '20' } }));
+  const agent = createAgents({ apiKey: 'fixture', retryTransient: true });
+  const events = [];
+  await assert.rejects(agent('Product Owner', 'Discuss the product.', {}, {
+    durableProviderCooldown: true, record: (message, evidence) => events.push({ message, evidence })
+  }), error => {
+    assert.equal(error.failure.retryDeferred, true);
+    assert.equal(Date.parse(error.failure.rateLimitRetryAt) - Date.parse(error.failure.receivedAt), 20_000);
+    assert.equal(events.at(-1).evidence.rateLimitRetryAt, error.failure.rateLimitRetryAt);
+    return true;
+  });
+});
+
 test('a long provider cooldown is available only for an explicit, bounded rate limit', async t => {
   for (const [status, code, header, expected] of [
     [429, 'rate_limit_exceeded', '45', true],
