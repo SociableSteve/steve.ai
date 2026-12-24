@@ -584,7 +584,7 @@ For an engineering or assurance action, you may optionally include {model, model
             ((parkedReview?.candidate === candidate && parkedReview?.number === mission.pr.number) ||
               (mission.recoveredOnStartup === true && previousBlocker?.during === 'ci'));
           reuseVerifiedCandidate = exactVerifiedCandidate && !mission.pr?.number &&
-            ['evaluation', 'publication'].includes(previousBlocker?.during) &&
+            ['queued', 'evaluation', 'publication'].includes(previousBlocker?.during) &&
             previousBlocker?.failure?.kind === 'github-git-authentication';
           if (reusePublishedCandidate || reuseVerifiedCandidate) {
             // Keep the exact verification evidence when continuing at publication or CI.

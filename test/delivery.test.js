@@ -55,6 +55,7 @@ async function fixture(t, {
   let mergedCandidate;
   let publishedCandidate;
   let cooldownAttempts = 0;
+  let denyNextTargetRead = false;
   let reviewDecision = requiredReview ? 'REVIEW_REQUIRED' : undefined;
   let failingReviewChecks = false;
   let lostLookup = false;
@@ -251,7 +252,15 @@ async function fixture(t, {
       };
     },
     remote: {
-      remote,
+      get remote() {
+        if (denyNextTargetRead) {
+          denyNextTargetRead = false;
+          throw Object.assign(new Error('GitHub could not authenticate the target read'), {
+            failure: { kind: 'github-git-authentication', operation: 'fetch' }
+          });
+        }
+        return remote;
+      },
       async lookup() {
         if (loseInitialMergeLookup && !lostLookup) {
           lostLookup = true;
@@ -341,6 +350,7 @@ async function fixture(t, {
   }
   return { factory, calls, actualModels, git, remote, initial, url, restart, restartAfterShutdown, advanceTarget, qaInputs, engineeringInputs,
     approveReview() { reviewDecision = 'APPROVED'; },
+    denyNextRead() { denyNextTargetRead = true; },
     failReviewChecks() { failingReviewChecks = true; } };
 }
 
@@ -736,7 +746,7 @@ test('startup continues CI on the exact published candidate without repeating En
 });
 
 test('restored GitHub access resumes exact verified publication without repeating product or QA work', async t => {
-  const { factory, calls, url } = await fixture(t, { deniedPublication: true });
+  const { factory, calls, url, denyNextRead } = await fixture(t, { deniedPublication: true });
   const id = await submit(url);
   const blocked = await waitFor(factory, id, ['blocked']);
   assert.equal(blocked.blocker.failure.kind, 'github-git-authentication');
@@ -744,6 +754,12 @@ test('restored GitHub access resumes exact verified publication without repeatin
   assert.equal(blocked.assurance.candidate, blocked.candidate);
   assert.equal(blocked.acceptance.candidate, blocked.candidate);
   const completedModelCalls = calls.filter(role => !['Publish', 'CI', 'Merge'].includes(role));
+  denyNextRead();
+  factory.resume(id);
+  const stillBlocked = await waitFor(factory, id, ['blocked']);
+  assert.equal(stillBlocked.blocker.during, 'queued');
+  assert.equal(stillBlocked.blocker.failure.kind, 'github-git-authentication');
+  assert.equal(stillBlocked.candidate, blocked.candidate);
   factory.resume(id);
   const delivered = await waitFor(factory, id, ['delivered', 'blocked']);
   assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
