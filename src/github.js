@@ -5,7 +5,7 @@ const assuranceCheck = 'factory/independent-assurance';
 const successful = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 const unsuccessful = new Set(['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STALE', 'STARTUP_FAILURE']);
 const failure = (kind, message, evidence = {}) => Object.assign(new Error(message), { failure: { kind, ...evidence } });
-const transientRead = error => /HTTP 50[0234]\b|connection reset|TLS handshake timeout|i\/o timeout|temporary failure/i
+const transientRead = error => /HTTP 50[0234]\b|connection reset|TLS handshake timeout|i\/o timeout|temporary failure|unexpected EOF|Client\.Timeout exceeded|network is unreachable/i
   .test(error.message);
 const throttledRead = error =>
   /HTTP 429\b|API rate limit exceeded|exceeded a secondary rate limit/i.test(error.message);

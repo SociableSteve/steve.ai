@@ -281,6 +281,9 @@ test('a factory with a durable review monitor can release CI immediately while a
 test('an unavailable status read defers CI without turning a transport error into a failed check', async () => {
   for (const [message, expectedReads] of [
     ['HTTP 502: Bad Gateway', 3],
+    ['Get "https://api.github.com/graphql": unexpected EOF', 3],
+    ['Client.Timeout exceeded while awaiting headers', 3],
+    ['connect: network is unreachable', 3],
     ['HTTP 429: Too Many Requests', 1],
     ['You have exceeded a secondary rate limit (HTTP 403)', 1],
     ['GraphQL: API rate limit exceeded for user ID 1234.', 1],
