@@ -1,6 +1,9 @@
 import { createServer } from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 import { createAgents } from './agents.js';
 import { createFactory } from './factory.js';
@@ -11,6 +14,20 @@ import { defaultModel, isModelId, modelPrices } from './models.js';
 
 const page = readFileSync(new URL('./index.html', import.meta.url));
 const conversationScript = readFileSync(new URL('./conversation-ui.js', import.meta.url));
+
+async function* exportJson(metadata, sections) {
+  yield JSON.stringify(metadata).slice(0, -1);
+  for (const [name, records] of sections) {
+    yield `,"${name}":[`;
+    let delimiter = '';
+    for (const record of records) {
+      yield delimiter + JSON.stringify(record);
+      delimiter = ',';
+    }
+    yield ']';
+  }
+  yield '}';
+}
 
 function historyOffset(url, field = 'after') {
   const offset = url.searchParams.get(field);
@@ -49,7 +66,33 @@ async function readJson(request) {
   return payload;
 }
 
-export function web(factory) {
+export function web(factory, { conversationLogToken, exportDrainMs = 5000, exportIdleMs = 30_000 } = {}) {
+  const exports = new Map();
+  const exportAuthorization = conversationLogToken &&
+    Buffer.from(Buffer.from('operator:' + conversationLogToken).toString('base64'));
+  let shutdownTask;
+  async function sendExport(request, response, kind, id, metadata, sections) {
+    const name = id.replace(/[^a-z0-9-]/gi, '_').slice(0, 100);
+    response.writeHead(200, {
+      'Content-Type': 'application/json', 'Cache-Control': 'no-store',
+      'Content-Disposition': `attachment; filename="steve-${kind}-${name}.json"`
+    });
+    const controller = new AbortController();
+    const stopIdleDownload = () => controller.abort();
+    response.setTimeout(exportIdleMs, stopIdleDownload);
+    const transfer = pipeline(Readable.from(exportJson(metadata, sections), { objectMode: false }), response,
+      { signal: controller.signal });
+    exports.set(transfer, controller);
+    try { await transfer; }
+    catch (error) {
+      if (!controller.signal.aborted && !request.aborted && error.code !== 'ERR_STREAM_PREMATURE_CLOSE') {
+        console.error(`Evidence export ${kind}/${id} failed: ${error.message}`);
+      }
+    } finally {
+      response.off('timeout', stopIdleDownload);
+      exports.delete(transfer);
+    }
+  }
   async function respond(request, response) {
     const address = response.socket.localPort;
     if (![`127.0.0.1:${address}`, `localhost:${address}`].includes(request.headers.host)) {
@@ -59,6 +102,7 @@ export function web(factory) {
     const json = (status, value) => response.writeHead(status, {
       'Content-Type': 'application/json', 'Cache-Control': 'no-store'
     }).end(JSON.stringify(value));
+    if (shutdownTask) return json(503, { error: 'The factory is stopping' });
     if (request.method === 'GET' && request.url === '/') {
       response.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8', 'X-Frame-Options': 'DENY',
@@ -78,7 +122,8 @@ export function web(factory) {
       return json(415, { error: 'Expected a same-origin request' });
     }
     if (url.pathname === '/api/conversations') {
-      if (request.method === 'GET') return json(200, factory.conversation?.list() ?? []);
+      if (request.method === 'GET') return json(200, (factory.conversation?.list() ?? []).map(thread =>
+        ({ ...thread, logAvailable: Boolean(exportAuthorization) })));
       if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
       try {
         const { id } = await readJson(request);
@@ -86,25 +131,46 @@ export function web(factory) {
         return json(201, factory.conversation.create(id));
       } catch (error) { return json(error.status ?? 400, { error: error.message }); }
     }
-    const conversationMatch = /^\/api\/conversations\/([^/]+)(?:\/(messages|retry|title|cancel))?$/.exec(url.pathname);
+    const conversationMatch = /^\/api\/conversations\/([^/]+)(?:\/(messages|retry|title|cancel|log))?$/.exec(url.pathname);
     if (conversationMatch) {
-      const posting = Boolean(conversationMatch[2]);
+      const action = conversationMatch[2];
+      const posting = action && action !== 'log';
       if (request.method !== (posting ? 'POST' : 'GET')) return json(405, { error: 'Method not allowed' });
+      let id;
+      try { id = decodeURIComponent(conversationMatch[1]); }
+      catch { return json(400, { error: 'Invalid conversation ID' }); }
       try {
-        const id = decodeURIComponent(conversationMatch[1]);
+        if (action === 'log') {
+          if (!exportAuthorization) return json(403, { error: 'Conversation exports are disabled until an operator token is configured' });
+          const credential = /^Basic[ \t]+(\S+)$/i.exec(request.headers.authorization?.trim() ?? '')?.[1];
+          const supplied = Buffer.from(credential ?? '');
+          if (supplied.length !== exportAuthorization.length || !timingSafeEqual(supplied, exportAuthorization)) {
+            response.setHeader('WWW-Authenticate', 'Basic realm="Steve.ai conversation exports", charset="UTF-8"');
+            return json(401, { error: 'Operator authentication is required to download conversation logs' });
+          }
+          const log = factory.conversation?.log(id);
+          if (!log) return json(404, { error: 'Conversation not found' });
+          const { messages, ...metadata } = log.thread;
+          return await sendExport(request, response, 'conversation', id, metadata, [['messages', messages], ['events', log.events]]);
+        }
         if (posting) {
           const { text, title, requestId, productQuestions } = await readJson(request);
-          if (conversationMatch[2] === 'title') return json(200, factory.conversation.rename(id, title));
-          if (conversationMatch[2] === 'cancel') return json(202, { id: factory.conversation.cancel(id) });
-          const idResult = conversationMatch[2] === 'retry'
+          if (action === 'title') return json(200, factory.conversation.rename(id, title));
+          if (action === 'cancel') return json(202, { id: factory.conversation.cancel(id) });
+          const idResult = action === 'retry'
             ? factory.conversation.retry(id) : factory.conversation.submit(id, text, requestId, productQuestions);
           return json(202, { id: idResult });
         }
         const offset = historyOffset(url);
         const conversation = factory.conversation?.get(id, offset ?? 0);
-        return conversation ? json(200, { ...conversation, ...(offset !== null && { after: offset }) }) :
+        return conversation ? json(200, { ...conversation, logAvailable: Boolean(exportAuthorization),
+          ...(offset !== null && { after: offset }) }) :
           json(404, { error: 'Conversation not found' });
-      } catch (error) { return json(error.status ?? 400, { error: error.message }); }
+      } catch (error) {
+        if (response.headersSent || response.destroyed) return response.destroy();
+        if (action === 'log' && error.status === undefined) throw error;
+        return json(error.status ?? 400, { error: error.message });
+      }
     }
     const detailMatch = /^\/api\/missions\/([^/]+)\/details$/.exec(url.pathname);
     if (detailMatch) {
@@ -140,14 +206,20 @@ export function web(factory) {
     const logMatch = /^\/api\/missions\/([^/]+)\/log$/.exec(url.pathname);
     if (logMatch) {
       if (request.method !== 'GET') return json(405, { error: 'Method not allowed' });
-      try {
-        const id = decodeURIComponent(logMatch[1]);
-        const mission = factory.detail ? factory.detail(id) : factory.list().find(item => item.id === id);
-        if (!mission) return json(404, { error: 'Mission not found' });
-        const name = id.replace(/[^a-z0-9-]/gi, '_').slice(0, 100);
-        response.setHeader('Content-Disposition', `attachment; filename="steve-mission-${name}.json"`);
-        return json(200, mission);
-      } catch (error) { return json(400, { error: error.message }); }
+      let id;
+      try { id = decodeURIComponent(logMatch[1]); }
+      catch { return json(400, { error: 'Invalid mission ID' }); }
+      if (factory.exportMission) {
+        const log = factory.exportMission(id);
+        if (!log) return json(404, { error: 'Mission not found' });
+        return sendExport(request, response, 'mission', id, log.metadata, [['events', log.events]]);
+      }
+      const mission = factory.detail ? factory.detail(id) : factory.list().find(item => item.id === id);
+      if (!mission) return json(404, { error: 'Mission not found' });
+      const { events, ...metadata } = mission;
+      return Array.isArray(events)
+        ? sendExport(request, response, 'mission', id, metadata, [['events', events]])
+        : sendExport(request, response, 'mission', id, mission, []);
     }
     const archiveMatch = /^\/api\/missions\/([^/]+)\/archive$/.exec(url.pathname);
     if (archiveMatch) {
@@ -203,7 +275,7 @@ export function web(factory) {
     }
   }
 
-  return createServer((request, response) => {
+  const server = createServer((request, response) => {
     respond(request, response).catch(error => {
       console.error(`Factory HTTP response failed: ${error.message}`);
       if (response.destroyed) return;
@@ -212,10 +284,24 @@ export function web(factory) {
         .end(JSON.stringify({ error: 'The factory could not read the requested data. Please try again.' }));
     });
   });
+  server.shutdown = () => {
+    if (shutdownTask) return shutdownTask;
+    server.close();
+    const deadline = setTimeout(() => {
+      for (const controller of exports.values()) controller.abort();
+    }, exportDrainMs);
+    deadline.unref();
+    const drain = Promise.allSettled(exports.keys()).finally(() => clearTimeout(deadline));
+    shutdownTask = factory.shutdown({ drain });
+    return shutdownTask;
+  };
+  return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const env = process.env;
+  const conversationLogToken = env.FACTORY_CONVERSATION_LOG_TOKEN;
+  delete env.FACTORY_CONVERSATION_LOG_TOKEN;
   const repository = env.FACTORY_REPOSITORY;
   const base = env.FACTORY_BASE || 'main';
   const model = env.FACTORY_MODEL || defaultModel;
@@ -264,14 +350,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     recoverOnStartup: env.FACTORY_RECOVER_ON_STARTUP !== 'false'
   });
   const port = Number(env.PORT || 3000);
-  const server = web(factory).listen(port, '127.0.0.1', () => console.log(`steve.ai at http://127.0.0.1:${server.address().port}`));
-  let shuttingDown = false;
-  async function shutdown() {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    server.close();
-    await factory.shutdown();
-  }
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  const server = web(factory, { conversationLogToken })
+    .listen(port, '127.0.0.1', () => console.log(`steve.ai at http://127.0.0.1:${server.address().port}`));
+  process.on('SIGINT', server.shutdown);
+  process.on('SIGTERM', server.shutdown);
 }

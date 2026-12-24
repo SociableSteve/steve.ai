@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -827,6 +827,42 @@ test('a conversation can be renamed and retains its transcript', async t => {
   assert.equal(await page.getByText('Keep this conversation', { exact: true }).count(), 1);
 });
 
+test('a waiting Product Owner reply shows when it will retry and can be stopped', async t => {
+  const thread = {
+    id: 'throttled', status: 'waiting-provider', title: 'Release investigation',
+    providerRetryAt: '2026-12-24T01:15:00.000Z', messages: [{ role: 'Human', text: 'Check the release evidence' }]
+  };
+  const server = web({
+    conversation: {
+      list: () => [thread],
+      get: (_id, after) => ({ ...thread, messages: thread.messages.slice(after) }),
+      cancel(id) {
+        assert.equal(id, thread.id);
+        thread.status = 'interrupted';
+        thread.error = { message: 'The Product Owner reply was stopped.' };
+        return id;
+      }
+    }
+  }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, timezoneId: 'Etc/UTC' });
+  await page.goto(`http://127.0.0.1:${server.address().port}/#conversation/throttled`);
+  await page.getByText(/Provider rate limit. Will retry at/).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Send message', exact: true }).isDisabled(), true);
+  thread.status = 'working';
+  await page.reload();
+  await page.getByText(/Provider rate limit. Will retry at/).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Send message', exact: true }).isDisabled(), true);
+  const stop = page.getByRole('button', { name: 'Stop reply', exact: true });
+  await stop.click();
+  await page.getByRole('button', { name: 'Retry reply', exact: true }).waitFor();
+  assert.equal(await stop.count(), 0);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+});
+
 test('a long reply can be stopped from the conversation composer', async t => {
   const thread = {
     id: 'waiting', status: 'working', title: 'Release investigation',
@@ -857,6 +893,63 @@ test('a long reply can be stopped from the conversation composer', async t => {
   assert.equal(await page.getByText('Check the release evidence', { exact: true }).count(), 1);
   assert.equal(await stop.count(), 0);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+});
+
+test('an authenticated browser can download the full conversation evidence', async t => {
+  const token = 'fixture-private-export-token';
+  const thread = {
+    id: 'export', status: 'ready', title: 'Report investigation',
+    messages: [{ role: 'Human', text: 'Check the report.' }]
+  };
+  let detailUnavailable = false;
+  let listUnavailable = false;
+  const event = { role: 'Product Owner', message: 'Shell command', evidence: { output: 'Report evidence' } };
+  const server = web({
+    conversation: {
+      list() {
+        if (listUnavailable) throw new Error('Conversation list unavailable');
+        return [thread];
+      },
+      get(_id, after) {
+        if (detailUnavailable) throw Object.assign(new Error('The previous outcome is unavailable'), { status: 503 });
+        return { ...thread, messages: thread.messages.slice(after) };
+      },
+      log: () => ({ thread, events: [event] })
+    }
+  }, { conversationLogToken: token }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ httpCredentials: { username: 'operator', password: token } });
+  await page.goto(`http://127.0.0.1:${server.address().port}/#conversation/export`);
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('link', { name: 'Download conversation log', exact: true }).click()
+  ]);
+  assert.equal(download.suggestedFilename(), 'steve-conversation-export.json');
+  const content = JSON.parse(await readFile(await download.path(), 'utf8'));
+  assert.deepEqual(content.events, [event]);
+  assert.deepEqual(content.messages, thread.messages);
+  listUnavailable = true;
+  await page.reload();
+  await page.getByText('The conversation list could not refresh. Retrying…', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('link', { name: 'Download conversation log', exact: true }).isVisible(), true);
+  listUnavailable = false;
+  detailUnavailable = true;
+  await page.reload();
+  await page.getByText('The previous outcome is unavailable', { exact: true }).waitFor();
+  const [fallback] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('link', { name: 'Download conversation log', exact: true }).click()
+  ]);
+  assert.deepEqual(JSON.parse(await readFile(await fallback.path(), 'utf8')), content);
+  detailUnavailable = false;
+  await page.getByText('Check the report.', { exact: true }).waitFor();
+  detailUnavailable = true;
+  await page.getByText('The previous outcome is unavailable', { exact: true }).waitFor();
+  await page.route('**/api/conversations', route => route.fulfill({ json: [{ ...thread, logAvailable: false }] }));
+  await page.getByRole('link', { name: 'Download conversation log', exact: true }).waitFor({ state: 'hidden' });
 });
 
 test('conversation search narrows the list without changing the open transcript', async t => {

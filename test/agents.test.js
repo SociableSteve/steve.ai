@@ -74,6 +74,47 @@ test('a rejected model request records actionable details without the API key', 
   assert.doesNotMatch(JSON.stringify(events), /test-secret|Work on the mission/);
 });
 
+test('interrupted Product Owner shell work remains visible in the execution record', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: {
+    tool_calls: [{ id: 'inspect', function: { name: 'shell', arguments: '{"command":"cat README.md"}' } }]
+  } }] }));
+  for (const unavailable of [false, true]) {
+    const controller = new AbortController();
+    const events = [];
+    const started = [];
+    const original = new Error('Inspection timed out');
+    const agent = createAgents({
+      apiKey: 'test-key',
+      async executeShell() { controller.abort(original); return ''; }
+    });
+    await assert.rejects(agent('Product Owner', 'Inspect the repository.', {}, {
+      directory: '/unused', signal: controller.signal,
+      record(message, evidence) {
+        events.push({ message, evidence });
+        if (unavailable && message === 'Shell command interrupted') throw new Error('Storage unavailable');
+      },
+      toolStarted: evidence => started.push(evidence)
+    }), error => error === original);
+    assert.deepEqual(started, [{ command: 'cat README.md', turn: 1, toolCallId: 'inspect' }]);
+    assert.ok(!events.some(event => ['Shell command started', 'Shell command'].includes(event.message)));
+    assert.deepEqual(events.find(event => event.message === 'Shell command interrupted')?.evidence,
+      { command: 'cat README.md', kind: 'cancelled', turn: 1, toolCallId: 'inspect' });
+  }
+});
+
+test('an opted-in request start records the model, turn and client identifier before fetch', async t => {
+  const started = [];
+  t.mock.method(globalThis, 'fetch', async (_url, { headers }) => {
+    assert.deepEqual(started, [{ model: 'gpt-6-luna', turn: 1, clientRequestId: new Headers(headers).get('x-client-request-id') }]);
+    assert.match(started[0].clientRequestId, /^[0-9a-f-]{36}$/);
+    return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
+  });
+  const agent = createAgents({ apiKey: 'test-key', model: 'gpt-6-luna' });
+  await agent('Product Owner', 'Read the report.', { secret: 'before fetch' }, {
+    record() {}, requestStarted: evidence => started.push(evidence)
+  });
+});
+
 
 test('tool-enabled agents continue without a configured turn cap', async (t) => {
   let requests = 0;
@@ -322,6 +363,24 @@ test('a policy refusal takes precedence over tool calls and truncation', async t
   assert.equal(run.modelCalls(), 2);
 });
 
+test('each policy refusal evidence write is attempted independently', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{
+    finish_reason: 'content_filter', message: { refusal: 'rejected' }
+  }] }));
+  for (const failedWrite of ['Model response', 'Model output rejected']) {
+    const events = [];
+    const agent = createAgents({ apiKey: 'fixture' });
+    await assert.rejects(agent('Product Owner', 'Check the report.', {}, {
+      record(message, evidence) {
+        events.push({ message, kind: evidence.kind });
+        if (message === failedWrite) throw new Error('Storage is full');
+      }
+    }), error => error.failure.kind === 'provider-policy' && error.cause.message === 'Storage is full');
+    assert.deepEqual(events, [{ message: 'Model output rejected', kind: 'provider-policy' },
+      { message: 'Model response', kind: undefined }]);
+  }
+});
+
 test('a valid JSON report with missing fields is corrected using existing verification evidence', async t => {
   const run = execution(t, [
     () => completion('tool_calls', { tool_calls: [tool('check', '{"command":"verify"}')] }),
@@ -376,6 +435,39 @@ test('temporary model throttling retries the same turn but policy and exhausted 
     assert.equal(fetch.mock.callCount(), 1);
     fetch.mock.restore();
   }
+});
+
+test('a short conversation rate limit is deferred for durable scheduling', async t => {
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ error: { code: 'rate_limit_exceeded' } }, { status: 429, headers: { 'retry-after': '20' } }));
+  const agent = createAgents({ apiKey: 'fixture', retryTransient: true });
+  const events = [];
+  await assert.rejects(agent('Product Owner', 'Discuss the product.', {}, {
+    providerRetryMode: 'durable', record: (message, evidence) => events.push({ message, evidence })
+  }), error => {
+    assert.equal(error.failure.retryDeferred, true);
+    assert.equal(Date.parse(error.failure.rateLimitRetryAt) - Date.parse(error.failure.receivedAt), 20_000);
+    assert.equal(events.at(-1).evidence.rateLimitRetryAt, error.failure.rateLimitRetryAt);
+    return true;
+  });
+});
+
+test('a short inspection rate limit retries inside the current model execution', async t => {
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (++calls === 1) return Response.json({ error: { code: 'rate_limit_exceeded' } }, {
+      status: 429, headers: { 'retry-after': '0.01' }
+    });
+    return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
+  });
+  const agent = createAgents({ apiKey: 'fixture', retryTransient: true, maxTurns: 2 });
+  const events = [];
+  assert.deepEqual(await agent('Product Owner', 'Inspect the repository.', {}, {
+    directory: '/fixture', providerRetryMode: 'inspection', record: (message, evidence) => events.push({ message, evidence })
+  }), { ok: true });
+  assert.equal(calls, 2);
+  assert.equal(events[0].evidence.retryInMs, 1000);
+  assert.equal(Date.parse(events[0].evidence.rateLimitRetryAt) - Date.parse(events[0].evidence.receivedAt), 1000);
 });
 
 test('a long provider cooldown is available only for an explicit, bounded rate limit', async t => {

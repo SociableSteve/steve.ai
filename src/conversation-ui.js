@@ -15,6 +15,7 @@
   const renameSave = renameForm.querySelector('button[type="submit"]');
   const renameError = byId('rename-error');
   const target = byId('thread-target');
+  const log = byId('conversation-log');
   const content = byId('thread-content');
   const newReplyAction = byId('new-reply-action');
   const jumpToReply = byId('jump-to-reply');
@@ -87,10 +88,11 @@
 
   function updateControls() {
     const blocked = selected?.status === 'blocked';
-    stopButton.hidden = selected?.status !== 'working';
+    const pending = ['working', 'waiting-provider'].includes(selected?.status);
+    stopButton.hidden = !pending;
     stopButton.disabled = stopping.has(selectedId) || selected?.cancelRequested === true;
     input.disabled = blocked;
-    sendButton.disabled = busy || blocked || Boolean(selectedId && !selected) || selected?.status === 'working';
+    sendButton.disabled = busy || blocked || Boolean(selectedId && !selected) || pending;
   }
 
   function renderError(message, failure, canRetry = false) {
@@ -193,6 +195,11 @@
       ['failed', 'interrupted'].includes(thread?.status));
   }
 
+  function renderLogLink(thread = threads.find(item => item.id === selectedId)) {
+    log.hidden = !thread?.logAvailable;
+    if (!log.hidden) log.href = `/api/conversations/${encodeURIComponent(thread.id)}/log`;
+    else log.removeAttribute('href');
+  }
   const nearLatestMessage = () => content.scrollHeight - content.scrollTop - content.clientHeight < 120;
   function showLatestMessage() {
     content.scrollTop = content.scrollHeight;
@@ -217,8 +224,11 @@
     renameButton.hidden = !thread || !renameForm.hidden;
     target.hidden = !thread?.target?.repository;
     target.textContent = thread?.target ? `${thread.target.repository} · ${thread.target.base}` : '';
-    status.textContent = thread?.status === 'working' ?
-      (thread.cancelRequested ? 'Stopping the reply…' : 'Product Owner is working…') : '';
+    renderLogLink(thread ?? undefined);
+    if (thread?.status === 'working' && thread.cancelRequested) status.textContent = 'Stopping the reply…';
+    else if (thread?.providerRetryAt && ['working', 'waiting-provider'].includes(thread.status)) {
+      status.textContent = `Provider rate limit. Will retry at ${new Date(thread.providerRetryAt).toLocaleTimeString()}.`;
+    } else status.textContent = thread?.status === 'working' ? 'Product Owner is working…' : '';
     empty.hidden = Boolean(thread?.messages.length);
     renderConversationError(thread);
     updateControls();
@@ -294,6 +304,7 @@
       link.href = conversationHash(thread.id);
       if (thread.id === selectedId) link.setAttribute('aria-current', 'page');
       if (thread.status === 'working') add(link, 'small', 'Product Owner is working');
+      else if (thread.status === 'waiting-provider') add(link, 'small', 'Waiting for the provider');
       else if (['failed', 'interrupted', 'blocked'].includes(thread.status)) add(link, 'small', 'Needs attention');
       if (link.getAttribute('href') === focusedHref) link.focus({ preventScroll: true });
     }
@@ -318,6 +329,9 @@
       const history = thread?.messages?.length ? [...messages, ...thread.messages] : messages;
       renderConversation(offset ? { ...thread, messages: history } : thread);
     } else {
+      const summary = summaryResult.status === 'fulfilled' ? threads.find(thread => thread.id === id) : undefined;
+      if (summary && selected?.id === id) selected = { ...selected, logAvailable: summary.logAvailable };
+      renderLogLink(summary ?? selected ?? undefined);
       const failure = threadResult.reason;
       message = failure?.status ? failure.message : 'Live conversation updates are unavailable. Retrying…';
     }
