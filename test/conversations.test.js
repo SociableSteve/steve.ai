@@ -816,6 +816,10 @@ test('a staged journal survives a failed rename and defers validation until SQLi
   const canonical = join(data, `conversation-outcome-${id}.json`);
   await mkdir(canonical);
   assert.throws(() => store.saveUnresolvedReply(id, { event, status: 'failed' }));
+  const staged = (await readdir(data)).filter(name => name.startsWith(`conversation-outcome-${id}.json.`));
+  assert.equal(staged.length, 1);
+  assert.throws(() => store.saveUnresolvedReply(id, { event, status: 'failed' }));
+  assert.deepEqual((await readdir(data)).filter(name => name.startsWith(`conversation-outcome-${id}.json.`)), staged);
   await rm(canonical, { recursive: true });
   assert.ok((await readdir(data)).some(name => name.startsWith(`conversation-outcome-${id}.json.`)));
   let readable = false;
@@ -838,6 +842,7 @@ test('a staged journal survives a failed rename and defers validation until SQLi
 test('startup inserts a deferred outcome already handed off from a staged journal', async t => {
   const data = await mkdtemp(join(tmpdir(), 'steve-staged-handoff-'));
   const store = missionStore(data);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
   const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
   const event = { eventId: 'handed-off-outcome', replyAttemptId: 'closed-attempt',
     role: 'Runtime', at: new Date().toISOString(), message: 'Product Owner reply failed',
@@ -846,16 +851,40 @@ test('startup inserts a deferred outcome already handed off from a staged journa
     messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }] });
   await writeFile(join(data, `conversation-outcome-${id}.json.b6c0e72c-d57c-4de0-ae3b-ac11246fc54f`),
     JSON.stringify({ event, status: 'failed' }), { mode: 0o600 });
-  const owner = conversations({ store, repository: 'example/workspace', base: 'main', recoverOnStartup: true, listMissions: () => [],
+  let readable = false;
+  const owner = conversations({ store: { ...store, unresolvedReplies(filter) {
+    return readable ? store.unresolvedReplies(filter) : [[id, { stageValidationPending: true }]];
+  } }, repository: 'example/workspace', base: 'main', recoverOnStartup: true, listMissions: () => [],
     agent() { assert.fail('A settled outcome must never replay the provider'); } });
   t.after(async () => {
     await owner.close();
     store.close();
     await rm(data, { recursive: true, force: true });
   });
+  assert.throws(() => owner.get(id), { status: 503 });
+  readable = true;
+  t.mock.timers.tick(5001);
   assert.equal(owner.get(id).status, 'failed');
   assert.equal([...owner.log(id).events][0].eventId, event.eventId);
   assert.deepEqual(store.unresolvedReplies(), []);
+});
+
+test('a saved staged event does not make a newer pending stage ambiguous', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-older-staged-outcome-'));
+  const store = missionStore(data);
+  t.after(async () => { store.close(); await rm(data, { recursive: true, force: true }); });
+  const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  const event = (id, replyAttemptId) => ({ eventId: id, replyAttemptId, role: 'Runtime', at: new Date().toISOString(),
+    message: 'Product Owner reply failed', evidence: { message: id } });
+  const older = event('earlier outcome', 'older-attempt');
+  const current = event('current outcome', 'active-attempt');
+  store.saveConversation({ id, status: 'working', activeReplyAttemptId: current.replyAttemptId, messages: [] });
+  store.appendConversationEvent(id, older);
+  for (const [index, record] of [older, current].entries()) {
+    const path = join(data, `conversation-outcome-${id}.json.b6c0e72c-d57c-4de0-ae3b-ac11246fc54${index}`);
+    await writeFile(path, JSON.stringify({ event: record, status: 'failed' }), { mode: 0o600 });
+  }
+  assert.deepEqual(store.unresolvedReplies(), [[id, { event: current, status: 'failed' }]]);
 });
 
 test('a delayed stale journal still protects a newer interrupted provider attempt', async t => {
@@ -1238,7 +1267,10 @@ test('a PO policy rejection preserves diagnostics, blocks replay, and leaves ano
     if (input.messages.at(-1).text === 'Continue this conversation') {
       const failure = { kind: 'provider-policy', code: 'invalid_prompt', requestId: 'req_conv_test', httpStatus: 400,
         parameter: 'messages', policySignal: 'error-code' };
-      record('Model request rejected', { ...failure, request: { turn: 1, bodyBytes: 800 } });
+      record('Model request rejected', { ...failure, request: {
+        turn: 1, bodyBytes: 800, responseFormat: 'json_object', maxCompletionTokens: 4000, toolCount: 0,
+        arbitrary: 'Do not expose arbitrary event keys as request settings'
+      } });
       throw Object.assign(new Error('Provider rejected the request'), { failure: { ...failure, turn: 1, bodyBytes: 800 } });
     }
     return { action: 'reply', text: 'Here is the product direction.' };
@@ -1251,6 +1283,7 @@ test('a PO policy rejection preserves diagnostics, blocks replay, and leaves ano
   assert.equal(failed.error.failure.bodyBytes, 800);
   assert.equal(failed.error.failure.parameter, 'messages');
   assert.equal(failed.error.failure.policySignal, 'error-code');
+  assert.deepEqual(failed.error.failure.requestShape, { responseFormat: 'json_object', maxCompletionTokens: 4000, toolCount: 0 });
   assert.ok(Number.isFinite(Date.parse(failed.error.failure.receivedAt)));
   assert.throws(() => f.factory.conversation.submit(thread.id, 'Try again'), /requires review/);
   assert.equal(calls, 1);
