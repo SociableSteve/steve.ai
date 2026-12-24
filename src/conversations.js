@@ -6,7 +6,7 @@ import { matchesSavedProviderWait, providerCooldownLimit, providerRetryTime, pro
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const publicThread = ({ activeReplyAttemptId, deferredReplyEvent, deferredTurnEvents, providerRetryBudget,
-  safeReplyRecovery, providerEvidencePending, replyChainId, inspectionSelection, ...thread }) => thread;
+  safeReplyRecovery, providerEvidencePending, replyChainId, inspectionSelection, inlineProviderCooldown, ...thread }) => thread;
 const providerWait = 'waiting-provider';
 const stoppedReply = 'The Product Owner reply was stopped.';
 const pendingQuestion = mission => mission.status === 'clarification' && !mission.archived && mission.productQuestion;
@@ -186,6 +186,12 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const source = conversation.messages.at(-1);
     if (conversation.status !== 'working') return;
     const shouldRecover = !blocked && canRecoverReply(conversation);
+    const { inlineProviderCooldown, activeReplyAttemptId } = conversation;
+    delete conversation.inlineProviderCooldown;
+    if (shouldRecover && inlineProviderCooldown && activeReplyAttemptId) {
+      persistProviderCooldown(conversation, inlineProviderCooldown.state, inlineProviderCooldown.failure, activeReplyAttemptId, source?.id);
+      return;
+    }
     if (!shouldRecover) {
       conversation.status = blocked ? 'blocked' : 'interrupted';
       conversation.error ??= { message: requestUnconfirmed ?
@@ -368,14 +374,14 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
         const executionId = randomUUID();
         const { repositoryGuidance, ...evidence } = inspection ?? {};
         const prompt = repositoryGuidance ? `${instructions}\n${repositoryGuidanceInstructions}` : instructions;
-        function recordStart(message, evidence) {
+        function recordStart(message, evidence, persist = false) {
           store.appendConversationEvent(conversation.id, {
             eventId: randomUUID(), at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
             replyAttemptId, sourceMessageId, replyChainId
-          }, checkpointBudget() ? conversation : undefined);
+          }, checkpointBudget() || persist ? conversation : undefined);
         }
         return agent('Product Owner', prompt, { ...input, inspection: inspection && evidence, repositoryGuidance }, {
-          directory, readOnly: true, signal, providerRetryMode: directory ? undefined : 'durable',
+          directory, readOnly: true, signal, providerRetryMode: directory ? 'inspection' : 'durable',
           validate: decision => validate(decision, missions, !directory),
           beforeModel() {
             signal.throwIfAborted();
@@ -384,7 +390,9 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
             if (checkpointBudget()) store.saveConversation(conversation);
           },
           requestStarted(evidence) {
-            recordStart('Model request started', evidence);
+            const inlineCooldown = Boolean(conversation.inlineProviderCooldown);
+            delete conversation.inlineProviderCooldown;
+            recordStart('Model request started', evidence, inlineCooldown);
             requestPending = true;
           },
           toolStarted(evidence) {
@@ -403,12 +411,16 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
               conversation.deferredTurnEvents.push(event);
               return;
             }
-            const cooldown = message === 'Model request rejected' && cooldownState(evidence);
+            const rateLimit = message === 'Model request rejected' && cooldownState(evidence);
+            const inlineCooldown = rateLimit && evidence.retryInMs !== undefined;
+            if (inlineCooldown) conversation.inlineProviderCooldown = { state: rateLimit, failure: diagnostics(evidence, event.at) };
+            const cooldown = rateLimit && !inlineCooldown ? rateLimit : undefined;
             const budgetChanged = !cooldown && checkpointBudget();
             const { activeReplyAttemptId, ...snapshot } = conversation;
             try {
               store.appendConversationEvent(conversation.id, event,
-                cooldown ? { ...snapshot, ...cooldown, updatedAt: event.at } : blocked || budgetChanged ? conversation : undefined);
+                cooldown ? { ...snapshot, ...cooldown, updatedAt: event.at } :
+                  blocked || budgetChanged || inlineCooldown ? conversation : undefined);
               if (cooldown) {
                 savedCooldown = cooldown;
                 Object.assign(conversation, cooldown, { updatedAt: event.at });
@@ -470,6 +482,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       delete complete.providerRetryBudget;
       delete complete.replyChainId;
       delete complete.inspectionSelection;
+      delete complete.inlineProviderCooldown;
       function deliveryEvents() {
         if (!hasPriorAttempts) return turnEvents;
         const prior = store.previousReplyEvents?.(conversation.id, sourceMessageId, replyChainId, replyAttemptId) ?? [];
@@ -499,7 +512,8 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
           event.message === 'Model transport failed') ?? turnEvents.findLast(event => event.message === 'Model request interrupted'));
         const rejected = conversation.deferredTurnEvents?.findLast(event =>
           event.message === 'Model request rejected' && providerRetryTime(event.evidence) !== undefined);
-        const providerFailure = error.failure ?? rejected?.evidence;
+        const inlineCooldown = conversation.inlineProviderCooldown;
+        const providerFailure = error.failure ?? rejected?.evidence ?? inlineCooldown?.failure;
         const failure = reviewRequired(providerFailure) || (!storedFailure && providerFailure)
           ? diagnostics(providerFailure, observed?.at ?? storedFailure?.receivedAt, observed?.evidence?.request) : storedFailure ??
             (interruption && diagnostics({ ...interruption.evidence, kind: 'model-transport' }, interruption.at) || undefined);
@@ -509,20 +523,10 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         const blocked = requiresReview || requestUnconfirmed;
         delete conversation.activeReplyAttemptId;
         const remainingMs = Math.floor(deadline - performance.now());
-        const cooldown = savedCooldown ?? cooldownState(providerFailure);
+        delete conversation.inlineProviderCooldown;
+        const cooldown = savedCooldown ?? inlineCooldown?.state ?? cooldownState(providerFailure);
         if (!reply && !cancelled && !requiresReview && (!signal.aborted || closed) && cooldown) {
-          Object.assign(conversation, cooldown);
-          conversation.updatedAt = new Date().toISOString();
-          if (cooldown.status === providerWait) {
-            delete conversation.error;
-            saveReplyEvent(conversation, {
-              at: conversation.updatedAt, role: 'Runtime', message: providerWaitEvent,
-              evidence: { retryAt: conversation.providerRetryAt, failure }, replyAttemptId, sourceMessageId
-            });
-          } else {
-            saveReplyEvent(conversation, { at: conversation.updatedAt, role: 'Runtime',
-              message: 'Product Owner reply failed', evidence: conversation.error, replyAttemptId, sourceMessageId });
-          }
+          persistProviderCooldown(conversation, cooldown, failure, replyAttemptId, sourceMessageId);
           return;
         }
         if (closed && !blocked && !cancelled) conversation.safeReplyRecovery = true;
@@ -566,6 +570,19 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     }
   }
 
+  function persistProviderCooldown(conversation, cooldown, failure, replyAttemptId, sourceMessageId) {
+    Object.assign(conversation, cooldown);
+    delete conversation.activeReplyAttemptId;
+    conversation.updatedAt = new Date().toISOString();
+    const waiting = cooldown.status === providerWait;
+    if (waiting) delete conversation.error;
+    saveReplyEvent(conversation, {
+      at: conversation.updatedAt, role: 'Runtime', replyAttemptId, sourceMessageId,
+      message: waiting ? providerWaitEvent : 'Product Owner reply failed',
+      evidence: waiting ? { retryAt: conversation.providerRetryAt, failure } : conversation.error
+    });
+  }
+
   function submit(id, request, requestId = randomUUID(), productQuestions) {
     if (!text(request) || request.length > 20_000) throw new Error('Enter a message of up to 20,000 characters');
     if (!uuid(requestId)) {
@@ -600,6 +617,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     delete conversation.providerRetryBudget;
     delete conversation.replyChainId;
     delete conversation.inspectionSelection;
+    delete conversation.inlineProviderCooldown;
     conversation.messages.push({ id: requestId, role: 'Human', text: content, at,
       ...(productQuestions?.length && { productQuestions }) });
     delete conversation.recoveredOnStartup;
@@ -886,6 +904,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     delete conversation.providerRetryBudget;
     delete conversation.replyChainId;
     delete conversation.inspectionSelection;
+    delete conversation.inlineProviderCooldown;
     delete conversation.recoveredOnStartup;
     return start(conversation);
   }

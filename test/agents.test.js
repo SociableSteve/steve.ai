@@ -463,11 +463,11 @@ test('a short inspection rate limit retries inside the current model execution',
   const agent = createAgents({ apiKey: 'fixture', retryTransient: true, maxTurns: 2 });
   const events = [];
   assert.deepEqual(await agent('Product Owner', 'Inspect the repository.', {}, {
-    directory: '/fixture', providerRetryMode: 'inline', record: (message, evidence) => events.push({ message, evidence })
+    directory: '/fixture', providerRetryMode: 'inspection', record: (message, evidence) => events.push({ message, evidence })
   }), { ok: true });
   assert.equal(calls, 2);
   assert.equal(events[0].evidence.retryInMs, 1000);
-  assert.equal(events[0].evidence.rateLimitRetryAt, undefined);
+  assert.equal(Date.parse(events[0].evidence.rateLimitRetryAt) - Date.parse(events[0].evidence.receivedAt), 1000);
 });
 
 test('a long provider cooldown is available only for an explicit, bounded rate limit', async t => {

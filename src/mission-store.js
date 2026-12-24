@@ -112,7 +112,7 @@ export function missionStore(data, prices = modelPrices()) {
   `);
   const conversationSummaries = db.prepare(`
     SELECT json_remove(body, '$.messages', '$.error', '$.activeReplyAttemptId', '$.deferredReplyEvent', '$.deferredTurnEvents',
-      '$.safeReplyRecovery', '$.providerRetryBudget', '$.providerEvidencePending', '$.replyChainId', '$.inspectionSelection') AS body
+      '$.safeReplyRecovery', '$.providerRetryBudget', '$.providerEvidencePending', '$.replyChainId', '$.inspectionSelection', '$.inlineProviderCooldown') AS body
     FROM conversation ORDER BY json_extract(body, '$.updatedAt') DESC, rowid DESC
   `);
   const conversationMissions = db.prepare(`

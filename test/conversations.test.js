@@ -2199,6 +2199,53 @@ function replyRateLimit(delayMs) {
   } });
 }
 
+test('startup honors the saved deadline of a short inspection retry', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-inline-cooldown-'));
+  const store = missionStore(data);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  const attempt = 'inspection-attempt';
+  const failure = replyRateLimit(300).failure;
+  store.saveConversation({ id, status: 'working', activeReplyAttemptId: attempt, replyChainId: 'same-reply',
+    inspectionSelection: {}, messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }],
+    inlineProviderCooldown: {
+      state: { status: 'waiting-provider', providerRetryAt: failure.rateLimitRetryAt,
+        providerRetryBudget: { calls: 2, remainingMs: 500, cooldowns: 1, attemptIds: [attempt] } },
+      failure
+    }
+  });
+  store.appendConversationEvents(id, [
+    { replyAttemptId: attempt, message: 'Model request started' },
+    { replyAttemptId: attempt, message: 'Model request rejected', evidence: failure }
+  ]);
+  let calls = 0;
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', maxRunMs: 1000, maxModelCalls: 3,
+    recoverOnStartup: true, store, listMissions: () => [], canResumeMission: () => false,
+    inspect(_signal, _mission, read) { return read('/fixture', { commit: 'repository-head' }); },
+    async agent(_role, _instructions, _input, { beforeModel, directory }) {
+      assert.equal(directory, '/fixture');
+      beforeModel();
+      calls++;
+      return { action: 'reply', text: 'The report is present in the repository.' };
+    }
+  });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  assert.equal(owner.get(id).status, 'waiting-provider');
+  assert.equal(owner.get(id).providerRetryAt, failure.rateLimitRetryAt);
+  t.mock.timers.tick(299);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 0);
+  t.mock.timers.tick(2);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.equal(owner.get(id).status, 'ready');
+});
+
 test('a longer inspection cooldown resumes at the saved inspection after restart', async t => {
   const data = await mkdtemp(join(tmpdir(), 'steve-conversation-inspection-cooldown-'));
   const store = missionStore(data);
