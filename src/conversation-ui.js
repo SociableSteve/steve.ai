@@ -352,7 +352,13 @@
   });
   archiveAction.addEventListener('click', async () => {
     if (!selectedId || !selected) return;
-    await api(`/api/conversations/${encodeURIComponent(selectedId)}/${selected.archived ? 'unarchive' : 'archive'}`, {});
+    const id = selectedId;
+    await api(`/api/conversations/${encodeURIComponent(id)}/${selected.archived ? 'unarchive' : 'archive'}`, {});
+    if (selectedId === id) {
+      select(null);
+      location.hash = '#conversations';
+    }
+    listKey = undefined;
     await load();
   });
 
