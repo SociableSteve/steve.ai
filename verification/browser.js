@@ -391,8 +391,8 @@ test('a missing mission link preserves the current list and a temporary outage r
   await slowPage.goto(base + '/#mission-past');
   try {
     await slowPage.getByRole('heading', { name: 'Current delivery' }).waitFor({ timeout: 1000 });
-    // Leave the archived response pending across one normal background poll.
-    await new Promise(resolve => setTimeout(resolve, 1650));
+    current.brief.objective = 'Updated live delivery';
+    await slowPage.getByRole('heading', { name: 'Updated live delivery' }).waitFor({ timeout: 3000 });
     assert.equal(archiveReads, 1);
   } finally {
     archiveResponse.resolve();
