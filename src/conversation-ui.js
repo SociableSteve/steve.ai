@@ -191,8 +191,9 @@
     status.textContent = thread?.status === 'working' ?
       (thread.cancelRequested ? 'Stopping the reply…' : 'Product Owner is working…') : '';
     empty.hidden = Boolean(thread?.messages.length);
-    renderError(thread?.error?.message ?? sendErrors.get(selectedId), thread?.error?.failure,
-      ['failed', 'interrupted'].includes(thread?.status));
+    const sendError = thread?.status === 'blocked' ? undefined : sendErrors.get(selectedId);
+    renderError(sendError ?? thread?.error?.message, sendError ? undefined : thread?.error?.failure,
+      !sendError && ['failed', 'interrupted'].includes(thread?.status));
     updateControls();
     const nearBottom = content.scrollHeight - content.scrollTop - content.clientHeight < 120;
     if (renderedId !== thread?.id || renderedCount > (thread?.messages.length ?? 0)) {
