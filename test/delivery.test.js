@@ -32,7 +32,7 @@ async function fixture(t, {
   recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [],
   qaFollowUpModel, maxModelCalls, maxRunMs, maxConcurrentMissions, slowBriefing = false, lostMergeResponse = false,
   loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
-  repositoryGuidance, throttledBriefings = 0, cooldownMs = 2000, observeAgent
+  repositoryGuidance, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
@@ -269,6 +269,10 @@ async function fixture(t, {
         calls.push('Publish');
         assert.equal(assurance.candidate, candidate);
         assert.equal(await git(remote, 'rev-parse', branch), candidate);
+        if (deniedPublication) {
+          deniedPublication = false;
+          throw Object.assign(new Error('GitHub authentication failed'), { failure: { kind: 'github-git-authentication' } });
+        }
         publishedCandidate = { branch, candidate };
         return { number: 1, url: 'https://github.com/owner/test/pull/1', branch };
       },
@@ -729,6 +733,24 @@ test('startup continues CI on the exact published candidate without repeating En
   assert.equal(calls.filter(role => role === 'QA').length, 1);
   assert.equal(calls.filter(role => role === 'Publish').length, 1);
   assert.equal(calls.filter(role => role === 'CI').length, 2);
+});
+
+test('restored GitHub access resumes exact verified publication without repeating product or QA work', async t => {
+  const { factory, calls, url } = await fixture(t, { deniedPublication: true });
+  const id = await submit(url);
+  const blocked = await waitFor(factory, id, ['blocked']);
+  assert.equal(blocked.blocker.failure.kind, 'github-git-authentication');
+  assert.equal(blocked.pr, undefined);
+  assert.equal(blocked.assurance.candidate, blocked.candidate);
+  assert.equal(blocked.acceptance.candidate, blocked.candidate);
+  const completedModelCalls = calls.filter(role => !['Publish', 'CI', 'Merge'].includes(role));
+  factory.resume(id);
+  const delivered = await waitFor(factory, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(delivered.candidate, blocked.candidate);
+  assert.equal(delivered.acceptance.candidate, blocked.candidate);
+  assert.deepEqual(calls.filter(role => !['Publish', 'CI', 'Merge'].includes(role)), completedModelCalls);
+  assert.deepEqual(calls.slice(-3), ['Publish', 'CI', 'Merge']);
 });
 
 test('a required GitHub review parks a mission and automatically resumes it after restart', async t => {

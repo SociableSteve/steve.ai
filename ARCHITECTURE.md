@@ -89,6 +89,8 @@ The PO owns the final delivery decision, with the runtime carrying out authorise
 
 Once required checks pass, a mission waiting on GitHub review releases its active run and keeps the published candidate and approval evidence. The runtime polls the PR after a restart and resumes GitHub verification when the review state changes or CI fails. Changed candidates or bases still require fresh verification.
 
+If GitHub authentication prevented publication, a manual resume can continue with the existing unpublished candidate after a successful target fetch. The runtime reuses approval and independent QA only when the workspace, candidate, brief and target match that evidence, then applies the normal publication gates.
+
 When a confirmed OpenAI rate limit supplies a retry time beyond the inline retry window, a delivery mission can wait in the durable queue without holding a delivery slot. The runtime resumes from preserved work at or after that time and carries forward the remaining run budget. Each mission allows at most two of these waits. Policy and unclassified rejections still require review.
 
 ## Repository guidance
