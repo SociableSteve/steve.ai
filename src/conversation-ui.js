@@ -17,6 +17,8 @@
   const target = byId('thread-target');
   const log = byId('conversation-log');
   const content = byId('thread-content');
+  const newReplyAction = byId('new-reply-action');
+  const jumpToReply = byId('jump-to-reply');
   const empty = byId('thread-empty');
   const transcript = byId('transcript');
   const status = byId('thread-state');
@@ -197,8 +199,25 @@
     if (!log.hidden) log.href = `/api/conversations/${encodeURIComponent(thread.id)}/log`;
     else log.removeAttribute('href');
   }
+  const nearLatestMessage = () => content.scrollHeight - content.scrollTop - content.clientHeight < 120;
+  function showLatestMessage() {
+    content.scrollTop = content.scrollHeight;
+    newReplyAction.hidden = true;
+  }
+  content.addEventListener('scroll', () => {
+    if (nearLatestMessage()) newReplyAction.hidden = true;
+  }, { passive: true });
+  jumpToReply.addEventListener('click', () => {
+    showLatestMessage();
+    const latest = transcript.lastElementChild;
+    if (!latest) return;
+    latest.tabIndex = -1;
+    latest.focus({ preventScroll: true });
+  });
 
   function renderConversation(thread) {
+    const nearBottom = nearLatestMessage();
+    const changedThread = renderedId !== thread?.id;
     selected = thread;
     title.textContent = thread?.title ?? (selectedId ? 'Loading conversation…' : 'Product Owner');
     renameButton.hidden = !thread || !renameForm.hidden;
@@ -210,14 +229,14 @@
     empty.hidden = Boolean(thread?.messages.length);
     renderConversationError(thread);
     updateControls();
-    const nearBottom = content.scrollHeight - content.scrollTop - content.clientHeight < 120;
-    if (renderedId !== thread?.id || renderedCount > (thread?.messages.length ?? 0)) {
+    if (changedThread || renderedCount > (thread?.messages.length ?? 0)) {
       renderedId = thread?.id;
       transcript.replaceChildren();
       missionRefs.clear();
       renderedCount = 0;
     }
-    for (const message of thread?.messages.slice(renderedCount) ?? []) {
+    const newMessages = thread?.messages.slice(renderedCount) ?? [];
+    for (const message of newMessages) {
       const item = add(transcript, 'li');
       item.className = 'message';
       item.dataset.role = message.role === 'Human' ? 'human' : 'product-owner';
@@ -258,7 +277,8 @@
         question.hidden = !visibleQuestion;
       }
     }
-    if (nearBottom) content.scrollTop = content.scrollHeight;
+    if (changedThread || nearBottom) showLatestMessage();
+    else if (newMessages.some(message => message.role === 'Product Owner')) newReplyAction.hidden = false;
   }
 
   function renderList() {

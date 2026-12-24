@@ -3,19 +3,21 @@ import { test } from 'node:test';
 import { createAgents } from '../src/agents.js';
 import { estimateModelCost, modelPrices } from '../src/models.js';
 
-test('Luna Chat Completions disables reasoning only for tool-enabled requests', async (t) => {
+test('Luna and Terra Chat Completions disable reasoning only for tool-enabled requests', async (t) => {
   const requests = [];
   t.mock.method(globalThis, 'fetch', async (url, { body }) => {
     requests.push(JSON.parse(body));
     return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
   });
   const agent = createAgents({
-    apiKey: 'test-key', model: 'gpt-6-luna', models: { QA: 'gpt-5-mini' }
+    apiKey: 'test-key', model: 'gpt-6-luna', models: { QA: 'gpt-5-mini' }, escalationModels: ['gpt-6.1-terra']
   });
   const options = { directory: '/unused', record() {} };
   await agent('Engineering', 'Work on the mission.', {}, options);
   await agent('Product Owner', 'Interpret the request.', {}, { record() {} });
   await agent('QA', 'Review the candidate.', {}, options);
+  await agent('QA', 'Review the candidate.', {}, { ...options, modelOverride: 'gpt-6.1-terra' });
+  await agent('QA', 'Review the report.', {}, { record() {}, modelOverride: 'gpt-6.1-terra' });
 
   assert.equal(requests[0].tools[0].function.name, 'shell');
   assert.equal(requests[0].tools[0].function.strict, true);
@@ -24,6 +26,11 @@ test('Luna Chat Completions disables reasoning only for tool-enabled requests', 
   assert.equal(requests[1].reasoning_effort, undefined);
   assert.equal(requests[2].model, 'gpt-5-mini');
   assert.equal(requests[2].reasoning_effort, undefined);
+  assert.equal(requests[3].model, 'gpt-6.1-terra');
+  assert.equal(requests[3].tools[0].function.name, 'shell');
+  assert.equal(requests[3].reasoning_effort, 'none');
+  assert.equal(requests[4].tools, undefined);
+  assert.equal(requests[4].reasoning_effort, undefined);
 });
 
 test('a rejected model request records actionable details without the API key', async (t) => {
@@ -495,6 +502,21 @@ test('published Luna long-context estimates apply the long rate to the entire re
   });
   assert.equal(estimate.amountUsd, 0.072);
   assert.deepEqual(estimate.usdPerMillionTokens, { input: 0.20, cachedInput: 0.02, output: 0.75 });
+});
+
+test('Terra uses its Standard rate and recognizes dated model IDs', () => {
+  const prices = modelPrices();
+  const datedTerra = 'gpt-6.1-terra-2026-12-01';
+  const short = estimateModelCost(prices, 'gpt-6-luna', datedTerra, {
+    prompt_tokens: 100_000, cached_tokens: 20_000, completion_tokens: 10_000
+  });
+  assert.equal(short.pricedModel, 'gpt-6.1-terra');
+  assert.equal(short.amountUsd, 0.131);
+  const long = estimateModelCost(prices, datedTerra, datedTerra, {
+    prompt_tokens: 300_000, cached_tokens: 100_000, completion_tokens: 20_000
+  });
+  assert.deepEqual(long.usdPerMillionTokens, { input: 2, cachedInput: 0.1, output: 7.5 });
+  assert.equal(long.amountUsd, 0.56);
 });
 
 test('shutdown while reading a provider rejection retains the observed HTTP status', async t => {
