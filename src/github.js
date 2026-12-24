@@ -413,6 +413,11 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
                 reviewStillActive = await refreshChecks();
               }
               if (!reviewStillActive) return { changed: true };
+              while (feedback.snapshotChanged && failed.length) {
+                await delay(Math.min(25, pollMs), undefined, { signal: reviewSignal });
+                feedback = await reviewFeedback(number, branch, candidate, reviewSignal);
+                if (!await refreshChecks()) return { changed: true };
+              }
               if (feedback.changed && failed.length) return { feedbackUnavailable: true };
               return feedback;
             });
