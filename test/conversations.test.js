@@ -2340,6 +2340,71 @@ test('conversation cooldowns preserve both active time and the model-call budget
   assert.equal(failed.messages.length, 1);
 });
 
+test('SQLite write failures retain the actual cooldown until a healthy runtime can resume it', async t => {
+  t.mock.method(console, 'error', () => {});
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-cooldown-fallback-'));
+  const store = missionStore(data);
+  let writable = true;
+  let active;
+  let calls = 0;
+  const options = {
+    repository: 'example/workspace', base: 'main', recoverOnStartup: true,
+    maxRunMs: 1000, listMissions: () => [], canResumeMission: () => false
+  };
+  const failedWrite = () => {
+    if (!writable) throw new Error('SQLite writes are unavailable');
+  };
+  const first = conversations({
+    ...options,
+    store: {
+      ...store,
+      saveConversation(...args) { failedWrite(); return store.saveConversation(...args); },
+      appendConversationEvent(...args) { failedWrite(); return store.appendConversationEvent(...args); },
+      appendConversationEvents(...args) { failedWrite(); return store.appendConversationEvents(...args); }
+    },
+    async agent(_role, _instructions, _input, { beforeModel, requestStarted, record }) {
+      beforeModel();
+      requestStarted({ model: 'fixture' });
+      active = replyRateLimit(400);
+      writable = false;
+      record('Model request rejected', active.failure);
+    }
+  });
+  let resumed;
+  t.after(async () => {
+    await (resumed ?? first).close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  const { id } = first.create();
+  first.submit(id, 'Check the report.');
+  await new Promise(resolve => setImmediate(resolve));
+  await first.close();
+  assert.equal(store.readConversation(id).status, 'working');
+  const [[journalId, outcome]] = store.unresolvedReplies();
+  assert.equal(journalId, id);
+  assert.equal(outcome.status, 'waiting-provider');
+  assert.equal(outcome.providerRetryAt, active.failure.rateLimitRetryAt);
+  assert.equal(outcome.providerRetryBudget.calls, 1);
+  resumed = conversations({
+    ...options, store,
+    async agent(_role, _instructions, _input, { beforeModel }) {
+      beforeModel();
+      calls++;
+      return { action: 'reply', text: 'The report is ready.' };
+    }
+  });
+  assert.equal(resumed.get(id).providerRetryAt, outcome.providerRetryAt);
+  t.mock.timers.tick(399);
+  assert.equal(calls, 0);
+  t.mock.timers.tick(2);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.equal(resumed.get(id).status, 'ready');
+  assert.deepEqual(store.unresolvedReplies(), []);
+});
+
 test('a rate limit journal restores its deadline and call budget after SQLite becomes available', async t => {
   const data = await mkdtemp(join(tmpdir(), 'steve-conversation-journaled-cooldown-'));
   const store = missionStore(data);
