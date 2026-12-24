@@ -550,7 +550,8 @@ test('returning to missions refreshes the visible list while the first link read
   }, { times: 1 });
   try {
     await page.goto(`http://127.0.0.1:${server.address().port}/#mission-target`);
-    await held.promise;
+    await Promise.race([held.promise, delay(3000, undefined, { ref: false })
+      .then(() => assert.fail('The initial mission read did not start'))]);
     active.push(linked, newer);
     await page.evaluate(() => {
       Object.defineProperty(document, 'hidden', { configurable: true, value: false });
@@ -561,6 +562,28 @@ test('returning to missions refreshes the visible list while the first link read
     await page.locator('#mission-target > details[open]').waitFor();
     assert.equal(await page.getByRole('heading', { name: 'New delivery' }).isVisible(), true);
   } finally { released.resolve(); }
+});
+
+test('an unavailable archive and failed recheck can use the active mission already found', async t => {
+  const active = { id: 'active-delivery', status: 'delivered', brief: { objective: 'Active delivery' } };
+  const archived = { id: 'older', archived: true, status: 'delivered', brief: { objective: 'Older delivery' } };
+  const server = web({ listSummaries: archive => archive ? [archived] : [active], history: id => ({ id, events: [] }) })
+    .listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
+  await page.getByRole('button', { name: 'View archived missions' }).click();
+  await page.getByRole('heading', { name: 'Older delivery' }).waitFor();
+  await page.route('**/api/missions?archived=true', route => route.abort());
+  let activeReads = 0;
+  await page.route('**/api/missions', route => ++activeReads === 1 ? route.continue() : route.abort());
+  await page.evaluate(() => { location.hash = '#mission-active-delivery'; });
+  await page.locator('#mission-active-delivery > details[open]').waitFor({ timeout: 3000 });
+  assert.equal(activeReads, 2);
+  assert.equal(await page.getByText('Looking up this mission…').isVisible(), false);
 });
 
 test('a stale active response cannot reopen a mission just moved to the archive', async t => {

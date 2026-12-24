@@ -1136,10 +1136,11 @@
       const lookup = missionLookup;
       return readMissionList(archived).then(result => {
         if (!lookup.isCurrentView() || showingArchived !== archived) return;
+        if (!linkedMission && renderVisibleMissionList(result, archived)) return;
         if (linkedMission === link && link.provisional && articles.has(link.id) && !articles.get(link.id).details.open) {
           link.dismissed = true;
         }
-        if (result) renderMissionList(result, archived);
+        if (linkedMission && result) renderMissionList(result, archived);
         if (linkedMission === link && result && articles.has(link.id)) {
           if (archived) finishMissionLink(link);
           else if (!link.provisional) {
@@ -1212,20 +1213,24 @@
     view.details.open = true;
     view.article.scrollIntoView({ block: 'start' });
   }
+  function renderVisibleMissionList(result, archived) {
+    if (!result) return false;
+    if (openedMissionLink && !articles.get(openedMissionLink.id)?.details.open) openedMissionLink = undefined;
+    renderMissionList(result, archived);
+    if (!openedMissionLink || openedMissionLink.hash !== location.hash || articles.has(openedMissionLink.id)) return false;
+    linkedMission = openedMissionLink;
+    openedMissionLink = undefined;
+    setRefreshStatus(missionLinkStatus, 'Looking up this mission…');
+    void refresh({ reuseLookup: true });
+    return true;
+  }
   async function refreshMissionList({ archived, link, first: initial, isCurrent }) {
     const containsLink = result => result?.some(mission => mission.id === link.id);
     const first = await initial;
     if (!isCurrent()) return;
-    if (first && !link && openedMissionLink && !articles.get(openedMissionLink.id)?.details.open) openedMissionLink = undefined;
-    if (first) renderMissionList(first, archived);
+    if (link && first) renderMissionList(first, archived);
+    if (!link && renderVisibleMissionList(first, archived)) return;
     updateMissionRefreshStatus();
-    if (first && !link && openedMissionLink && openedMissionLink.hash === location.hash && !articles.has(openedMissionLink.id)) {
-      linkedMission = openedMissionLink;
-      openedMissionLink = undefined;
-      setRefreshStatus(missionLinkStatus, 'Looking up this mission…');
-      void refresh({ reuseLookup: true });
-      return;
-    }
     let incomplete = !first;
     if (link && !containsLink(first)) {
       const other = await readMissionList(!archived);
@@ -1244,6 +1249,12 @@
           } else {
             const confirmedActive = confirmedArchive ? missionListReads.get(false)?.result : await readMissionList(false);
             if (!isCurrent()) return;
+            if (!confirmedArchive && !confirmedActive) {
+              renderMissionList(other, false);
+              finishMissionLink(link);
+              updateMissionRefreshStatus();
+              return;
+            }
             incomplete = !containsLink(confirmedActive);
             if (!incomplete) renderMissionList(confirmedActive, false);
           }
