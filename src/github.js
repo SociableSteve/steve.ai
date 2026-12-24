@@ -213,6 +213,10 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           if (!node || (node.lastEditedAt ?? null) !== (item.lastEditedAt ?? null)) return { changed: true };
         }
       }
+      const snapshot = await reviewFeedback(number, branch, candidate, signal, true);
+      if (snapshot.changed || snapshot.feedbackUnavailable) return snapshot;
+      if (JSON.stringify(snapshot.revisions) !== JSON.stringify([...reviews, ...comments].map(revision).sort()) ||
+          snapshot.metadataIncomplete !== metadataIncomplete || inactiveThreads.size) return { changed: true, snapshotChanged: true };
       function withBody({ id, threadId, lastEditedAt, ...item }) {
         const body = bodies.get(id);
         truncated ||= body?.length > 1000;
@@ -281,8 +285,13 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     },
     failedCheckDetails,
     async refreshReviewFeedback(number, branch, candidate, { signal, timeoutMs = waitMs, metadataOnly = false } = {}) {
-      return withReviewBudget(number, Date.now() + timeoutMs, signal, reviewSignal =>
-        reviewFeedback(number, branch, candidate, reviewSignal, metadataOnly));
+      return withReviewBudget(number, Date.now() + timeoutMs, signal, async reviewSignal => {
+        for (;;) {
+          const feedback = await reviewFeedback(number, branch, candidate, reviewSignal, metadataOnly);
+          if (!feedback.snapshotChanged) return feedback;
+          await delay(Math.min(25, pollMs), undefined, { signal: reviewSignal });
+        }
+      });
     },
     async reviewDetails({ number, headRefOid }, { signal } = {}) {
       if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid pull request number');
@@ -361,15 +370,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         }
         reviewRequired = current.reviewDecision === 'REVIEW_REQUIRED';
         rollup = describeChecks(current.statusCheckRollup);
-        // The rollup has no external_id. Read the actual check run before
-        // accepting the assurance status for this particular approval.
-        if (assuranceKey) {
-          rollup = rollup.filter(check => check.name !== assuranceCheck);
-          const run = reviewRecheck || current.reviewDecision === 'CHANGES_REQUESTED'
-            ? await withReviewBudget(number, deadline, signal, reviewSignal => assuranceRun(candidate, assuranceKey, reviewSignal))
-            : await assuranceRun(candidate, assuranceKey, signal);
-          if (run) rollup.push({ name: assuranceCheck, state: 'SUCCESS', url: run.details_url });
-        }
+        if (assuranceKey) rollup = rollup.filter(check => check.name !== assuranceCheck);
         missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
         const failed = failedChecks(rollup);
         let feedback;
@@ -422,6 +423,15 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           }
           throw failure('github-review-changes', 'PR review requests changes', { url: current.url, ...feedback });
         }
+        // Verify the keyed assurance run before declaring CI success, after
+        // collecting any known blocking review evidence.
+        if (assuranceKey) {
+          const run = reviewRecheck || reviewAddressed
+            ? await withReviewBudget(number, deadline, signal, reviewSignal => assuranceRun(candidate, assuranceKey, reviewSignal))
+            : await assuranceRun(candidate, assuranceKey, signal);
+          if (run) rollup.push({ name: assuranceCheck, state: 'SUCCESS', url: run.details_url });
+        }
+        missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
         if (!missing.length && rollup.every(check => successful.has(check.state))) {
           if (!reviewRequired) return rollup;
           if (deferReview) throw failure('github-review-required', 'GitHub still requires a PR review', { number, reviewAddressed });

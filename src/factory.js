@@ -538,6 +538,8 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
       let assessedThisRun = false;
       let reusePublishedCandidate = false;
       let reuseVerifiedCandidate = false;
+      let lastReviewRepair;
+      let reviewRepairPasses = 0;
       const failedAssessments = () => resources.failedAssessments.get(mission.candidate) ?? 0;
       function noteAssessment(passed) {
         if (passed) resources.failedAssessments.delete(mission.candidate);
@@ -553,7 +555,8 @@ independent assessment on the same candidate, or "product" for consequential pro
 An incomplete or malformed QA report is an execution failure, not a defect in the candidate.
 Request fresh independent assurance on the same candidate unless separate evidence warrants Engineering work.
 Choose "ready" only when the brief is satisfied and the current candidate has a passing
-independent assessment. Choose "blocked" when no useful action remains within delegated authority.
+independent assessment. When reviewFeedback is available, readiness also requires independent evidence
+that the candidate addresses the active review notes. Choose "blocked" when no useful action remains within delegated authority.
 On resume, use the preserved work and blocker to choose the next useful action. An unfinished checkout or
 target integration conflict must be reviewed by Engineering before it can become a candidate.
 Consider the operator's request to resume within the original brief and acceptance criteria.
@@ -565,6 +568,7 @@ ${modelGuidance}
 For an engineering or assurance action, you may optionally include {model, modelReason}.`, {
           brief, modelPolicy, implementation, assurance: mission.assurance, assessmentFailure, productGuidance, productDecisions,
           previousAction, history, recovery, failedAssessments: failedAssessments(), failedAssessmentLimit,
+          reviewFeedback: mission.reviewRemediation?.feedback,
           resources: {
             modelCallsRemaining: maxModelCalls === undefined ? null : maxModelCalls - resources.modelCalls,
             modelCallsUsed: resources.modelCalls,
@@ -720,6 +724,25 @@ For an engineering or assurance action, you may optionally include {model, model
           if (resumed && !assessedThisRun) {
             outcome = { action: 'assurance', summary: 'Independently verify the preserved candidate for renewed delivery.' };
           } else {
+            if (mission.assurance?.passed && mission.reviewRemediation && !mission.assurance.reviewAddressed) {
+              await refreshRemediation();
+              const outstanding = mission.reviewRemediation;
+              if (outstanding) {
+                const revisions = outstanding.feedback.revisions;
+                const evidenceChanged = digest(revisions) !== digest(mission.assurance.reviewRevisions ?? []);
+                const repair = digest([mission.candidate, revisions]);
+                if (evidenceChanged) {
+                  outcome = { action: 'assurance', summary: 'Reassess the remaining active GitHub review notes.' };
+                  continue;
+                }
+                if (mission.candidate !== outstanding.originalCandidate && lastReviewRepair !== repair && reviewRepairPasses < 3) {
+                  lastReviewRepair = repair;
+                  reviewRepairPasses++;
+                  outcome = { action: 'engineering', summary: 'Use independent QA findings to address remaining GitHub review notes.' };
+                  continue;
+                }
+              }
+            }
             if (!mission.assurance?.passed) terminalDecision = true;
             if (mission.assurance?.gaps?.length) {
               throw new Error(`Material behavior remains unverified: ${mission.assurance.gaps.join('; ')}`);
@@ -874,7 +897,7 @@ the candidate addresses the applicable review notes.`, {
               briefId: mission.briefId, candidate: mission.candidate,
               passed: assessment.passed && assessment.gaps.length === 0, reportedPassed: assessment.passed,
               findings: assessment.findings, verification: assessment.verification, gaps: assessment.gaps,
-              ...(reviewFeedback && { reviewAddressed: assessment.reviewAddressed })
+              ...(reviewFeedback && { reviewAddressed: assessment.reviewAddressed, reviewRevisions: reviewFeedback.revisions })
             };
             noteAssessment(mission.assurance.passed);
             currentReview = undefined;
@@ -1086,8 +1109,9 @@ and surface a blocker when a reviewer decision requires human action or useful f
 Use the current blocker's review notes to decide on remediation. Previous review failures are historical context.
 If supplied review text was excerpted, include reviewContextSufficient as a boolean. Choose blocked when
 the excerpts do not show enough of the requested changes to investigate or resolve them.
-When notes are missing, use the available context for triage. Pursue a separate CI failure only when its
-own evidence justifies that action. Do not treat partial notes as an addressed review.
+When notes are missing or insufficient, use the available context for triage. Set focus to "ci" when the
+failed check evidence independently justifies the proposed recovery without addressing the GitHub review.
+Do not treat partial notes as an addressed review.
 Provider policy rejections must be surfaced for review, never retried or routed around.
 Return {action, summary}.
 ${modelGuidance}
@@ -1102,21 +1126,23 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
             }, undefined, {
               validate: value => nonempty(value?.summary) &&
                 ['retry', 'engineering', 'assurance', 'blocked'].includes(value.action) &&
+                (!value.focus || value.focus === 'ci' && failure.kind === 'github-ci-failed' && failure.checks?.length > 0) &&
                 (!review?.feedbackTruncated || typeof value.reviewContextSufficient === 'boolean')
                 ? validateModel(roleForAction(value.action), value.model, value.modelReason)
                 : 'Mission Owner returned an incomplete recovery decision'
             });
             record(mission, 'Mission Owner', 'Investigated execution failure', investigation);
-            if (incompleteReview) {
+            if (investigation.focus === 'ci') review = undefined;
+            if (review && !await refreshReview(mission.candidate, review)) {
+              return await recheckReview(mission.candidate);
+            }
+            if (review && incompleteReview) {
               if (failure.kind === 'github-review-changes') {
                 throw Object.assign(new Error('Could not collect all blocking GitHub review notes before remediation'), {
                   failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
                 });
               }
               review = undefined;
-            }
-            if (review && !await refreshReview(mission.candidate, review)) {
-              return await recheckReview(mission.candidate);
             }
             if (investigation.action !== 'blocked' && (!review?.feedbackTruncated || investigation.reviewContextSufficient)) {
               const retryAction = during === 'implementation' || !mission.candidate ? 'engineering' : 'assurance';

@@ -134,8 +134,8 @@ test('changes requested expose blocking review summaries and unresolved current 
         } });
       }
       assert.match(args[3], /latestOpinionatedReviews\(first:20,writersOnly:true\)/);
-      const next = ++pages === 2;
-      if (next) assert.deepEqual(args.slice(10), ['-f', 'after=next']);
+      pages++;
+      const next = args.includes('after=next');
       return JSON.stringify({ data: { repository: { pullRequest: {
         ...checked, reviewDecision: 'CHANGES_REQUESTED',
         latestOpinionatedReviews: { nodes: [blockingReview] },
@@ -151,7 +151,7 @@ test('changes requested expose blocking review summaries and unresolved current 
       } } } });
     }
   });
-  await assert.rejects(remote.waitForChecks(1, branch, candidate), error => {
+  await assert.rejects(remote.waitForChecks(1, branch, candidate, { assuranceKey: 'c'.repeat(64) }), error => {
     assert.equal(error.failure.kind, 'github-review-changes');
     const expected = { reviewer: 'reviewer', body, url };
     assert.deepEqual(error.failure.reviews, [{ ...expected, body: body.repeat(100).slice(0, 1000) }]);
@@ -159,7 +159,7 @@ test('changes requested expose blocking review summaries and unresolved current 
     assert.equal(error.failure.feedbackTruncated, true);
     return true;
   });
-  assert.equal(pages, 2);
+  assert.equal(pages, 4);
 });
 
 test('review feedback read after approval does not trigger remediation', async () => {
@@ -205,7 +205,7 @@ test('replacement blocking reviewers are reread even while GitHub still requests
     }]);
     return true;
   });
-  assert.equal(lists, 2);
+  assert.equal(lists, 3);
 });
 
 test('the final review read drops resolved threads and tracks comment revisions beyond the excerpts', async () => {
@@ -231,7 +231,8 @@ test('the final review read drops resolved threads and tracks comment revisions 
       } } });
       const ids = args.filter(arg => arg.startsWith('ids[]=')).map(arg => arg.slice(6));
       if (!ids.length) return JSON.stringify({ data: { repository: { pullRequest: {
-        ...pullRequest, reviewThreads: { nodes: threads, pageInfo: { hasNextPage: false } }
+        ...pullRequest, reviewThreads: { nodes: !reopen && bodyReads > 1 ? threads.slice(1) : threads,
+          pageInfo: { hasNextPage: false } }
       } } } });
       bodyReads++;
       return JSON.stringify({ data: {
@@ -247,7 +248,7 @@ test('the final review read drops resolved threads and tracks comment revisions 
     }
   });
   const feedback = await remote.refreshReviewFeedback(1, branch, candidate);
-  assert.equal(feedback.comments.length, 7);
+  assert.equal(feedback.comments.length, 8);
   assert.ok(feedback.comments.every(comment => comment.line !== 1));
   assert.equal(feedback.feedbackTruncated, true);
   assert.equal(feedback.metadataIncomplete, false);
@@ -364,13 +365,14 @@ test('a keyed assurance read remains inside the recheck deadline after approval'
       if (args[1] === 'graphql') return JSON.stringify({ data: { repository: { pullRequest: {
         ...checked, reviewDecision: 'APPROVED'
       } } } });
-      if (++assuranceReads > 1) await delay(300, undefined, { signal });
+      assuranceReads++;
+      await delay(300, undefined, { signal });
       return JSON.stringify({ check_runs: [run] });
     }
   });
   await assert.rejects(remote.waitForChecks(1, branch, candidate, { assuranceKey }),
     error => error.failure?.kind === 'github-review-recheck-timeout');
-  assert.equal(assuranceReads, 2);
+  assert.equal(assuranceReads, 1);
 });
 
 test('a factory with a durable review monitor can release CI immediately while approval is required', async () => {
