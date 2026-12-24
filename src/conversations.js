@@ -6,7 +6,7 @@ import { providerCooldownLimit, providerRetryTime } from './provider-retry.js';
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const publicThread = ({ activeReplyAttemptId, deferredReplyEvent, deferredTurnEvents, providerRetryBudget,
-  safeReplyRecovery, ...thread }) => thread;
+  safeReplyRecovery, providerEvidencePending, ...thread }) => thread;
 const providerWait = 'waiting-provider';
 const providerWaitEvent = 'Product Owner reply waiting for the provider rate limit';
 const stoppedReply = 'The Product Owner reply was stopped.';
@@ -125,6 +125,8 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   const savedJournals = new Map([...uncertainReplies].map(([id, outcome]) => [id, outcome?.event?.replyAttemptId]));
   const reconcileAfter = new Map();
   const interrupted = new Map();
+  const evidenceRetries = new Map();
+  const evidenceUnavailable = Symbol('Unavailable provider evidence');
   const persistenceBackoffMs = 5000;
   const unconfirmedReply = 'The provider request outcome was not saved. Review the execution log for this reply.';
   const reviewMessage = failure => reviewRequired(failure) ? 'The provider rejection in this conversation requires review' :
@@ -140,7 +142,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     try { return store.providerReplyPending?.(id, attemptId); }
     catch (error) {
       console.error(`Could not verify the provider outcome for conversation ${id}: ${error.message}`);
-      return true;
+      return evidenceUnavailable;
     }
   }
   function read(id, { acceptanceOnly = false } = {}) {
@@ -151,36 +153,32 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
         `Check FACTORY_DATA/conversation-outcome-${id}.json and restart the factory. The previous reply outcome could not be read.`;
       throw Object.assign(new Error(message), { status: 503 });
     }
-    const problem = unsaved.get(id);
+    const problem = unsaved.get(id) ?? evidenceRetries.get(id);
     return problem ? { ...problem, messages: [...problem.messages] } : store.readConversation(id);
   }
 
-  for (const id of uncertainReplies.keys()) resolveReplyCommit(id);
-  for (const conversation of store.pendingConversations()) {
-    if (uncertainReplies.has(conversation.id)) continue;
-    if (conversation.status === providerWait &&
-        (conversation.cancelRequested || !recoverOnStartup || !matchesTarget(conversation))) {
-      const stopped = conversation.cancelRequested === true;
-      conversation.status = 'interrupted';
-      conversation.error = { message: stopped ? stoppedReply : 'The factory restarted while the reply waited for the provider.' };
-      delete conversation.providerRetryAt;
-      delete conversation.cancelRequested;
-      if (stopped) delete conversation.providerRetryBudget;
-      if (!conversation.deferredReplyEvent) {
-        try { store.saveConversation(conversation); }
-        catch (error) { reportPersistenceFailure(conversation, error); }
-      }
-    }
-    if (conversation.deferredReplyEvent && !saveReplyEvent(conversation, conversation.deferredReplyEvent)) continue;
-    if (conversation.status === providerWait && recoverOnStartup && matchesTarget(conversation)) {
-      scheduleProviderRetry(conversation);
-      continue;
-    }
-    if (conversation.status !== 'working') continue;
-    const requestUnconfirmed = !conversation.cancelRequested && (!conversation.safeReplyRecovery &&
+  function recoverInterrupted(conversation) {
+    const requestUnconfirmed = !conversation.cancelRequested && !reviewRequired(conversation.error?.failure) && (!conversation.safeReplyRecovery &&
       (!conversation.activeReplyAttemptId || providerOutcomeUnconfirmed(conversation.id, conversation.activeReplyAttemptId)));
+    if (requestUnconfirmed === evidenceUnavailable) {
+      conversation.status = 'blocked';
+      conversation.providerEvidencePending = true;
+      conversation.error = { message: unconfirmedReply };
+      evidenceRetries.set(conversation.id, conversation);
+      try { store.saveConversation(conversation); }
+      catch (error) { console.error(`Could not retain the pending provider evidence check: ${error.message}`); }
+      schedulePersistence();
+      return;
+    }
+    evidenceRetries.delete(conversation.id);
+    if (conversation.providerEvidencePending) {
+      conversation.status = 'working';
+      delete conversation.providerEvidencePending;
+      delete conversation.error;
+    }
     const blocked = reviewRequired(conversation.error?.failure) || requestUnconfirmed;
     const source = conversation.messages.at(-1);
+    if (conversation.status !== 'working') return;
     const shouldRecover = !blocked && canRecoverReply(conversation);
     if (!shouldRecover) {
       conversation.status = blocked ? 'blocked' : 'interrupted';
@@ -203,12 +201,38 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
         evidence: conversation.error ?? { message: 'The factory restarted before this reply attempt completed.' },
         replyAttemptId, sourceMessageId: source?.id
       });
-      if (!saved) continue;
+      if (!saved) return;
     } else if (!shouldRecover) {
       try { store.saveConversation(conversation); }
       catch (error) { reportPersistenceFailure(conversation, error); }
     }
-    if (shouldRecover) interrupted.set(conversation.id, conversation);
+    if (shouldRecover) {
+      if (initializing) interrupted.set(conversation.id, conversation);
+      else finishDelayedRecovery(conversation);
+    }
+  }
+  for (const id of uncertainReplies.keys()) resolveReplyCommit(id);
+  for (const conversation of store.pendingConversations()) {
+    if (uncertainReplies.has(conversation.id)) continue;
+    if (conversation.status === providerWait &&
+        (conversation.cancelRequested || !recoverOnStartup || !matchesTarget(conversation))) {
+      const stopped = conversation.cancelRequested === true;
+      conversation.status = 'interrupted';
+      conversation.error = { message: stopped ? stoppedReply : 'The factory restarted while the reply waited for the provider.' };
+      delete conversation.providerRetryAt;
+      delete conversation.cancelRequested;
+      if (stopped) delete conversation.providerRetryBudget;
+      if (!conversation.deferredReplyEvent) {
+        try { store.saveConversation(conversation); }
+        catch (error) { reportPersistenceFailure(conversation, error); }
+      }
+    }
+    if (conversation.deferredReplyEvent && !saveReplyEvent(conversation, conversation.deferredReplyEvent)) continue;
+    if (conversation.status === providerWait && recoverOnStartup && matchesTarget(conversation)) {
+      scheduleProviderRetry(conversation);
+      continue;
+    }
+    if (conversation.status === 'working' || conversation.providerEvidencePending) recoverInterrupted(conversation);
   }
   initializing = false;
 
@@ -229,7 +253,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   function list() {
     for (const id of uncertainReplies.keys()) resolveReplyCommit(id);
     return store.conversationSummaries().map(summary => {
-      const problem = unsaved.get(summary.id);
+      const problem = unsaved.get(summary.id) ?? evidenceRetries.get(summary.id);
       if (problem) return { ...summary, status: problem.status, updatedAt: problem.updatedAt };
       return uncertainReplies.has(summary.id) ? { ...summary, status: 'blocked' } : summary;
     });
@@ -246,7 +270,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
 
   function log(id) {
     const outcomeUnresolved = uncertainReplies.has(id) && !resolveReplyCommit(id);
-    const saved = unsaved.get(id) ?? store.readConversation(id);
+    const saved = unsaved.get(id) ?? evidenceRetries.get(id) ?? store.readConversation(id);
     if (!saved) return;
     const journal = outcomeUnresolved && uncertainReplies.get(id);
     const matchingOutcome = journal?.event?.replyAttemptId && journal.event.replyAttemptId === saved.activeReplyAttemptId ? journal : undefined;
@@ -276,13 +300,20 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const conversation = pending.get(id)?.conversation ?? saved;
     if (!conversation) throw new Error('Conversation not found');
     if (!matchesTarget(conversation)) throw new Error('This conversation belongs to a different repository or base branch');
-    flushReplyEvent(conversation);
     const name = typeof title === 'string' ? title.trim().replace(/\s+/g, ' ').toWellFormed() : '';
     if (!name || name.length > 64) throw new Error('Enter a conversation name of up to 64 characters');
-    conversation.title = name;
-    conversation.customTitle = true;
-    conversation.updatedAt = new Date().toISOString();
-    store.saveConversation(conversation);
+    flushReplyEvent(conversation);
+    const renamed = { ...conversation, title: name, customTitle: true, updatedAt: new Date().toISOString() };
+    try { store.saveConversation(renamed); }
+    catch (error) {
+      if (conversation.safeReplyRecovery) {
+        unsaved.set(id, conversation);
+        schedulePersistence();
+      }
+      throw error;
+    }
+    Object.assign(conversation, renamed);
+    if (evidenceRetries.has(id)) evidenceRetries.set(id, conversation);
     unsaved.delete(id);
     finishDelayedRecovery(conversation);
     return { id, title: name };
@@ -633,11 +664,18 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
 
   function schedulePersistence() {
     if (closed || persistenceTimer ||
-        (!unsaved.size && ![...uncertainReplies.values()].some(outcome => outcome?.event?.replyAttemptId))) return;
+        (!unsaved.size && !evidenceRetries.size && ![...uncertainReplies.values()].some(outcome => outcome?.event?.replyAttemptId))) return;
     persistenceTimer = setTimeout(() => {
       persistenceTimer = undefined;
       for (const [id, outcome] of uncertainReplies) {
         if (!resolveReplyCommit(id)) journalReplyOutcome(id, outcome);
+      }
+      for (const [id, snapshot] of evidenceRetries) {
+        try {
+          const current = store.readConversation(id);
+          if (current?.activeReplyAttemptId === snapshot.activeReplyAttemptId) recoverInterrupted(current);
+          else evidenceRetries.delete(id);
+        } catch (error) { console.error(`Could not recheck provider evidence for ${id}: ${error.message}`); }
       }
       for (const [id, conversation] of unsaved) {
         if (conversation.deferredReplyEvent) {
