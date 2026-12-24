@@ -79,11 +79,11 @@ export function missionStore(data, prices = modelPrices()) {
     ORDER BY sequence DESC
   `);
   const allConversations = db.prepare(`
-    SELECT body FROM conversation WHERE json_extract(body, '$.status') = 'working'
+    SELECT body FROM conversation WHERE json_extract(body, '$.status') IN ('working', 'waiting-provider')
       OR json_type(body, '$.deferredReplyEvent') = 'object'
   `);
   const conversationSummaries = db.prepare(`
-    SELECT json_remove(body, '$.messages', '$.error', '$.activeReplyAttemptId', '$.deferredReplyEvent', '$.deferredTurnEvents') AS body
+    SELECT json_remove(body, '$.messages', '$.error', '$.activeReplyAttemptId', '$.deferredReplyEvent', '$.deferredTurnEvents', '$.providerRetryBudget') AS body
     FROM conversation ORDER BY json_extract(body, '$.updatedAt') DESC, rowid DESC
   `);
   const conversationMissions = db.prepare(`

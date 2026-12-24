@@ -4,7 +4,9 @@ import { providerRequestPending } from './models.js';
 import { repositoryGuidanceInstructions } from './repository-guidance.js';
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
-const publicThread = ({ activeReplyAttemptId, deferredReplyEvent, deferredTurnEvents, ...thread }) => thread;
+const publicThread = ({ activeReplyAttemptId, deferredReplyEvent, deferredTurnEvents, providerRetryBudget, ...thread }) => thread;
+const cooldownLimit = 2;
+const providerWait = 'waiting-provider';
 const stoppedReply = 'The Product Owner reply was stopped.';
 const pendingQuestion = mission => mission.status === 'clarification' && !mission.archived && mission.productQuestion;
 const uuid = value => typeof value === 'string' &&
@@ -115,6 +117,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   inspect, lookupIssue, lookupPull, commission, listMissions, canResumeMission, resumeMission, answerMission }) {
   const target = { repository, base };
   const pending = new Map();
+  const cooldowns = new Map();
   const unsaved = new Map();
   const uncertainReplies = new Map(store.unresolvedReplies?.());
   const savedJournals = new Map([...uncertainReplies].map(([id, outcome]) => [id, outcome?.event?.replyAttemptId]));
@@ -149,20 +152,24 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   for (const conversation of store.pendingConversations()) {
     if (uncertainReplies.has(conversation.id)) continue;
     if (conversation.deferredReplyEvent) {
-      saveReplyEvent(conversation, conversation.deferredReplyEvent);
+      if (!saveReplyEvent(conversation, conversation.deferredReplyEvent) || conversation.status !== providerWait) continue;
+    }
+    if (conversation.status === providerWait && recoverOnStartup && matchesTarget(conversation)) {
+      scheduleProviderRetry(conversation);
       continue;
     }
     const requestUnconfirmed = !conversation.cancelRequested && conversation.activeReplyAttemptId &&
       providerOutcomeUnconfirmed(conversation.id, conversation.activeReplyAttemptId);
     const blocked = reviewRequired(conversation.error?.failure) || requestUnconfirmed;
     const source = conversation.messages.at(-1);
-    const shouldRecover = !blocked && !conversation.cancelRequested && matchesTarget(conversation) && recoverOnStartup && !conversation.recoveredOnStartup &&
-      source?.role === 'Human';
+    const shouldRecover = conversation.status === 'working' && !blocked && !conversation.cancelRequested &&
+      matchesTarget(conversation) && recoverOnStartup && !conversation.recoveredOnStartup && source?.role === 'Human';
     if (!shouldRecover) {
       conversation.status = blocked ? 'blocked' : 'interrupted';
       conversation.error ??= { message: requestUnconfirmed ?
         unconfirmedReply :
         conversation.cancelRequested ? stoppedReply : 'The factory restarted before the Product Owner replied.' };
+      delete conversation.providerRetryAt;
       delete conversation.cancelRequested;
     }
     const replyAttemptId = conversation.activeReplyAttemptId;
@@ -249,16 +256,16 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     return { id, title: name };
   }
 
-  async function respond(conversation, controller) {
+  async function respond(conversation, controller, deadline) {
     const signal = controller.signal;
     const replyAttemptId = conversation.activeReplyAttemptId;
     const sourceMessageId = conversation.messages.at(-1)?.id;
     let reply;
     let requestPending = false;
     const turnEvents = [];
+    let calls = conversation.providerRetryBudget?.calls ?? 0;
     try {
       signal.throwIfAborted();
-      let calls = 0;
       const source = conversation.messages.at(-1);
       const displayedQuestions = source.productQuestions ?? [];
       const messages = conversation.messages.slice(-24).map(({ role, text, missionId }) => ({ role, text, missionId }));
@@ -298,6 +305,11 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
             signal.throwIfAborted();
             if (maxModelCalls !== undefined && calls >= maxModelCalls) throw new Error('The Product Owner response reached the model call limit.');
             calls++;
+            if (conversation.providerRetryBudget) {
+              conversation.providerRetryBudget.calls = calls;
+              conversation.providerRetryBudget.remainingMs = Math.max(0, Math.floor(deadline - performance.now()));
+              store.saveConversation(conversation);
+            }
           },
           requestStarted(evidence) {
             recordStart('Model request started', evidence);
@@ -365,6 +377,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       const complete = { ...conversation, status: 'ready', updatedAt: at, messages: [...conversation.messages, reply] };
       delete complete.error;
       delete complete.activeReplyAttemptId;
+      delete complete.providerRetryBudget;
       if (decision.action === 'commission') commission(complete, reply, decision.brief, turnEvents);
       else if (decision.action === 'resume') resumeMission(complete, reply, decision.missionId, turnEvents);
       else if (decision.action === 'answer') {
@@ -390,6 +403,26 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       const requestUnconfirmed = closed && !cancelled && !requiresReview && requestPending;
       const blocked = requiresReview || requestUnconfirmed;
       delete conversation.activeReplyAttemptId;
+      const retryAt = Date.parse(error.failure?.rateLimitRetryAt);
+      const retryDelay = retryAt - Date.now();
+      const remainingMs = Math.floor(deadline - performance.now());
+      const cooldownCount = conversation.providerRetryBudget?.cooldowns ?? 0;
+      if (!closed && !reply && !cancelled && !requiresReview && !signal.aborted &&
+          error.failure?.kind === 'transient' && error.failure.httpStatus === 429 &&
+          error.failure.code === 'rate_limit_exceeded' && error.failure.retryDeferred &&
+          retryDelay > 0 && retryDelay <= 60 * 60_000 && remainingMs > 0 &&
+          cooldownCount < cooldownLimit && (maxModelCalls === undefined || calls < maxModelCalls)) {
+        conversation.status = providerWait;
+        conversation.updatedAt = new Date().toISOString();
+        conversation.providerRetryAt = new Date(retryAt).toISOString();
+        conversation.providerRetryBudget = { calls, remainingMs, cooldowns: cooldownCount + 1 };
+        delete conversation.error;
+        if (saveReplyEvent(conversation, {
+          at: conversation.updatedAt, role: 'Runtime', message: 'Product Owner reply waiting for the provider rate limit',
+          evidence: { retryAt: conversation.providerRetryAt, failure }, replyAttemptId, sourceMessageId
+        })) scheduleProviderRetry(conversation);
+        return;
+      }
       const interrupted = !blocked && (closed || cancelled);
       const at = new Date().toISOString();
       const evidence = { message: requiresReview ? (conversation.error?.message ?? error.message) :
@@ -439,7 +472,9 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       }
       return conversation.id;
     }
-    if (pending.has(id)) throw new Error('The Product Owner is still replying in this conversation');
+    if (pending.has(id) || conversation.status === providerWait) {
+      throw new Error('The Product Owner is still replying in this conversation');
+    }
     if (conversation.status === 'blocked') throw new Error('The provider rejection in this conversation requires review');
     flushReplyEvent(conversation);
     if (!conversation.messages.length && !conversation.customTitle) {
@@ -447,10 +482,32 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       conversation.title = title.length > 64 ? title.slice(0, 63).toWellFormed().trimEnd() + '…' : title;
     }
     const at = new Date().toISOString();
+    delete conversation.providerRetryBudget;
     conversation.messages.push({ id: requestId, role: 'Human', text: content, at,
       ...(productQuestions?.length && { productQuestions }) });
     delete conversation.recoveredOnStartup;
     return start(conversation);
+  }
+
+  function scheduleProviderRetry(conversation) {
+    const id = conversation.id;
+    clearTimeout(cooldowns.get(id));
+    const handle = setTimeout(() => {
+      cooldowns.delete(id);
+      let current;
+      try {
+        current = read(id);
+        if (current?.status === providerWait && matchesTarget(current) && !closed) {
+          if (Date.parse(current.providerRetryAt) > Date.now()) scheduleProviderRetry(current);
+          else start(current);
+        }
+      } catch (error) {
+        if (current) reportPersistenceFailure(current, error);
+        else if (!closed) scheduleProviderRetry({ id, providerRetryAt: new Date(Date.now() + 1000).toISOString() });
+      }
+    }, Math.max(0, Date.parse(conversation.providerRetryAt) - Date.now()));
+    handle.unref();
+    cooldowns.set(id, handle);
   }
 
   function start(conversation) {
@@ -459,12 +516,16 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     conversation.updatedAt = new Date().toISOString();
     conversation.activeReplyAttemptId = randomUUID();
     delete conversation.error;
+    delete conversation.providerRetryAt;
     store.saveConversation(conversation);
     unsaved.delete(conversation.id);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error('The Product Owner response reached the time limit.')), maxRunMs);
+    const activeMs = conversation.providerRetryBudget?.remainingMs ?? maxRunMs;
+    const deadline = performance.now() + activeMs;
+    if (activeMs <= 0) controller.abort(new Error('The Product Owner response reached the time limit.'));
+    const timer = setTimeout(() => controller.abort(new Error('The Product Owner response reached the time limit.')), activeMs);
     timer.unref();
-    const task = Promise.resolve().then(() => respond(conversation, controller))
+    const task = Promise.resolve().then(() => respond(conversation, controller, deadline))
       .catch(error => reportPersistenceFailure(conversation, error))
       .finally(() => {
         clearTimeout(timer);
@@ -607,6 +668,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       throw new Error('This conversation has no interrupted reply to retry');
     }
     flushReplyEvent(conversation);
+    delete conversation.providerRetryBudget;
     delete conversation.recoveredOnStartup;
     return start(conversation);
   }
@@ -614,7 +676,21 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
   function cancel(id) {
     if (closed) throw new Error('The factory is stopping');
     const running = pending.get(id);
-    if (!running) throw new Error('This conversation has no active reply to stop');
+    if (!running) {
+      const conversation = read(id);
+      if (conversation?.status !== providerWait) throw new Error('This conversation has no active reply to stop');
+      const at = new Date().toISOString();
+      const stopped = { ...conversation, updatedAt: at, status: 'interrupted', error: { message: stoppedReply } };
+      delete stopped.providerRetryAt;
+      delete stopped.providerRetryBudget;
+      store.appendConversationEvent(id, {
+        at, role: 'Runtime', message: 'Product Owner reply interrupted', evidence: stopped.error,
+        sourceMessageId: stopped.messages.at(-1)?.id
+      }, stopped);
+      clearTimeout(cooldowns.get(id));
+      cooldowns.delete(id);
+      return id;
+    }
     if (!running.conversation.cancelRequested) {
       running.conversation.cancelRequested = true;
       store.saveConversation(running.conversation);
@@ -637,6 +713,8 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     async close() {
       closed = true;
       clearTimeout(persistenceTimer);
+      for (const handle of cooldowns.values()) clearTimeout(handle);
+      cooldowns.clear();
       const running = [...pending.values()];
       for (const { controller } of running) controller.abort(new Error('The factory stopped.'));
       await Promise.allSettled(running.map(({ task }) => task));

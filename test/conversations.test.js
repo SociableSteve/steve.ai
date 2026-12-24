@@ -283,7 +283,7 @@ test('a startup event write failure retains the interrupted attempt without auto
   assert.equal(modelCalls, 1);
 });
 
-async function fixture(t, agent, setupRemote) {
+async function fixture(t, agent, setupRemote, limits = {}) {
   const root = await mkdtemp(join(tmpdir(), 'steve-conversation-'));
   const seed = join(root, 'seed');
   const data = join(root, 'factory');
@@ -298,7 +298,7 @@ async function fixture(t, agent, setupRemote) {
   await setupRemote?.(remote, seed, git);
   const options = {
     data, repository: 'example/workspace', base: 'main', maxRunMs: 5000, agent,
-    remote
+    remote, ...limits
   };
   let factory = createFactory(options);
   const server = web(factory, { conversationLogToken: logToken }).listen(0, '127.0.0.1');
@@ -1509,6 +1509,79 @@ test('retrying a recoverable reply keeps a single copy of the user message', asy
   assert.equal(failure.replyAttemptId, firstAttempt.replyAttemptId);
   assert.notEqual(failure.replyAttemptId, retry.replyAttemptId);
   assert.ok(log.events.every(event => event.sourceMessageId === answered.messages[0].id));
+});
+
+function replyRateLimit(delayMs) {
+  return Object.assign(new Error('Model API returned HTTP 429'), { failure: {
+    kind: 'transient', httpStatus: 429, code: 'rate_limit_exceeded', retryDeferred: true,
+    rateLimitRetryAt: new Date(Date.now() + delayMs).toISOString()
+  } });
+}
+
+test('a rate-limited Product Owner reply resumes across restart without duplicating the message', async t => {
+  let calls = 0;
+  const f = await fixture(t, async (_role, _instructions, input, { beforeModel }) => {
+    beforeModel();
+    if (input.messages.at(-1).text === 'Check the report.' && ++calls === 1) throw replyRateLimit(350);
+    return { action: 'reply', text: 'The reply is ready.' };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'Check the report.');
+  const waiting = await until(() => f.detail(thread.id), item => item.status === 'waiting-provider');
+  assert.ok(Date.parse(waiting.providerRetryAt) > Date.now());
+  assert.equal(waiting.providerRetryBudget, undefined);
+  assert.equal(waiting.messages.length, 1);
+  const other = await f.create();
+  await f.send(other.id, 'Check the roadmap.');
+  await until(() => f.detail(other.id), item => item.status === 'ready');
+  const reopened = await f.restart();
+  const complete = await until(() => reopened.conversation.get(thread.id), item => item.status === 'ready');
+  assert.equal(calls, 2);
+  assert.equal(complete.messages.length, 2);
+  assert.equal(complete.messages[0].id, waiting.messages[0].id);
+  assert.equal(complete.providerRetryAt, undefined);
+  const log = [...reopened.conversation.log(thread.id).events];
+  assert.ok(log.some(event => event.message === 'Product Owner reply waiting for the provider rate limit'));
+});
+
+test('conversation cooldowns preserve both active time and the model-call budget', async t => {
+  let sent = 0;
+  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel }) => {
+    beforeModel();
+    sent++;
+    throw replyRateLimit(1050);
+  }, undefined, { maxRunMs: 800, maxModelCalls: 2 });
+  const thread = await f.create();
+  await f.send(thread.id, 'Check the report.');
+  await until(() => f.detail(thread.id), item => item.status === 'waiting-provider');
+  const reopened = await f.restart();
+  const failed = await until(() => reopened.conversation.get(thread.id), item => item.status === 'failed');
+  assert.equal(sent, 2, 'waiting should preserve time, and the original model-call budget should prevent a third request');
+  assert.equal(failed.error.failure.code, 'rate_limit_exceeded');
+  assert.equal(failed.providerRetryAt, undefined);
+  assert.equal(failed.messages.length, 1);
+});
+
+test('stopping a Product Owner cooldown leaves its original request available for an explicit retry', async t => {
+  let calls = 0;
+  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel }) => {
+    beforeModel();
+    if (++calls === 1) throw replyRateLimit(400);
+    return { action: 'reply', text: 'Manually retried.' };
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'Check the report.');
+  await until(() => f.detail(thread.id), item => item.status === 'waiting-provider');
+  await f.post(`/api/conversations/${thread.id}/cancel`, {});
+  const reopened = await f.restart();
+  await delay(450);
+  const stopped = reopened.conversation.get(thread.id);
+  assert.equal(stopped.status, 'interrupted');
+  assert.equal(stopped.providerRetryAt, undefined);
+  assert.equal(calls, 1);
+  reopened.conversation.retry(thread.id);
+  const complete = await until(() => reopened.conversation.get(thread.id), item => item.status === 'ready');
+  assert.equal(complete.messages.length, 2);
 });
 
 test('stopping a Product Owner reply survives restart and allows an explicit retry', async t => {
