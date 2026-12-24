@@ -73,6 +73,8 @@ The Product Owner inspects a configured base or a linked pull request in a read-
 
 The linked PR inspection also retrieves bounded submitted reviews and inline comments from GitHub. It checks the response's head against the inspected commit and labels earlier revisions separately. Review content is evidence for the PO conversation and does not affect merge authorization.
 
+An explicit GitHub PR URL from the configured repository can also supply status, a bounded description, and available review or check evidence without a linked mission or checkout. A reply may use up to one such PR from recent human messages. File links from a repository inspection identify the actual inspected commit.
+
 For each reply, the runtime can read up to three distinct configured-repository issues referenced in recent human messages, starting with the latest turn. References can be issue URLs, qualified issue numbers, or `#number`. The runtime supplies bounded issue details as evidence and marks failed lookups as unavailable. Issue lookups do not change the repository or start delivery on their own.
 
 The runtime keeps conversations, mission state, and sequenced mission events in SQLite. Mission Control reads summaries and requests details on demand. Run logs preserve individual model and shell events. Estimated usage is aggregated by run and agent role when token counts and model rates are available.

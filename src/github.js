@@ -39,8 +39,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       }
     }
   }
-  const view = (number, { signal } = {}) => read(() => pr('view', [
-    String(number), '--json', 'number,url,headRefOid,headRefName,baseRefName,state,isCrossRepository,mergeCommit,reviewDecision,statusCheckRollup'
+  const view = (number, { signal, includeDescription = false } = {}) => read(() => pr('view', [
+    String(number), '--json', 'number,url,headRefOid,headRefName,baseRefName,state,isCrossRepository,mergeCommit,reviewDecision,statusCheckRollup' +
+      (includeDescription ? ',title,body' : '')
   ], signal), signal);
   const matchesCandidate = (pull, branch, candidate) => pull.headRefOid === candidate && pull.headRefName === branch &&
     pull.baseRefName === base && !pull.isCrossRepository && pull.state === 'OPEN';
