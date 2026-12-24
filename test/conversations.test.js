@@ -1979,6 +1979,26 @@ test('shutdown deducts active time after a cooling reply has received its next m
   assert.ok(saved.remainingMs <= initial - 30);
 });
 
+test('a stop saved between a provider rejection and reply cleanup survives restart', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-stopped-provider-cooldown-'));
+  const store = missionStore(data);
+  const id = '5a042d8f-6f81-465a-ab2a-3531604ae22b';
+  store.saveConversation({ id, status: 'waiting-provider', cancelRequested: true,
+    providerRetryAt: new Date(Date.now() - 1).toISOString(),
+    providerRetryBudget: { calls: 1, remainingMs: 1000, cooldowns: 1 },
+    messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }] });
+  const owner = conversations({ store, repository: 'example/workspace', base: 'main', recoverOnStartup: true,
+    listMissions: () => [], maxRunMs: 1000, agent() { assert.fail('A stopped reply must never auto-resume'); } });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { recursive: true, force: true });
+  });
+  assert.equal(owner.get(id).status, 'interrupted');
+  assert.equal(owner.get(id).error.message, 'The Product Owner reply was stopped.');
+  assert.equal(store.readConversation(id).providerRetryBudget, undefined);
+});
+
 test('stopping a Product Owner cooldown leaves its original request available for an explicit retry', async t => {
   let calls = 0;
   const f = await fixture(t, async (_role, _instructions, _input, { beforeModel }) => {
