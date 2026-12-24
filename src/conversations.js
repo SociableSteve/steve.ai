@@ -275,6 +275,18 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     let requestPending = false;
     const turnEvents = [];
     let calls = conversation.providerRetryBudget?.calls ?? 0;
+    function cooldownState(failure) {
+      const retryAt = providerRetryTime(failure);
+      if (retryAt === undefined || conversation.cancelRequested) return;
+      const remainingMs = Math.floor(deadline - performance.now());
+      const cooldowns = (conversation.providerRetryBudget?.cooldowns ?? 0) + 1;
+      if (remainingMs <= 0 || cooldowns > providerCooldownLimit || (maxModelCalls !== undefined && calls >= maxModelCalls)) {
+        return { status: 'failed', error: { message: 'The provider rate limit exhausted the reply retry budget.',
+          failure: diagnostics(failure) } };
+      }
+      return { status: providerWait, providerRetryAt: new Date(retryAt).toISOString(),
+        providerRetryBudget: { calls, remainingMs, cooldowns } };
+    }
     try {
       signal.throwIfAborted();
       const source = conversation.messages.at(-1);
@@ -342,7 +354,12 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
               conversation.deferredTurnEvents.push(event);
               return;
             }
-            try { store.appendConversationEvent(conversation.id, event, blocked ? conversation : undefined); }
+            const cooldown = message === 'Model request rejected' && cooldownState(evidence);
+            const { activeReplyAttemptId, ...snapshot } = conversation;
+            try {
+              store.appendConversationEvent(conversation.id, event,
+                cooldown ? { ...snapshot, ...cooldown, updatedAt: event.at } : blocked ? conversation : undefined);
+            }
             catch (error) {
               conversation.deferredTurnEvents = [event];
               throw error;
@@ -416,16 +433,11 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       const requestUnconfirmed = !cancelled && !requiresReview && requestPending;
       const blocked = requiresReview || requestUnconfirmed;
       delete conversation.activeReplyAttemptId;
-      const retryAt = providerRetryTime(error.failure);
       const remainingMs = Math.floor(deadline - performance.now());
-      const cooldownCount = conversation.providerRetryBudget?.cooldowns ?? 0;
-      if (!reply && !cancelled && !requiresReview && (!signal.aborted || closed) &&
-          retryAt !== undefined && remainingMs > 0 && cooldownCount < providerCooldownLimit &&
-          (maxModelCalls === undefined || calls < maxModelCalls)) {
-        conversation.status = providerWait;
+      const cooldown = cooldownState(error.failure);
+      if (!reply && !requiresReview && (!signal.aborted || closed) && cooldown?.status === providerWait) {
+        Object.assign(conversation, cooldown);
         conversation.updatedAt = new Date().toISOString();
-        conversation.providerRetryAt = new Date(retryAt).toISOString();
-        conversation.providerRetryBudget = { calls, remainingMs, cooldowns: cooldownCount + 1 };
         delete conversation.error;
         saveReplyEvent(conversation, {
           at: conversation.updatedAt, role: 'Runtime', message: providerWaitEvent,

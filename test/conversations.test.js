@@ -1646,6 +1646,32 @@ test('a rate limit received during shutdown stays parked across restart', async 
   assert.equal(calls, 2);
 });
 
+test('a recorded 429 already has a durable cooldown before the live reply catches the error', async t => {
+  const saved = Promise.withResolvers();
+  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel, requestStarted, record, signal }) => {
+    beforeModel();
+    requestStarted({ clientRequestId: 'cooldown-request' });
+    const error = replyRateLimit(2000);
+    record('Model request rejected', error.failure);
+    saved.resolve(error.failure.rateLimitRetryAt);
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    throw error;
+  });
+  const { id } = await f.create();
+  await f.send(id, 'Check the report.');
+  const retryAt = await saved.promise;
+  const store = missionStore(f.data);
+  try {
+    const persisted = store.readConversation(id);
+    assert.equal(persisted.status, 'waiting-provider');
+    assert.equal(persisted.providerRetryAt, retryAt);
+    assert.equal(persisted.activeReplyAttemptId, undefined);
+    assert.equal(persisted.providerRetryBudget.calls, 1);
+    assert.equal(persisted.providerRetryBudget.cooldowns, 1);
+    assert.ok(persisted.providerRetryBudget.remainingMs > 0);
+  } finally { store.close(); }
+});
+
 test('conversation cooldowns preserve both active time and the model-call budget', async t => {
   let sent = 0;
   const f = await fixture(t, async (_role, _instructions, _input, { beforeModel }) => {
