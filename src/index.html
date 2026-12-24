@@ -765,10 +765,15 @@
       view.details.open = false;
       view.details.dataset.initialized = 'true';
     }
-    if (view.detail !== view.renderedDetail) {
+    const usageBreakdown = savedResourceTotals(mission);
+    const usageKey = usageBreakdown && JSON.stringify(usageBreakdown);
+    if (usageBreakdown && usageKey !== view.renderedUsageKey) {
+      renderResources(view.resources, [], false, usageBreakdown);
+    } else if (!usageBreakdown && (view.renderedUsageKey || view.detail !== view.renderedDetail)) {
       renderResources(view.resources, events, !mission.modelTotals?.requests);
-      view.renderedDetail = view.detail;
     }
+    view.renderedUsageKey = usageKey;
+    view.renderedDetail = view.detail;
     if (view.detailError && !view.detailErrorNode) {
       view.detailErrorNode = add(view.details, 'p', 'Could not load mission history: ' + view.detailError);
     } else if (!view.detailError && view.detailErrorNode) {
@@ -901,97 +906,94 @@
     }
   }
   const resourceFields = [
-    ['Input tokens', 'prompt_tokens'], ['Cached input tokens', 'cached_tokens'],
-    ['Output tokens', 'completion_tokens'], ['Total tokens', 'total_tokens']
+    ['Input tokens', 'input'], ['Cached input tokens', 'cached'],
+    ['Output tokens', 'output'], ['Total tokens', 'tokens'], ['Estimated cost', 'usd']
   ];
-  function renderResources(section, events, includeOverview = true) {
+  function savedResourceTotals(mission) {
+    if (!mission.modelTotals || !mission.agentTotals) return;
+    const roles = Object.entries(mission.agentTotals);
+    if (roles.some(([, totals]) => !Number.isInteger(totals.executions)) ||
+        roles.reduce((sum, [, totals]) => sum + totals.requests, 0) !== mission.modelTotals.requests) return;
+    return { usage: mission.modelTotals, roles };
+  }
+  function historicalResourceTotals(events) {
+    const requestEvents = new Set(['Model response', 'Model request rejected',
+      'Model transport failed', 'Model response could not be decoded', 'Model request interrupted']);
+    const usage = { requests: 0 };
+    const roles = new Map();
+    const valid = value => Number.isFinite(value) && value >= 0;
+    function tally(totals, values) {
+      totals.requests++;
+      for (const [key, value] of Object.entries(values)) {
+        if (!valid(value)) continue;
+        const counter = totals[key] ??= { count: 0, amount: 0 };
+        counter.count++;
+        counter.amount += value;
+      }
+    }
+    for (const { message, role, executionId, evidence } of events) {
+      if (!requestEvents.has(message) || !evidence) continue;
+      const name = role || 'Unknown agent';
+      if (!roles.has(name)) roles.set(name, { executions: new Set(), requests: 0 });
+      const group = roles.get(name);
+      group.executions.add(executionId ?? name);
+      const input = evidence.usage?.prompt_tokens;
+      const output = evidence.usage?.completion_tokens;
+      const values = {
+        input, cached: evidence.usage?.cached_tokens ?? (valid(input) ? 0 : undefined), output,
+        tokens: valid(input) && valid(output) ? input + output : evidence.usage?.total_tokens,
+        usd: evidence.cost?.amountUsd
+      };
+      tally(usage, values);
+      tally(group, values);
+    }
+    return { usage, roles: Array.from(roles, ([role, totals]) => [role, { ...totals, executions: totals.executions.size }]) };
+  }
+  function renderResources(section, events, includeOverview = true, savedTotals) {
+    const { usage, roles } = savedTotals ?? historicalResourceTotals(events);
+    const metricLabel = (totals, field) => {
+      const metric = totals[field];
+      if (!metric?.count) return 'Unavailable';
+      const value = field === 'usd' ? costLabel(metric.amount) : metric.amount.toLocaleString();
+      return value + (metric.count < totals.requests ? '+' : '');
+    };
     section.className = 'resources';
     section.replaceChildren();
     add(section, 'h4', includeOverview ? 'Model resource usage' : 'Model usage by agent role');
-    const requestEvents = new Set(['Model response', 'Model request rejected',
-      'Model transport failed', 'Model response could not be decoded', 'Model request interrupted']);
-    const requests = events.filter(event => requestEvents.has(event.message) && event.evidence);
-    if (!requests.length) {
+    if (!usage.requests) {
       add(section, 'p', 'No model usage data is available for this mission.');
       return;
     }
-    const roles = new Map();
-    for (const request of requests) {
-      const role = request.role || 'Unknown agent';
-      if (!roles.has(role)) roles.set(role, { executions: new Set(), requests: [] });
-      const group = roles.get(role);
-      group.executions.add(request.executionId ?? role);
-      group.requests.push(request);
-    }
-    const valid = value => Number.isFinite(value) && value >= 0;
-    function metric(requests, field) {
-      let total = 0;
-      let reported = 0;
-      for (const { evidence: { usage } } of requests) {
-        if (!usage) continue;
-        const input = usage.prompt_tokens;
-        const output = usage.completion_tokens;
-        const value = field === 'total_tokens' ? (valid(input) && valid(output) ? input + output : usage.total_tokens) :
-          field === 'cached_tokens' && usage.cached_tokens == null && valid(input) ? 0 : usage[field];
-        if (valid(value)) {
-          total += value;
-          reported++;
-        }
-      }
-      return { total, reported };
-    }
-    const metricLabel = ({ total, reported }, count) =>
-      reported ? total.toLocaleString() + (reported < count ? '+' : '') : 'Unavailable';
-    function costSummary(requests) {
-      let total = 0;
-      let reported = 0;
-      for (const request of requests) {
-        const amount = request.evidence.cost?.amountUsd;
-        if (valid(amount)) {
-          total += amount;
-          reported++;
-        }
-      }
-      const value = costLabel(total);
-      return { label: reported ? value + (reported < requests.length ? '+' : '') : 'Unavailable', reported };
-    }
-    const estimate = costSummary(requests);
-    const summaries = resourceFields.map(([, field]) => metric(requests, field));
     if (includeOverview) {
       const totals = add(section, 'dl');
       totals.className = 'usage-totals';
-      for (const [index, [label]] of resourceFields.entries()) {
+      for (const [label, field] of resourceFields) {
         const item = add(totals, 'div');
-        add(item, 'dt', label);
-        add(item, 'dd', metricLabel(summaries[index], requests.length));
+        add(item, 'dt', field === 'usd' ? 'Estimated cost (USD)' : label);
+        add(item, 'dd', metricLabel(usage, field));
       }
-      const cost = add(totals, 'div');
-      add(cost, 'dt', 'Estimated cost (USD)');
-      add(cost, 'dd', estimate.label);
     }
-    const partial = summaries.some(summary => summary.reported < requests.length);
-    const unit = requests.length === 1 ? 'request' : 'requests';
-    const count = add(section, 'p', `${requests.length} model ${unit}`);
+    const unit = usage.requests === 1 ? 'request' : 'requests';
+    const count = add(section, 'p', `${usage.requests} model ${unit}`);
     count.className = 'usage-count';
     const scroll = add(section, 'div');
     scroll.className = 'usage-table';
     const table = add(scroll, 'table');
     const header = add(add(table, 'thead'), 'tr');
-    for (const label of ['Agent role', 'Executions', ...resourceFields.map(([label]) => label), 'Estimated cost']) {
+    for (const label of ['Agent role', 'Executions', ...resourceFields.map(([label]) => label)]) {
       add(header, 'th', label).setAttribute('scope', 'col');
     }
     const body = add(table, 'tbody');
-    for (const [role, group] of roles) {
+    for (const [role, totals] of roles) {
       const row = add(body, 'tr');
       add(row, 'th', role).setAttribute('scope', 'row');
-      add(row, 'td', String(group.executions.size));
-      for (const [, field] of resourceFields) add(row, 'td', metricLabel(metric(group.requests, field), group.requests.length));
-      add(row, 'td', costSummary(group.requests).label);
+      add(row, 'td', String(totals.executions));
+      for (const [, field] of resourceFields) add(row, 'td', metricLabel(totals, field));
     }
-    if (partial || (estimate.reported > 0 && estimate.reported < requests.length)) {
-      add(section, 'p', 'A + marks the known subtotal when some requests have missing usage or pricing.');
-    }
-    if (!estimate.reported) add(section, 'p', 'The factory needs model rates and reported token counts to estimate cost.');
+    const partial = resourceFields.some(([, field]) =>
+      (usage[field]?.count ?? 0) < usage.requests && (field !== 'usd' || usage.usd?.count));
+    if (partial) add(section, 'p', 'A + marks the known subtotal when some requests have missing usage or pricing.');
+    if (!usage.usd) add(section, 'p', 'The factory needs model rates and reported token counts to estimate cost.');
   }
   async function refresh() {
     const version = ++refreshVersion;
