@@ -311,6 +311,8 @@ test('stopping delayed recovery keeps its deferred evidence and suppresses the r
   assert.equal(owner.get(id).status, 'working');
   owner.cancel(id);
   assert.equal(owner.get(id).status, 'interrupted');
+  t.mock.timers.tick(5001);
+  assert.equal(owner.get(id).error.message, 'The Product Owner reply was stopped.');
   writable = true;
   t.mock.timers.tick(5001);
   await new Promise(resolve => setImmediate(resolve));
@@ -1564,6 +1566,44 @@ test('a live connection reset keeps an unconfirmed Product Owner request blocked
   assert.match(blocked.error.message, /provider request outcome was not saved/);
   const reopened = await f.restart();
   assert.throws(() => reopened.conversation.retry(id), /unconfirmed provider request outcome requires review/);
+});
+
+test('conversation event retries are idempotent when storage commits before returning an error', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-event-retry-'));
+  const store = missionStore(data);
+  t.mock.method(console, 'error', () => {});
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  let loseAcknowledgment = true;
+  const owner = conversations({ repository: 'example/workspace', base: 'main', maxRunMs: 1000,
+    listMissions: () => [], canResumeMission: () => false,
+    store: {
+      ...store,
+      appendConversationEvent(...args) {
+        store.appendConversationEvent(...args);
+        if (loseAcknowledgment) throw new Error('Event write acknowledgment was lost');
+      },
+      appendConversationEvents(...args) {
+        store.appendConversationEvents(...args);
+        if (loseAcknowledgment) throw new Error('Batch write acknowledgment was lost');
+      }
+    },
+    async agent(_role, _instructions, _input, { record }) { record('Model response', {}); }
+  });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { recursive: true, force: true });
+  });
+  const { id } = owner.create();
+  owner.submit(id, 'Check the report.');
+  await new Promise(resolve => setImmediate(resolve));
+  const expected = ['Model response', 'Product Owner reply failed'];
+  const events = [...owner.log(id).events];
+  assert.ok(events.every(event => event.eventId));
+  assert.deepEqual(events.map(event => event.message), expected);
+  loseAcknowledgment = false;
+  t.mock.timers.tick(5001);
+  assert.deepEqual([...store.conversationEvents(id)].map(event => event.message), expected);
 });
 
 test('buffered transport evidence retains the provider request ID and code after a write failure', async t => {

@@ -889,23 +889,26 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         }
 
         let assuranceKey;
-        if (remote.publishAssurance) {
-          requireEvidence();
-          if (!await requireCurrentBase()) {
-            return await recoverTarget('The target advanced before requesting GitHub assurance. Integrate and verify again.');
-          }
-          const baseCommit = currentBase();
-          assuranceKey = digest({ baseCommit, assurance: mission.assurance, acceptance: mission.acceptance });
-          const evidence = {
-            number: mission.pr.number, branch: mission.branch, candidate: mission.candidate, baseCommit, key: assuranceKey,
-            summary: `Independent QA passed and the Product Owner accepted the exact candidate for mission ${mission.id}. Brief ${mission.briefId}. Candidate ${mission.candidate}.`
-          };
-          if (await remote.publishAssurance(evidence, { signal })) {
-            record(mission, 'Runtime', 'Requested the configured GitHub assurance workflow', { key: assuranceKey, baseCommit, candidate: mission.candidate });
-          }
-        }
+        let assurancePublicationPending = false;
         let checks;
         try {
+          if (remote.publishAssurance) {
+            requireEvidence();
+            if (!await requireCurrentBase()) {
+              return await recoverTarget('The target advanced before requesting GitHub assurance. Integrate and verify again.');
+            }
+            const baseCommit = currentBase();
+            assuranceKey = digest({ baseCommit, assurance: mission.assurance, acceptance: mission.acceptance });
+            const evidence = {
+              number: mission.pr.number, branch: mission.branch, candidate: mission.candidate, baseCommit, key: assuranceKey,
+              summary: `Independent QA passed and the Product Owner accepted the exact candidate for mission ${mission.id}. Brief ${mission.briefId}. Candidate ${mission.candidate}.`
+            };
+            assurancePublicationPending = true;
+            if (await remote.publishAssurance(evidence, { signal, deferPending: Boolean(remote.lookup) })) {
+              record(mission, 'Runtime', 'Requested the configured GitHub assurance workflow', { key: assuranceKey, baseCommit, candidate: mission.candidate });
+            }
+            assurancePublicationPending = false;
+          }
           checks = await remote.waitForChecks(mission.pr.number, mission.branch, mission.candidate, {
             signal, assuranceKey, deferReview: Boolean(remote.lookup), deferPending: Boolean(remote.lookup),
             onCheckProgress: progress => recordCheckProgress(mission, progress),
@@ -914,14 +917,19 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           });
         } catch (error) {
           if (error.failure?.kind === 'stale-base-during-ci') return await recoverTarget(error.message);
-          if (error.failure?.kind === 'github-ci-pending' && remote.lookup) {
+          if (['github-ci-pending', 'github-ci-unavailable'].includes(error.failure?.kind) && remote.lookup) {
             const remainingMs = Math.floor(deadline - performance.now());
             if (remainingMs <= 0) throw error;
             const until = parkedChecks?.candidate === mission.candidate
               ? parkedChecks.until ?? error.failure.until : error.failure.until;
+            const unavailable = error.failure.kind === 'github-ci-unavailable';
             mission.checkWait = { candidate: mission.candidate, number: mission.pr.number, assuranceKey, until,
+              ...(unavailable && { lookupUnavailable: true }),
+              ...(assurancePublicationPending && { assurancePublicationPending: true }),
               budget: { remainingMs, modelCalls: resources.modelCalls, failedAssessments: [...resources.failedAssessments] } };
-            phase(mission, 'awaiting-checks', 'Runtime', 'Waiting for GitHub checks', { url: mission.pr.url, until });
+            phase(mission, 'awaiting-checks', 'Runtime', unavailable ? 'GitHub check status unavailable' : 'Waiting for GitHub checks', {
+              url: mission.pr.url, until, ...(unavailable && { reason: error.failure.reason })
+            });
             scheduleReviewPoll();
             return;
           }
@@ -1081,26 +1089,45 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
     return true;
   }
+  function handleCheckReadError(mission, error, lookupSignal) {
+    if (error.failure?.kind === 'github-ci-unavailable' || lookupSignal.aborted) {
+      if (!expireCheckWait(mission) && !mission.checkWait.lookupUnavailable) {
+        mission.checkWait.lookupUnavailable = true;
+        record(mission, 'Runtime', 'GitHub check status unavailable', { reason: error.failure?.reason ?? error.message });
+      }
+      return;
+    }
+    const { candidate, number } = mission.checkWait;
+    delete mission.checkWait.until;
+    delete mission.checkWait.lookupUnavailable;
+    const reason = error.message;
+    mission.blocker = { during: 'ci', reason, failure: {
+      kind: 'github-ci-status-error', ...error.failure, candidate, number, url: mission.pr.url
+    } };
+    phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
+  }
   async function reconcileReviews(signal) {
     for (const snapshot of pendingReviews()) {
       const snapshotWait = snapshot.reviewWait ?? snapshot.checkWait;
       const lookupSignal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
       let pull;
-      try { pull = await remote.lookup(snapshotWait.number, { signal: lookupSignal }); }
+      try { pull = await remote.lookup(snapshotWait.number, { signal: lookupSignal, deferPending: Boolean(snapshot.checkWait) }); }
       catch (error) {
         if (signal.aborted) return;
         const mission = waitingMission(snapshot);
-        if (mission && expireCheckWait(mission)) continue;
-        const wait = mission?.reviewWait ?? mission?.checkWait;
+        if (mission?.checkWait) {
+          handleCheckReadError(mission, error, lookupSignal);
+          continue;
+        }
+        const wait = mission?.reviewWait;
         if (wait && !wait.lookupUnavailable) {
           wait.lookupUnavailable = true;
-          record(mission, 'Runtime', mission.checkWait ? 'GitHub check status unavailable' : 'GitHub review status unavailable',
-            { reason: error.message });
+          record(mission, 'Runtime', 'GitHub review status unavailable', { reason: error.message });
         }
         continue;
       }
       if (signal.aborted) return;
-      const mission = waitingMission(snapshot);
+      let mission = waitingMission(snapshot);
       if (!mission) continue;
       const wait = mission.reviewWait ?? mission.checkWait;
       const matches = pull.headRefOid === wait.candidate && pull.headRefName === mission.branch &&
@@ -1113,7 +1140,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
       } else if (pull.state === 'OPEN' && expireCheckWait(mission)) {
         continue;
-      } else if (mission.checkWait && pull.state === 'OPEN' && pull.reviewDecision !== 'CHANGES_REQUESTED') {
+      } else if (mission.checkWait && !wait.assurancePublicationPending && pull.state === 'OPEN' && pull.reviewDecision !== 'CHANGES_REQUESTED') {
         try {
           await remote.waitForChecks(wait.number, mission.branch, wait.candidate, {
             signal: lookupSignal, assuranceKey: wait.assuranceKey, deferReview: true, deferPending: true,
@@ -1134,10 +1161,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
             continue;
           }
           if (!['github-ci-failed', 'github-actions-billing', 'github-review-required', 'github-review-changes'].includes(error.failure?.kind)) {
-            if (!expireCheckWait(current) && !current.checkWait.lookupUnavailable) {
-              current.checkWait.lookupUnavailable = true;
-              record(current, 'Runtime', 'GitHub check status unavailable', { reason: error.message });
-            }
+            handleCheckReadError(current, error, lookupSignal);
             continue;
           }
         }
@@ -1148,8 +1172,20 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
           phase(current, 'queued', 'Runtime', 'Rechecking GitHub status after waiting for checks', { url: current.pr.url });
           start(current);
         }
-      } else if (pull.state === 'MERGED' || pull.reviewDecision !== 'REVIEW_REQUIRED' ||
+      } else if (pull.state === 'MERGED' || wait.assurancePublicationPending || pull.reviewDecision !== 'REVIEW_REQUIRED' ||
           remote.hasFailedChecks?.(pull, { assuranceKey: wait.assuranceKey })) {
+        if (wait.assurancePublicationPending && pull.state === 'OPEN' && pull.reviewDecision !== 'CHANGES_REQUESTED') {
+          try { await remote.checkAssuranceStatus(wait.candidate, wait.assuranceKey, { signal: lookupSignal }); }
+          catch (error) {
+            if (signal.aborted) return;
+            const current = waitingMission(snapshot);
+            if (current) handleCheckReadError(current, error, lookupSignal);
+            continue;
+          }
+          if (signal.aborted) return;
+          mission = waitingMission(snapshot);
+          if (!mission || expireCheckWait(mission)) continue;
+        }
         if (pull.state === 'MERGED') mission.mergePending = true;
         mission.resumeRequested = true;
         delete mission.recoveredOnStartup;
