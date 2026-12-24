@@ -358,8 +358,9 @@ async function fixture(t, {
     factory = createFactory(options);
     return factory;
   }
-  async function restartAfterShutdown() {
+  async function restartAfterShutdown({ downtimeMs = 0 } = {}) {
     await factory.shutdown();
+    if (downtimeMs) await delay(downtimeMs);
     factory = createFactory(options);
     return factory;
   }
@@ -821,6 +822,22 @@ test('a parked check wait records an outage and expires with its last known chec
   });
   assert.equal(blocked.checkWait.budget, undefined);
   assert.equal(blocked.checkWait.until, undefined);
+});
+
+test('successful checks discovered after an expired wait require an explicit resume', async t => {
+  const f = await fixture(t, { pendingChecks: 'park', ciWaitMs: 100 });
+  const id = await submit(f.url);
+  const waiting = await waitFor(f.factory, id, ['awaiting-checks']);
+  const restart = f.restartAfterShutdown({ downtimeMs: 150 });
+  f.passChecks();
+  const reopened = await restart;
+  const blocked = await waitFor(reopened, id, ['blocked']);
+  assert.equal(blocked.blocker.failure.kind, 'github-ci-timeout');
+  assert.equal(f.calls.includes('Merge'), false);
+  reopened.resume(id);
+  const delivered = await waitFor(reopened, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(delivered.candidate, waiting.candidate);
 });
 
 test('cancelling after a check lookup outage stops the parked mission before it can merge', async t => {

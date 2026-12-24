@@ -1109,6 +1109,8 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         const reason = 'The pull request changed or closed while waiting for GitHub';
         mission.blocker = { during: 'ci', reason, failure: { kind: 'github-pr-changed', url: mission.pr.url } };
         phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
+      } else if (pull.state === 'OPEN' && expireCheckWait(mission)) {
+        continue;
       } else if (mission.checkWait && pull.state === 'OPEN' && pull.reviewDecision !== 'CHANGES_REQUESTED') {
         try {
           await remote.waitForChecks(wait.number, mission.branch, wait.candidate, {
@@ -1138,7 +1140,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
           }
         }
         const current = waitingMission(snapshot);
-        if (current) {
+        if (current && !expireCheckWait(current)) {
           current.resumeRequested = true;
           phase(current, 'queued', 'Runtime', 'Rechecking GitHub status after waiting for checks', { url: current.pr.url });
           start(current);
