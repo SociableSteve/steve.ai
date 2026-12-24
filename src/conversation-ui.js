@@ -39,6 +39,7 @@
   let listKey;
   let threads = [];
   let showingArchived = false;
+  archiveToggle.setAttribute('aria-pressed', 'false');
   let loadVersion = 0;
   let busy = false;
   const stopping = new Set();
@@ -302,7 +303,7 @@
     const active = document.activeElement;
     const focusedHref = list.contains(active) ? active.getAttribute('href') : undefined;
     list.replaceChildren();
-    listEmpty.textContent = query ? 'No conversations match your search.' : 'No conversations yet.';
+    listEmpty.textContent = query ? 'No conversations match your search.' : showingArchived ? 'No archived conversations.' : 'No conversations yet.';
     listEmpty.hidden = matches.length > 0;
     for (const thread of matches) {
       const link = add(list, 'a', thread.title);
@@ -346,6 +347,8 @@
 
   archiveToggle.addEventListener('click', async () => {
     showingArchived = !showingArchived;
+    archiveToggle.setAttribute('aria-pressed', String(showingArchived));
+    listEmpty.textContent = showingArchived ? 'No archived conversations.' : 'No conversations yet.';
     archiveToggle.textContent = showingArchived ? 'Show active conversations' : 'Show archived conversations';
     listKey = undefined;
     await load();
