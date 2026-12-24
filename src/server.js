@@ -14,10 +14,9 @@ import { defaultModel, isModelId, modelPrices } from './models.js';
 const page = readFileSync(new URL('./index.html', import.meta.url));
 const conversationScript = readFileSync(new URL('./conversation-ui.js', import.meta.url));
 
-async function* conversationExport({ thread, events }) {
-  const { messages, ...metadata } = thread;
+async function* exportJson(metadata, sections) {
   yield JSON.stringify(metadata).slice(0, -1);
-  for (const [name, records] of [['messages', messages], ['events', events]]) {
+  for (const [name, records] of sections) {
     yield `,"${name}":[`;
     let delimiter = '';
     for (const record of records) {
@@ -60,6 +59,28 @@ export function web(factory, { conversationLogToken, exportDrainMs = 5000, expor
   const exportAuthorization = conversationLogToken &&
     Buffer.from(Buffer.from('operator:' + conversationLogToken).toString('base64'));
   let shutdownTask;
+  async function sendExport(request, response, kind, id, metadata, sections) {
+    const name = id.replace(/[^a-z0-9-]/gi, '_').slice(0, 100);
+    response.writeHead(200, {
+      'Content-Type': 'application/json', 'Cache-Control': 'no-store',
+      'Content-Disposition': `attachment; filename="steve-${kind}-${name}.json"`
+    });
+    const controller = new AbortController();
+    const stopIdleDownload = () => controller.abort();
+    response.setTimeout(exportIdleMs, stopIdleDownload);
+    const transfer = pipeline(Readable.from(exportJson(metadata, sections), { objectMode: false }), response,
+      { signal: controller.signal });
+    exports.set(transfer, controller);
+    try { await transfer; }
+    catch (error) {
+      if (!controller.signal.aborted && !request.aborted && error.code !== 'ERR_STREAM_PREMATURE_CLOSE') {
+        console.error(`Evidence export ${kind}/${id} failed: ${error.message}`);
+      }
+    } finally {
+      response.off('timeout', stopIdleDownload);
+      exports.delete(transfer);
+    }
+  }
   async function respond(request, response) {
     const address = response.socket.localPort;
     if (![`127.0.0.1:${address}`, `localhost:${address}`].includes(request.headers.host)) {
@@ -117,27 +138,8 @@ export function web(factory, { conversationLogToken, exportDrainMs = 5000, expor
           }
           const log = factory.conversation?.log(id);
           if (!log) return json(404, { error: 'Conversation not found' });
-          const name = id.replace(/[^a-z0-9-]/gi, '_').slice(0, 100);
-          response.writeHead(200, {
-            'Content-Type': 'application/json', 'Cache-Control': 'no-store',
-            'Content-Disposition': `attachment; filename="steve-conversation-${name}.json"`
-          });
-          const controller = new AbortController();
-          const stopIdleDownload = () => controller.abort();
-          response.setTimeout(exportIdleMs, stopIdleDownload);
-          const transfer = pipeline(Readable.from(conversationExport(log), { objectMode: false }), response,
-            { signal: controller.signal });
-          exports.set(transfer, controller);
-          try { await transfer; }
-          catch (error) {
-            if (!controller.signal.aborted && !request.aborted && error.code !== 'ERR_STREAM_PREMATURE_CLOSE') {
-              console.error(`Conversation export ${id} failed: ${error.message}`);
-            }
-          } finally {
-            response.off('timeout', stopIdleDownload);
-            exports.delete(transfer);
-          }
-          return;
+          const { messages, ...metadata } = log.thread;
+          return await sendExport(request, response, 'conversation', id, metadata, [['messages', messages], ['events', log.events]]);
         }
         if (posting) {
           const { text, title, requestId, productQuestions } = await readJson(request);
@@ -176,14 +178,20 @@ export function web(factory, { conversationLogToken, exportDrainMs = 5000, expor
     const logMatch = /^\/api\/missions\/([^/]+)\/log$/.exec(url.pathname);
     if (logMatch) {
       if (request.method !== 'GET') return json(405, { error: 'Method not allowed' });
-      try {
-        const id = decodeURIComponent(logMatch[1]);
-        const mission = factory.detail ? factory.detail(id) : factory.list().find(item => item.id === id);
-        if (!mission) return json(404, { error: 'Mission not found' });
-        const name = id.replace(/[^a-z0-9-]/gi, '_').slice(0, 100);
-        response.setHeader('Content-Disposition', `attachment; filename="steve-mission-${name}.json"`);
-        return json(200, mission);
-      } catch (error) { return json(400, { error: error.message }); }
+      let id;
+      try { id = decodeURIComponent(logMatch[1]); }
+      catch { return json(400, { error: 'Invalid mission ID' }); }
+      if (factory.exportMission) {
+        const log = factory.exportMission(id);
+        if (!log) return json(404, { error: 'Mission not found' });
+        return sendExport(request, response, 'mission', id, log.metadata, [['events', log.events]]);
+      }
+      const mission = factory.detail ? factory.detail(id) : factory.list().find(item => item.id === id);
+      if (!mission) return json(404, { error: 'Mission not found' });
+      const { events, ...metadata } = mission;
+      return Array.isArray(events)
+        ? sendExport(request, response, 'mission', id, metadata, [['events', events]])
+        : sendExport(request, response, 'mission', id, mission, []);
     }
     const archiveMatch = /^\/api\/missions\/([^/]+)\/archive$/.exec(url.pathname);
     if (archiveMatch) {

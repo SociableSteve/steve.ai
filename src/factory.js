@@ -1521,6 +1521,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     shutdownTask = Promise.allSettled([conversationsStopped, reviewTask, drain, ...runners.values()]).then(() => store.close());
     return shutdownTask;
   }
-  return { list, listVisible, listSummaries, detail, history: store.history, archive, submit, resume, cancel, conversation,
+  return { list, listVisible, listSummaries, detail, history: store.history, exportMission: store.exportMission,
+    archive, submit, resume, cancel, conversation,
     close: shutdown, shutdown };
 }

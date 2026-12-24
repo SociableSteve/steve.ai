@@ -49,6 +49,35 @@ test('an export store failure returns 503 and malformed encoding returns 400', a
   await invalid.json();
 });
 
+test('mission export streams the full recorded snapshot with the existing download format', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-mission-log-'));
+  const store = missionStore(data);
+  const mission = { id: 'fixture', status: 'delivered', messages: [{ role: 'Human', text: 'Check the report.' }], events: [] };
+  store.append(mission, Array.from({ length: 75 }, (_, i) => ({ message: 'Evidence', evidence: { sequence: i + 1 } })));
+  const expected = store.read(mission.id);
+  const snapshot = store.exportMission(mission.id);
+  store.append(mission, [{ message: 'Later evidence' }]);
+  const server = web({
+    exportMission: id => id === mission.id ? snapshot : undefined,
+    detail() { assert.fail('The export should use its bounded event snapshot'); },
+    async shutdown() {}
+  }).listen(0, '127.0.0.1');
+  t.after(async () => {
+    await server.shutdown();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  await once(server, 'listening');
+  const url = `http://127.0.0.1:${server.address().port}/api/missions`;
+  const response = await fetch(url + '/fixture/log');
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-disposition'), 'attachment; filename="steve-mission-fixture.json"');
+  assert.deepEqual(await response.json(), expected);
+  const missing = await fetch(url + '/missing/log');
+  assert.equal(missing.status, 404);
+  await missing.json();
+});
+
 test('conversation export drains on shutdown and releases stalled downloads', { timeout: 5000 }, async t => {
   for (const mode of ['complete', 'shutdown-timeout', 'idle-timeout']) {
     const stalled = mode !== 'complete';
