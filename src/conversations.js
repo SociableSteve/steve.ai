@@ -7,6 +7,7 @@ import { providerCooldownLimit, providerRetryTime } from './provider-retry.js';
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const publicThread = ({ activeReplyAttemptId, deferredReplyEvent, deferredTurnEvents, providerRetryBudget, ...thread }) => thread;
 const providerWait = 'waiting-provider';
+const providerWaitEvent = 'Product Owner reply waiting for the provider rate limit';
 const stoppedReply = 'The Product Owner reply was stopped.';
 const pendingQuestion = mission => mission.status === 'clarification' && !mission.archived && mission.productQuestion;
 const uuid = value => typeof value === 'string' &&
@@ -414,10 +415,10 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         conversation.providerRetryAt = new Date(retryAt).toISOString();
         conversation.providerRetryBudget = { calls, remainingMs, cooldowns: cooldownCount + 1 };
         delete conversation.error;
-        if (saveReplyEvent(conversation, {
-          at: conversation.updatedAt, role: 'Runtime', message: 'Product Owner reply waiting for the provider rate limit',
+        saveReplyEvent(conversation, {
+          at: conversation.updatedAt, role: 'Runtime', message: providerWaitEvent,
           evidence: { retryAt: conversation.providerRetryAt, failure }, replyAttemptId, sourceMessageId
-        })) scheduleProviderRetry(conversation);
+        });
         return;
       }
       const interrupted = !blocked && (closed || cancelled);
@@ -491,16 +492,15 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     clearTimeout(cooldowns.get(id));
     const handle = setTimeout(() => {
       cooldowns.delete(id);
-      let current;
       try {
-        current = read(id);
+        const current = read(id);
         if (current?.status === providerWait && matchesTarget(current) && !closed) {
           if (Date.parse(current.providerRetryAt) > Date.now()) scheduleProviderRetry(current);
           else start(current);
         }
       } catch (error) {
-        if (current) reportPersistenceFailure(current, error);
-        else if (!closed) scheduleProviderRetry({ id, providerRetryAt: new Date(Date.now() + 1000).toISOString() });
+        console.error(`Could not resume conversation ${id}: ${error.message}`);
+        if (!closed) scheduleProviderRetry({ id, providerRetryAt: new Date(Date.now() + persistenceBackoffMs).toISOString() });
       }
     }, Math.max(0, Date.parse(conversation.providerRetryAt) - Date.now()));
     handle.unref();
@@ -534,8 +534,11 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
 
   function reportPersistenceFailure(conversation, error) {
     const failure = conversation.error?.failure;
-    conversation.status = conversation.status === 'blocked' || reviewRequired(failure) ? 'blocked' :
-      conversation.deferredReplyEvent?.message === 'Product Owner reply interrupted' ? 'interrupted' : 'failed';
+    const waitingForProvider = conversation.status === providerWait && conversation.deferredReplyEvent?.message === providerWaitEvent;
+    if (!waitingForProvider) {
+      conversation.status = conversation.status === 'blocked' || reviewRequired(failure) ? 'blocked' :
+        conversation.deferredReplyEvent?.message === 'Product Owner reply interrupted' ? 'interrupted' : 'failed';
+    }
     conversation.updatedAt = new Date().toISOString();
     conversation.error = { message: 'The factory could not save the Product Owner reply.', failure };
     delete conversation.activeReplyAttemptId;
@@ -622,27 +625,36 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
 
   function saveReplyEvent(conversation, event) {
     const { deferredReplyEvent, deferredTurnEvents, ...snapshot } = conversation;
-    if (deferredReplyEvent && snapshot.status !== 'working') snapshot.error = event.evidence;
+    const waitingForProvider = snapshot.status === providerWait && event.message === providerWaitEvent;
+    if (waitingForProvider) delete snapshot.error;
+    else if (deferredReplyEvent && snapshot.status !== 'working') snapshot.error = event.evidence;
     try {
       if (deferredTurnEvents?.length) store.appendConversationEvents(conversation.id, [...deferredTurnEvents, event], snapshot);
       else store.appendConversationEvent(conversation.id, event, snapshot);
       delete conversation.deferredReplyEvent;
       delete conversation.deferredTurnEvents;
-      if (deferredReplyEvent && snapshot.status !== 'working') conversation.error = snapshot.error;
+      if (!waitingForProvider && deferredReplyEvent && snapshot.status !== 'working') conversation.error = snapshot.error;
       unsaved.delete(conversation.id);
       if (event.replyAttemptId && uncertainReplies.get(conversation.id)?.event?.replyAttemptId === event.replyAttemptId) {
         uncertainReplies.delete(conversation.id);
         reconcileAfter.delete(conversation.id);
       }
       clearReplyJournal(conversation.id);
+      if (waitingForProvider) {
+        delete conversation.error;
+        if (!closed) scheduleProviderRetry(conversation);
+      }
       return true;
     } catch (error) {
       conversation.deferredReplyEvent = event;
       const durable = reportPersistenceFailure(conversation, error);
       if (!durable && event.replyAttemptId) {
-        journalReplyOutcome(conversation.id, {
-          event, status: snapshot.status === 'working' ? 'interrupted' : snapshot.status, deferredTurnEvents
-        });
+        const outcome = waitingForProvider
+          ? { event: { ...event, message: 'Product Owner reply failed', evidence: {
+            message: 'The factory could not save the provider retry schedule.', failure: event.evidence?.failure
+          } }, status: 'failed', deferredTurnEvents }
+          : { event, status: snapshot.status === 'working' ? 'interrupted' : snapshot.status, deferredTurnEvents };
+        journalReplyOutcome(conversation.id, outcome);
       }
       return false;
     }
@@ -676,6 +688,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     if (!running) {
       const conversation = read(id);
       if (conversation?.status !== providerWait) throw new Error('This conversation has no active reply to stop');
+      flushReplyEvent(conversation);
       const at = new Date().toISOString();
       const stopped = { ...conversation, updatedAt: at, status: 'interrupted', error: { message: stoppedReply } };
       delete stopped.providerRetryAt;

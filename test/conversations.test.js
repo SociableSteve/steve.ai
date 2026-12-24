@@ -1563,6 +1563,54 @@ test('conversation cooldowns preserve both active time and the model-call budget
   assert.equal(failed.messages.length, 1);
 });
 
+test('a Product Owner cooldown resumes after its deferred evidence becomes durable', async t => {
+  t.mock.method(console, 'error', () => {});
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-cooldown-outage-'));
+  const store = missionStore(data);
+  let eventStorageAvailable = false;
+  let calls = 0;
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', maxRunMs: 1000, listMissions: () => [], canResumeMission: () => false,
+    store: {
+      ...store,
+      appendConversationEvent(id, event, thread) {
+        if (!eventStorageAvailable && thread?.status === 'waiting-provider') throw new Error('Event storage is unavailable');
+        store.appendConversationEvent(id, event, thread);
+      }
+    },
+    async agent(_role, _instructions, _input, { beforeModel, requestStarted, record }) {
+      beforeModel();
+      if (++calls === 1) {
+        const error = replyRateLimit(300);
+        requestStarted({ model: 'fixture', turn: 1 });
+        record('Model request rejected', error.failure);
+        throw error;
+      }
+      return { action: 'reply', text: 'The report is ready.' };
+    }
+  });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  const { id } = owner.create();
+  owner.submit(id, 'Check the report.');
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(400);
+  assert.equal(calls, 1);
+  assert.equal(store.readConversation(id).status, 'waiting-provider');
+  assert.equal([...store.conversationEvents(id)].length, 2);
+  eventStorageAvailable = true;
+  t.mock.timers.tick(4601);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 2);
+  assert.equal(owner.get(id).status, 'ready');
+  assert.equal([...store.conversationEvents(id)].filter(event =>
+    event.message === 'Product Owner reply waiting for the provider rate limit').length, 1);
+});
+
 test('stopping a Product Owner cooldown leaves its original request available for an explicit retry', async t => {
   let calls = 0;
   const f = await fixture(t, async (_role, _instructions, _input, { beforeModel }) => {
