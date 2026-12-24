@@ -69,6 +69,7 @@ async function fixture(t, {
   let checkLookupUnavailable = false;
   const deploymentResults = new Map();
   const deploymentLookups = new Set();
+  let heldLookup;
   let deploymentEnvironment = 'staging';
   let target = initial;
   const options = {
@@ -274,6 +275,12 @@ async function fixture(t, {
         return remote;
       },
       async lookup() {
+        if (heldLookup) {
+          const { entered, release } = heldLookup;
+          heldLookup = undefined;
+          entered.resolve();
+          await release.promise;
+        }
         if (checkLookupUnavailable) throw new Error('GitHub lookup temporarily unavailable');
         if (loseInitialMergeLookup && !lostLookup) {
           lostLookup = true;
@@ -398,6 +405,12 @@ async function fixture(t, {
     passChecks() { checksReleased = true; },
     setCheckLookupUnavailable(unavailable) { checkLookupUnavailable = unavailable; },
     confirmDeployment(commit, state = 'success') { deploymentResults.set(commit, { state }); },
+    holdNextLookup() {
+      const entered = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      heldLookup = { entered, release };
+      return { entered: entered.promise, release: release.resolve };
+    },
     changeDeploymentEnvironment() { deploymentEnvironment = 'production'; },
     resolveActionsBilling() { actionsBillingBlocked = false; },
     failReviewChecks() { failingReviewChecks = true; } };
@@ -468,6 +481,21 @@ test('a deployment that completes after the first lookup is observed without a r
   assert.equal(merged.deployment.state, 'pending');
   f.confirmDeployment(merged.mergeCommit);
   await waitFor(f.factory, merged.id, ['delivered'], mission => mission.deployment.state === 'success');
+});
+
+test('deployment observation proceeds while another delivery is waiting for a GitHub read', async t => {
+  const f = await fixture(t, { observeDeployment: true, deploymentWaitMs: 750, pendingChecks: 'park' });
+  const held = f.holdNextLookup();
+  try {
+    const first = await submit(f.url);
+    await waitFor(f.factory, first, ['awaiting-checks']);
+    await held.entered;
+    f.passChecks();
+    const second = await submit(f.url);
+    const merged = await waitFor(f.factory, second, ['delivered']);
+    f.confirmDeployment(merged.mergeCommit);
+    await waitFor(f.factory, second, ['delivered'], mission => mission.deployment.state === 'success');
+  } finally { held.release(); }
 });
 
 test('a deployment wait expires or ends when the configured environment changes', async t => {
