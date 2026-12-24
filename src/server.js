@@ -109,13 +109,16 @@ export function web(factory) {
     const detailMatch = /^\/api\/missions\/([^/]+)\/details$/.exec(url.pathname);
     if (detailMatch) {
       if (request.method !== 'GET') return json(405, { error: 'Method not allowed' });
+      let id, after, before, limit;
       try {
-        const id = decodeURIComponent(detailMatch[1]);
-        const after = historyOffset(url);
-        const before = historyOffset(url, 'before');
-        const limit = historyOffset(url, 'limit');
+        id = decodeURIComponent(detailMatch[1]);
+        after = historyOffset(url);
+        before = historyOffset(url, 'before');
+        limit = historyOffset(url, 'limit');
         if ((limit !== null && (limit < 1 || limit > 500)) ||
             (before !== null && (limit === null || after !== null))) throw new Error('Invalid mission history page');
+      } catch (error) { return json(400, { error: error.message }); }
+      try {
         if (limit !== null) {
           const page = historyPage(factory, id, { after, before, limit });
           if (!page) return json(404, { error: 'Mission not found' });
@@ -129,7 +132,10 @@ export function web(factory) {
         const originalRequest = mission.messages?.find(message => message?.role === 'Human')?.text;
         const events = factory.history ? mission.events : (mission.events ?? []).slice(offset);
         return json(200, { id: mission.id, events, originalRequest, ...(after !== null && { after: offset }) });
-      } catch (error) { return json(400, { error: error.message }); }
+      } catch (error) {
+        console.error('Could not read mission history:', error.message);
+        return json(503, { error: 'Mission history is temporarily unavailable' });
+      }
     }
     const logMatch = /^\/api\/missions\/([^/]+)\/log$/.exec(url.pathname);
     if (logMatch) {

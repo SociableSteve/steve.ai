@@ -457,7 +457,8 @@
     const previous = view.detail?.events ?? [];
     const end = start + previous.length;
     const latest = scope === 'latest';
-    if (latest ? view.detailLoaded && view.detailRevision === revision : !start) return;
+    if (latest ? view.detailLoaded && view.detailRevision === revision :
+        scope === 'older' ? !start : view.detailLoaded && !start) return;
     view.detailPromise = (async () => {
       try {
         const bounded = scope === 'older' || (latest && savedResourceTotals(view.mission));
@@ -505,7 +506,13 @@
           view.detailRetryAt = Date.now() + Math.min(1000 * 2 ** (view.detailFailures - 1), 15_000);
         } else view.detailRetryAt = undefined;
         if (view.details.open && articles.get(id) === view) render(view.mission, true);
-      } finally { view.detailPromise = null; }
+      } finally {
+        view.detailPromise = null;
+        if (latest && !view.detailError && view.detail?.after && view.details.open &&
+            articles.get(id) === view && (view.logQuery.value.trim() || view.logRole.value)) {
+          void loadDetails(id, view, 'full');
+        }
+      }
     })();
     return view.detailPromise;
   }
