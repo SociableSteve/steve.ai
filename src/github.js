@@ -37,8 +37,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       }
     }
   }
-  const view = (number, { signal } = {}) => read(() => pr('view', [
-    String(number), '--json', 'number,url,headRefOid,headRefName,baseRefName,state,isCrossRepository,mergeCommit,reviewDecision,statusCheckRollup'
+  const view = (number, { signal, includeDescription = false } = {}) => read(() => pr('view', [
+    String(number), '--json', 'number,url,headRefOid,headRefName,baseRefName,state,isCrossRepository,mergeCommit,reviewDecision,statusCheckRollup' +
+      (includeDescription ? ',title,body' : '')
   ], signal), signal);
   async function addAnnotations(check, signal) {
     const url = URL.canParse(check.url) && new URL(check.url);

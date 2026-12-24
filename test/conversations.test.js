@@ -165,6 +165,44 @@ Please explain ${issue.url}! Then #51 and [\`#72\`].`);
   assert.deepEqual(f.factory.list(), []);
 });
 
+test('a configured-repo PR link supplies review evidence without a mission or checkout', async t => {
+  const pulls = [];
+  const current = 'https://github.com/example/workspace/pull/9';
+  const reviews = { decision: 'APPROVED', current: [{ reviewer: 'reviewer', url: current + '#pullrequestreview-1' }] };
+  const f = await fixture(t, async (_role, _instructions, input, { directory }) => {
+    assert.equal(directory, undefined);
+    assert.deepEqual(input.issues, [{ number: 12, title: 'A separate issue' }]);
+    assert.deepEqual(input.missions, []);
+    const [pull] = input.pulls;
+    assert.equal(pull.url, current);
+    assert.equal(pull.title, 'Check the report data');
+    assert.equal(pull.state, 'MERGED');
+    assert.equal(pull.description.length, 3000);
+    assert.equal(pull.descriptionTruncated, true);
+    assert.equal(pull.revision, 'fixture-head');
+    assert.deepEqual(pull.reviews, reviews);
+    return { action: 'reply', text: `The [linked pull request](${current}) was approved and merged.` };
+  }, async remote => {
+    remote.issue = async number => ({ number, title: 'A separate issue' });
+    remote.lookup = async (number, { includeDescription, signal }) => {
+      signal.throwIfAborted();
+      assert.equal(includeDescription, true);
+      pulls.push(number);
+      return { number, url: current, state: 'MERGED', title: 'Check the report data', body: 'x'.repeat(4000),
+        headRefOid: 'fixture-head', statusCheckRollup: [] };
+    };
+    remote.reviewDetails = async () => reviews;
+  });
+  const thread = await f.create();
+  await f.send(thread.id, `What happened with [#77](https://github.com/another/project/pull/77),
+[#9](${current}) and https://github.com/example/workspace/pull/10? Context from issue #12.`);
+  const reply = await until(() => f.detail(thread.id), item => item.status !== 'working');
+  assert.equal(reply.status, 'ready', reply.error?.message);
+  assert.match(reply.messages.at(-1).text, /approved and merged/);
+  assert.deepEqual(pulls, [9]);
+  assert.deepEqual(f.factory.list(), []);
+});
+
 test('independent PO conversations retain context, and only an explicit commission starts delivery', async t => {
   let releaseFirst;
   const firstReply = new Promise(resolve => { releaseFirst = resolve; });
