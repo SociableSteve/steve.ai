@@ -24,7 +24,7 @@ async function cloneBranch(runGit, signal, directory, workspace, remote, base) {
   try { await runGit(signal, directory, ...args); }
   catch (error) {
     signal.throwIfAborted();
-    if (existsSync(workspace) || !/Invalid username or token|Authentication failed/i.test(error.message)) throw error;
+    if (existsSync(workspace) || error.failure?.kind !== 'github-git-authentication') throw error;
     // Retry this read once with a different HTTP transport version. The same
     // configured credential and repository are used for both requests.
     await runGit(signal, directory, '-c', 'http.version=HTTP/1.1', ...args);
