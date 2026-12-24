@@ -7,9 +7,16 @@ const quietEvents = new Set(['Model response', 'Reported delivery outcome', 'Rec
 
 export function isActivity(message) { return !quietEvents.has(message); }
 
+export function historyRange(total, { after, before, limit }) {
+  const end = before === null ? total : Math.min(before, total);
+  const start = after === null ? Math.max(0, end - limit) : Math.min(after, total);
+  return { start, end: Math.min(end, start + limit) };
+}
+
 export function missionStore(data, prices = modelPrices()) {
   const pricingSignature = createHash('sha256')
     .update(JSON.stringify([...prices].sort(([a], [b]) => a.localeCompare(b))))
+    .update('agent execution counts v1')
     .digest('hex');
   const db = new DatabaseSync(join(data, 'missions.sqlite'));
   db.exec(`
@@ -37,6 +44,9 @@ export function missionStore(data, prices = modelPrices()) {
   const insertEvent = db.prepare('INSERT INTO mission_event VALUES (?, ?, ?)');
   const get = db.prepare('SELECT body FROM mission WHERE id = ?');
   const eventsAfter = db.prepare('SELECT body FROM mission_event WHERE mission_id = ? AND sequence > ? ORDER BY sequence');
+  const eventCount = db.prepare('SELECT coalesce(max(sequence), 0) AS total FROM mission_event WHERE mission_id = ?');
+  const eventRange = db.prepare(`SELECT body FROM mission_event WHERE mission_id = ?
+    AND sequence > ? AND sequence <= ? ORDER BY sequence`);
   const all = db.prepare('SELECT body FROM mission ORDER BY rowid DESC');
   const pendingGitHubWaits = db.prepare("SELECT body FROM mission WHERE json_extract(body, '$.status')  IN ('awaiting-review', 'awaiting-checks')");
   const pendingDeployments = db.prepare(`
@@ -92,8 +102,8 @@ export function missionStore(data, prices = modelPrices()) {
         save(mission);
       });
     }
-    // Reprice historical events without rewriting their evidence. A price-card
-    // change must be reflected in both the detailed history and the summaries.
+    // Recompute historical summaries after a rate or aggregation change while
+    // keeping the original evidence available in the run log.
     const staleTotals = db.prepare(`
       SELECT id FROM mission
       WHERE json_extract(body, '$.pricingSignature') IS NOT ?
@@ -138,18 +148,27 @@ export function missionStore(data, prices = modelPrices()) {
       const row = get.get(id);
       return row && { ...parse(row), events: events(id, after) };
     },
+    historyPage(id, query) {
+      const row = get.get(id);
+      if (!row) return;
+      const { total } = eventCount.get(id);
+      const { start, end } = historyRange(total, query);
+      return { ...parse(row), after: start, total, events: eventRange.all(id, start, end).map(row => priced(parse(row))) };
+    },
     save,
     append(mission, events, conversation) {
       const pricedEvents = events.map(priced);
-      mission.modelTotals = accumulateModelTotals(mission.modelTotals, pricedEvents);
-      mission.agentTotals = accumulateAgentTotals(mission.agentTotals, pricedEvents);
+      const modelTotals = accumulateModelTotals(structuredClone(mission.modelTotals), pricedEvents);
+      const agentTotals = accumulateAgentTotals(structuredClone(mission.agentTotals), pricedEvents);
       transaction(() => {
         if (conversation) saveConversation(conversation);
-        save(mission);
+        save({ ...mission, modelTotals, agentTotals });
         for (const [index, event] of events.entries()) {
           insertEvent.run(mission.id, mission.events.length + index + 1, JSON.stringify(event));
         }
       });
+      mission.modelTotals = modelTotals;
+      mission.agentTotals = agentTotals;
       for (const event of events) mission.events.push(event);
     },
     close: () => db.close()
