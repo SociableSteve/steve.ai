@@ -791,8 +791,9 @@ For an engineering or assurance action, you may optionally include {model, model
           reusePublishedCandidate = exactVerifiedCandidate && Boolean(mission.pr?.number) &&
             (sameReview || sameParkedReview || (previousBlocker?.during === 'ci' &&
               (mission.recoveredOnStartup === true || previousBlocker.failure?.kind === 'github-review-changes')) ||
-              ['github-target-protection-required', 'github-actions-billing',
-                'github-publication-review-race'].includes(previousBlocker?.failure?.kind));
+              ['github-target-protection-required', 'github-actions-billing'].includes(previousBlocker?.failure?.kind) ||
+              previousBlocker?.failure?.kind === 'github-publication-review-race' &&
+                mission.publicationReviewCheckpoint?.replacement === candidate);
           reuseVerifiedCandidate = exactVerifiedCandidate && !mission.pr?.number &&
             ['queued', 'evaluation', 'publication'].includes(previousBlocker?.during) &&
             previousBlocker?.failure?.kind === 'github-git-authentication';
@@ -1717,6 +1718,29 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         return;
       }
       if (wait.assurancePublicationPending) {
+        if (pull.reviewDecision === 'CHANGES_REQUESTED') {
+          let feedback;
+          try {
+            feedback = await remote.refreshReviewFeedback(wait.number, mission.branch, wait.candidate,
+              { signal: lookupSignal, metadataOnly: true });
+          } catch (error) {
+            if (!signal.aborted) flagReviewLookup(snapshot, error.message);
+            return;
+          }
+          const current = !signal.aborted && waitingMission(snapshot);
+          if (!current || expireCheckWait(current)) return;
+          const known = current.addressedReview?.revisions ?? [];
+          const fresh = feedback.revisions?.some(revision => !known.includes(revision));
+          if ((feedback.feedbackUnavailable || feedback.metadataIncomplete) && !fresh) {
+            flagReviewLookup(snapshot, 'Could not confirm the active GitHub review while waiting for assurance');
+            return;
+          }
+          if (fresh || !matchesReviewRevisions(known, feedback)) {
+            wakeGitHubWait(current, pull);
+            return;
+          }
+          retainAddressedReview(current, wait.candidate, feedback.revisions);
+        }
         try { await remote.checkAssuranceStatus(wait.candidate, wait.assuranceKey, { signal: lookupSignal }); }
         catch (error) {
           const current = !signal.aborted && waitingMission(snapshot);
@@ -2156,7 +2180,8 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         description: pull.body?.slice(0, 3000).toWellFormed(), descriptionTruncated: pull.body?.length > 3000,
         ...(reviews?.headChanged ? { headChanged: true } : { reviewDecision, failedChecks, reviews }) };
     }),
-    canResumeMission: mission => !mission.archived && isResumable(mission) && !blockedByProvider(mission),
+    canResumeMission: mission => !mission.archived && isResumable(mission) && !blockedByProvider(mission) &&
+      mission.blocker?.failure?.kind !== 'github-publication-review-race',
     resumeMission: (conversation, reply, id, turnEvents) => resume(id, { conversation, reply, turnEvents }),
     answerMission: (conversation, reply, question, interpretation, turnEvents) =>
       submit(conversation.messages.at(-2).text, question.id, { conversation, reply, turnEvents, question, interpretation }),

@@ -405,17 +405,19 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     },
     async publicationComments(number, branch, candidate, { signal } = {}) {
       const [owner, name] = repository.split('/');
+      const commentFields = 'pageInfo{hasPreviousPage startCursor} nodes{id lastEditedAt url author{login} pullRequestReview{id state}}';
       const query = `query($owner:String!,$name:String!,$number:Int!,$after:String){
         repository(owner:$owner,name:$name){pullRequest(number:$number){
           headRefOid headRefName baseRefName isCrossRepository state reviewDecision
           latestOpinionatedReviews(first:100,writersOnly:true){nodes{id lastEditedAt state author{login}} pageInfo{hasNextPage}}
           reviewThreads(first:40,after:$after){pageInfo{hasNextPage endCursor} nodes{
-            id isResolved isOutdated path comments(last:20){pageInfo{hasPreviousPage} nodes{
-              id lastEditedAt url author{login} pullRequestReview{id state}
-            }}
+            id isResolved isOutdated path comments(last:20){${commentFields}}
           }}
         }}
       }`;
+      const threadQuery = `query($id:ID!,$before:String!){node(id:$id){... on PullRequestReviewThread {
+        id isResolved isOutdated path comments(last:20,before:$before){${commentFields}}
+      }}}`;
       return withReviewBudget(number, Date.now() + Math.min(waitMs, 10_000), signal, async reviewSignal => {
         async function scan() {
           const comments = [];
@@ -424,6 +426,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           let approvals;
           let blockingReviewIds;
           let cursor;
+          let paginatedComments = false;
           const revision = item => `${item.id}:${item.lastEditedAt ?? ''}`;
           for (let page = 0; page < 3; page++) {
             const response = await read(() => gh(['api', 'graphql', '-f', `query=${query}`, '-f', `owner=${owner}`,
@@ -442,15 +445,31 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
             blockingReviewIds = blocking.map(review => review.id);
             for (const thread of pull.reviewThreads.nodes) {
               if (thread.isResolved) continue;
-              if (thread.comments.pageInfo.hasPreviousPage) return;
-              for (const comment of thread.comments.nodes) {
-                comments.push({ id: comment.id, url: comment.url, path: thread.path, reviewer: comment.author?.login,
-                  threadId: thread.id, revision: revision(comment), reviewId: comment.pullRequestReview?.id,
-                  state: comment.pullRequestReview?.state,
-                  outdated: thread.isOutdated, resolved: thread.isResolved });
+              let entries = thread.comments;
+              const cursors = new Set();
+              for (;;) {
+                for (const comment of entries.nodes) {
+                  comments.push({ id: comment.id, url: comment.url, path: thread.path, reviewer: comment.author?.login,
+                    threadId: thread.id, revision: revision(comment), reviewId: comment.pullRequestReview?.id,
+                    state: comment.pullRequestReview?.state,
+                    outdated: thread.isOutdated, resolved: thread.isResolved });
+                }
+                if (!entries.pageInfo.hasPreviousPage) break;
+                const before = entries.pageInfo.startCursor;
+                if (!before || cursors.has(before)) return;
+                cursors.add(before);
+                paginatedComments = true;
+                const older = await read(() => gh(['api', 'graphql', '-f', `query=${threadQuery}`,
+                  '-f', `id=${thread.id}`, '-f', `before=${before}`], reviewSignal), reviewSignal);
+                const current = older.data?.node;
+                if (!current?.comments || older.errors?.length || current.isResolved ||
+                    current.id !== thread.id || current.isOutdated !== thread.isOutdated || current.path !== thread.path) return;
+                entries = current.comments;
               }
             }
-            if (!pull.reviewThreads.pageInfo.hasNextPage) return [{ comments, reviewers, reviewRevisions, approvals, blockingReviewIds }, page > 0];
+            if (!pull.reviewThreads.pageInfo.hasNextPage) return [
+              { comments, reviewers, reviewRevisions, approvals, blockingReviewIds }, page > 0 || paginatedComments
+            ];
             cursor = pull.reviewThreads.pageInfo.endCursor;
             if (!cursor) return;
           }
@@ -698,7 +717,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           }))).filter(Boolean);
           if (billing.length) {
             throw failure('github-actions-billing', 'GitHub could not start a required check because Actions billing is blocked. Check Billing & plans on GitHub.',
-              { checks: [...new Set([...billing, ...checks])].slice(0, 4), url: current.url });
+              { checks: [...new Set([...billing, ...checks])].slice(0, 4), url: current.url,
+                ...(reviewAddressed && { addressedReviewRevisions }),
+                ...(feedback && !feedback.changed && { review: { url: current.url, ...feedback } }) });
           }
           if (failed.length) {
             const names = [...new Set(failed.map(check => ['SKIPPED', 'NEUTRAL'].includes(check.state)

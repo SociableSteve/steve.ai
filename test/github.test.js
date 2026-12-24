@@ -100,6 +100,29 @@ test('a paginated publication comment snapshot rejects a revision changed during
   assert.equal(scans, 2);
 });
 
+test('publication comment snapshots read and confirm earlier pages inside an unresolved thread', async () => {
+  const pages = [];
+  const latest = { id: 'thread', path: 'answer.txt', isOutdated: true, isResolved: false };
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'],
+    async execute(_file, args) {
+      const earlier = args.includes('before=cursor');
+      pages.push(earlier);
+      const comments = earlier ? { nodes: [{ id: 'earlier' }], pageInfo: { hasPreviousPage: false } } :
+        { nodes: [{ id: 'latest' }], pageInfo: { hasPreviousPage: true, startCursor: 'cursor' } };
+      if (earlier) return JSON.stringify({ data: { node: { ...latest, comments } } });
+      return JSON.stringify({ data: { repository: { pullRequest: {
+        ...checked, reviewDecision: 'CHANGES_REQUESTED',
+        latestOpinionatedReviews: { nodes: [], pageInfo: { hasNextPage: false } },
+        reviewThreads: { nodes: [{ ...latest, comments }], pageInfo: { hasNextPage: false } }
+      } } } });
+    }
+  });
+  const result = await remote.publicationComments(1, branch, candidate);
+  assert.deepEqual(result.comments.map(note => note.id), ['latest', 'earlier']);
+  assert.deepEqual(pages, [false, true, false, true]);
+});
+
 test('an ambiguous PR creation stays unconfirmed when the candidate changes before the fresh read', async () => {
   let creates = 0;
   const publicationError = new Error('Connection reset after PR creation');

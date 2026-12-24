@@ -58,6 +58,8 @@ async function fixture(t, {
   const publishedHeads = [];
   const reviewedHeads = [];
   let replacementLookups = 0;
+  let pausePublicationScan = reviewDuringPush === 'restart';
+  const publicationScanStarted = Promise.withResolvers();
   const data = join(root, 'factory');
   const repository = 'owner/test';
   let mergedCandidate;
@@ -384,8 +386,13 @@ async function fixture(t, {
       },
       hasFailedChecks: current => current.failingReviewChecks,
       ...(reviewDuringPush && {
-        async publicationComments(_number, branch, candidate) {
+        async publicationComments(_number, branch, candidate, { signal } = {}) {
           assert.equal(await git(remote, 'rev-parse', branch), candidate);
+          if (pausePublicationScan && candidate !== publishedCandidate.candidate) {
+            pausePublicationScan = false;
+            publicationScanStarted.resolve();
+            await delay(10_000, undefined, { signal });
+          }
           const known = { id: 'old', reviewer: 'reviewer', outdated: true, resolved: false };
           return { reviewers: ['reviewer'], comments: candidate === publishedCandidate.candidate ? [known] : [
             known, { id: 'new', reviewer: 'reviewer', outdated: true, resolved: false, path: 'answer.txt',
@@ -397,7 +404,9 @@ async function fixture(t, {
       }),
       async refreshReviewFeedback(number, branch, candidate, { timeoutMs } = {}) {
         assert.equal(number, 1);
-        assert.deepEqual({ branch, candidate }, publishedCandidate);
+        assert.equal(branch, publishedCandidate.branch);
+        const head = reviewDuringPush ? await git(remote, 'rev-parse', branch) : publishedCandidate.candidate;
+        assert.equal(candidate, head);
         reviewedHeads.push(candidate);
         if (requestedChanges === 'publication-scan-timeout' && timeoutMs === 20_000 && ++publicationReviewReads === 1) {
           throw Object.assign(new Error('GitHub review read timed out'), { failure: { kind: 'github-review-recheck-timeout' } });
@@ -566,6 +575,7 @@ async function fixture(t, {
   }
   return { factory, calls, actualModels, git, remote, initial, url, restart, restartAfterShutdown, advanceTarget, qaInputs, engineeringInputs, deploymentLookups,
     publishedHeads, reviewedHeads,
+    publicationScanStarted: publicationScanStarted.promise,
     getPublicationReviewReads: () => publicationReviewReads,
     approveReview() { reviewDecision = 'APPROVED'; },
     passRepairedChecks() { repairedChecksReady = true; },
@@ -1337,6 +1347,26 @@ test('new blocking comments made outdated during a repair push are surfaced befo
   const waiting = await waitFor(f.factory, id, ['awaiting-review', 'blocked']);
   assert.equal(waiting.status, 'awaiting-review', waiting.blocker?.reason);
   assert.ok(!f.calls.includes('Merge'));
+});
+
+test('restarting after a replacement push checks its durable review checkpoint before CI', async t => {
+  const f = await fixture(t, { requestedChanges: 'fix', reviewDuringPush: 'restart' });
+  const id = await submit(f.url);
+  await Promise.race([f.publicationScanStarted, delay(3500, undefined, { ref: false })
+    .then(() => assert.fail('The replacement review scan did not start'))]);
+  const checkpoint = f.factory.detail(id).publicationReviewCheckpoint;
+  assert.notEqual(checkpoint.original, checkpoint.replacement);
+  const reopened = await f.restartAfterShutdown();
+  const blocked = await waitFor(reopened, id, ['blocked']);
+  assert.equal(blocked.blocker.failure.kind, 'github-publication-review-race', blocked.blocker.reason);
+  assert.equal(f.calls.filter(role => role === 'CI').length, 1);
+  assert.equal(f.calls.filter(role => role === 'Publish').length, 1);
+  assert.ok(!f.calls.includes('Merge'));
+  assert.throws(() => reopened.resume(id), /acknowledge the linked GitHub comments/);
+  f.passRepairedChecks();
+  reopened.resume(id, { acknowledgePublicationComments: blocked.blocker.failure.revisions });
+  const waiting = await waitFor(reopened, id, ['awaiting-review', 'blocked']);
+  assert.equal(waiting.status, 'awaiting-review', waiting.blocker?.reason);
 });
 
 test('GitHub changes reach Engineering, then the repaired head passes fresh QA and still waits for review', async t => {

@@ -813,9 +813,9 @@
       } else if (replyType) {
         if (replyType === 'acknowledge') {
           const links = add(view.replies, 'ul');
-          for (const comment of publicationReview.comments ?? []) {
+          for (const [index, comment] of (publicationReview.comments ?? []).entries()) {
             const url = externalUrl(comment.url);
-            if (url) externalLink(add(links, 'li'), comment.path || 'GitHub review comment', url);
+            if (url) externalLink(add(links, 'li'), `Comment ${index + 1}${comment.path ? ' on ' + comment.path : ''}`, url);
           }
         }
         const resume = ['resume', 'acknowledge'].includes(replyType);
