@@ -91,6 +91,8 @@ When a delivery decision requires human direction, the Product Owner can pause t
 
 The PO owns the final delivery decision, with the runtime carrying out authorised GitHub and existing deployment operations. Review findings must be evaluated against mission intent and evidence rather than followed blindly.
 
+A mission waiting for GitHub checks releases its active slot after recording its published candidate, assurance key, check deadline and remaining run budget. The runtime polls the exact PR after a restart. When the checks finish or the review decision needs work, the mission rejoins the queue and verifies the head and target before proceeding. On expiry the mission keeps its published candidate for an explicit resume.
+
 Once required checks pass, a mission waiting on GitHub review releases its active run and keeps the published candidate and approval evidence. The runtime polls the PR after a restart and resumes GitHub verification when the review state changes or CI fails. Changed candidates or bases still require fresh verification.
 
 A credential challenge on a read of the configured GitHub repository can retry once with the same credentials before recording a blocker. If GitHub authentication prevented publication, a manual resume can continue with the existing unpublished candidate after a successful target fetch. The runtime reuses approval and independent QA only when the workspace, candidate, brief and target match that evidence, then applies the normal publication gates.

@@ -182,7 +182,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       return view(number, { signal });
     },
     async waitForChecks(number, branch, candidate, {
-      signal, onReviewWait, onCheckProgress, deferReview, targetAdvanced, assuranceKey
+      signal, onReviewWait, onCheckProgress, deferReview, deferPending, targetAdvanced, assuranceKey
     } = {}) {
       if (assuranceWorkflow && !assuranceKey) throw new Error('Missing the required assurance key');
       const requiredChecks = assuranceKey && !checks.includes(assuranceCheck) ? [...checks, assuranceCheck] : checks;
@@ -226,6 +226,8 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           if (deferReview) throw failure('github-review-required', 'GitHub still requires a PR review', { number });
           if (!reportedReviewWait) onReviewWait?.();
           reportedReviewWait = true;
+        } else if (deferPending) {
+          throw failure('github-ci-pending', 'GitHub checks are still pending', { pending, until: new Date(deadline).toISOString() });
         }
         await delay(Math.min(pollMs, Math.max(0, deadline - Date.now())), undefined, { signal });
       } while (Date.now() < deadline);
