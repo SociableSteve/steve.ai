@@ -103,6 +103,7 @@ An API policy or unclassified rejection always requires review and is never a re
   const { list, read, save } = store;
   const idleStatuses = new Set(['clarification', 'awaiting-review', 'awaiting-checks', 'blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled']);
   const terminalStatuses = new Set(['blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled']);
+  const completedStatuses = new Set(['delivered', 'satisfied', 'answered']);
   const listVisible = (archived = false) => list().filter(mission => archived ? mission.archived === true : mission.archived !== true);
   // Explicit projection keeps future mission fields from accidentally exposing execution payloads.
   const summaryFields = [
@@ -145,6 +146,7 @@ An API policy or unclassified rejection always requires review and is never a re
     if (status === 'delivered' || status === 'satisfied') mission.outcome = missionOutcome(mission);
     if (['delivered', 'satisfied', 'answered', 'cancelled'].includes(status)) delete mission.pendingOperatorRequest;
     record(mission, role, message, evidence);
+    if (completedStatuses.has(status)) archive(mission.id);
   }
 
   for (const mission of store.active(idleStatuses)) {

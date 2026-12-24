@@ -772,7 +772,7 @@ test('a repository question returns the Product Owner answer without a delivery 
   const id = await submit(url, 'What does this repo do?');
   const mission = await waitFor(factory, id, ['answered', 'blocked']);
   assert.equal(mission.status, 'answered', JSON.stringify(mission.events));
-  const [visible] = await (await fetch(`${url}/api/missions`)).json();
+  const [visible] = await (await fetch(`${url}/api/missions?archived=true`)).json();
   assert.equal(visible.answer, 'The repository contains answer.txt with the value 42.');
   assert.deepEqual(calls, ['Product Owner', 'Product Owner']);
   assert.deepEqual(mission.events.at(-1).evidence, { repository: 'owner/test', commit: initial });
@@ -2022,6 +2022,26 @@ test('active target reconciliation integrates the newest tip and obtains fresh Q
   assert.equal(mission.assurance.candidate, mission.candidate);
 });
 
+test('completed answered missions archive automatically and remain accessible in archived views', async t => {
+  const f = await fixture(t);
+  const id = f.factory.submit('What does this repo do?');
+  const completed = await waitFor(f.factory, id, ['answered']);
+  assert.equal(completed.archived, true);
+  assert.equal(f.factory.listVisible().some(mission => mission.id === id), false);
+  assert.equal(f.factory.listVisible(true).some(mission => mission.id === id), true);
+  const restored = f.factory.detail(id);
+  assert.equal(restored.archived, true);
+  f.factory.archive(id); // existing archive operation remains idempotent
+});
+
+test('active missions are not automatically archived', async t => {
+  const f = await fixture(t, { slowBriefing: true });
+  const id = f.factory.submit('Complete a delivery mission.');
+  const active = await waitFor(f.factory, id, ['briefing']);
+  assert.notEqual(active.archived, true);
+  assert.equal(f.factory.listVisible().some(mission => mission.id === id), true);
+});
+
 test('archive is limited to terminal missions and preserves the complete mission record', async (t) => {
   const f = await fixture(t);
   const id = f.factory.submit('What does this repo do?');
@@ -2030,11 +2050,13 @@ test('archive is limited to terminal missions and preserves the complete mission
   assert.match((await archiveResponse.json()).error, /Only terminal missions/);
   const completed = await waitFor(f.factory, id, ['answered']);
   const before = structuredClone(completed);
+  assert.equal(before.archived, true);
   assert.throws(() => f.factory.archive('missing'), /Only terminal missions/);
-  assert.equal(f.factory.listVisible().some(mission => mission.id === id), true);
+  assert.equal(f.factory.listVisible().some(mission => mission.id === id), false);
+  assert.equal(f.factory.listVisible(true).some(mission => mission.id === id), true);
   f.factory.archive(id);
   const archived = f.factory.list().find(mission => mission.id === id);
-  assert.deepEqual(Object.fromEntries(Object.entries(archived).filter(([key]) => key !== 'archived')), before);
+  assert.deepEqual(archived, before);
   assert.equal(f.factory.listVisible().some(mission => mission.id === id), false);
   assert.equal(f.factory.listVisible(true).some(mission => mission.id === id), true);
   const restarted = await f.restart();
@@ -2096,7 +2118,7 @@ test('mission listing exposes compact summaries and scoped detail API retains ev
   const { factory, url } = await fixture(t, { unchanged: true });
   const id = factory.submit('Please set the answer.');
   await waitFor(factory, id, ['satisfied']);
-  const summaryResponse = await fetch(`${url}/api/missions`);
+  const summaryResponse = await fetch(`${url}/api/missions?archived=true`);
   assert.equal(summaryResponse.status, 200);
   const summaries = await summaryResponse.json();
   assert.ok(summaries.some(item => item.id === id && item.status));
