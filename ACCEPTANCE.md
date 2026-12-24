@@ -34,6 +34,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Configured concurrency limit | Additional missions wait in order without consuming run time or model calls. Accepted work survives a restart, and a queued mission can be cancelled before implementation. |
 | Conversation independence | Independent histories can progress concurrently. A conversation can commission multiple linked missions, and the PO can inspect their pull requests without starting another mission. |
 | Find a conversation | Search filters the conversation list by title, repository or branch while the open transcript remains available. Clearing the search restores all conversations. |
+| Long execution history | Mission Control renders recent events first. Older events can be revealed in batches, search covers the full history, and the complete log remains downloadable. |
 | Workspace data read failure | A failed conversation or mission list request reports a temporary error. The factory continues serving other requests and the list can recover on refresh. |
 | Conversation drafts | Unsent messages survive switching conversations and reloading the same browser tab. A failed send keeps the draft and leaves its error visible during background refresh. A successful send clears the submitted text. |
 | Stop a Product Owner reply | An operator can stop a reply in progress. The conversation retains the original message and allows an explicit retry. Restart does not replay a stopped reply. |
