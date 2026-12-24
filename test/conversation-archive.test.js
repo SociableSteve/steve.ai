@@ -48,3 +48,32 @@ test('archive round-trip persists archived listing state and retains conversatio
     reopened.close();
   }
 });
+
+test('later writes to a working conversation preserve archived state and transcript', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-working-archive-'));
+  const store = missionStore(data);
+  let release;
+  let started;
+  const running = new Promise(resolve => { started = resolve; });
+  const service = conversations({ store, repository: 'example/workspace', base: 'main', maxRunMs: 1000,
+    listMissions: () => [], canResumeMission: () => false,
+    commission: conversation => store.saveConversation(conversation),
+    agent: async (_role, _prompt, _input, options) => {
+      started();
+      await new Promise(resolve => { release = resolve; });
+      options.validate({ action: 'commission', text: 'ok', brief: { objective: 'Objective here', requirements: ['Requirement'], acceptance: ['Accepted'], constraints: [], assumptions: [] } });
+      return { action: 'commission', text: 'Reply after archive.', brief: { objective: 'Objective here', requirements: ['Requirement'], acceptance: ['Accepted'], constraints: [], assumptions: [] } };
+    } });
+  t.after(async () => { release?.(); await service.close(); store.close(); await rm(data, { recursive: true, force: true }); });
+
+  const thread = service.create();
+  service.submit(thread.id, 'Question');
+  await running;
+  service.archive(thread.id, true);
+  release();
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  assert.deepEqual(service.list().map(({ id }) => id), []);
+  assert.deepEqual(service.list(true).map(({ id }) => id), [thread.id]);
+  assert.deepEqual(service.get(thread.id).messages.map(({ text }) => text), ['Question', 'Reply after archive.']);
+});
