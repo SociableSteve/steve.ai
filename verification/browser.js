@@ -236,6 +236,47 @@ test('run log search and role filters retain the complete downloadable history',
   assert.equal(await history.locator('li').count(), 4);
 });
 
+test('long run logs render a recent window and search or download the full history', async t => {
+  const id = 'large-run';
+  const events = Array.from({ length: 204 }, (_, index) => ({ at: '2026-12-23T20:00:00Z',
+    role: index < 10 ? 'QA' : 'Engineering', message: `Turn ${index}`,
+    evidence: { output: index === 0 ? 'hidden earlier evidence' : 'expected output' } }));
+  const mission = { id, status: 'delivered', brief: { objective: 'Exercise a long run log' }, events };
+  const server = web({
+    listSummaries: () => [{ ...mission, events: undefined, eventCount: events.length }],
+    history: (_id, after) => ({ ...mission, after, events: events.slice(after) }),
+    detail: () => mission
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
+  await page.getByText('Mission details and execution history', { exact: true }).click();
+  await page.getByText(/^View full run log/).click();
+  const history = page.locator('.execution-history');
+  const entries = history.getByRole('listitem');
+  await page.getByText('Showing 100 of 204 events', { exact: true }).waitFor();
+  assert.equal(await entries.count(), 100);
+  assert.match(await entries.first().innerText(), /Turn 203/);
+  assert.equal(await history.locator('pre').count(), 0);
+  const older = page.getByRole('button', { name: 'Show older events' });
+  await older.click();
+  assert.equal(await entries.count(), 200);
+  await older.click();
+  assert.equal(await entries.count(), 204);
+  assert.equal(await older.isVisible(), false);
+  await page.getByLabel('Search log').fill('hidden earlier evidence');
+  assert.equal(await entries.count(), 1);
+  assert.match(await entries.first().innerText(), /QA · Turn 0/);
+  await entries.first().getByText('Evidence', { exact: true }).click();
+  await entries.first().getByText(/hidden earlier evidence/).waitFor();
+  const link = page.getByRole('link', { name: 'Download full run log' });
+  const download = await page.request.get(new URL(await link.getAttribute('href'), page.url()).href);
+  assert.deepEqual((await download.json()).events, events);
+});
+
 test('mission filters narrow the list and direct links reveal a filtered mission', async t => {
   const missions = [
     { id: 'building', status: 'implementation', brief: { objective: 'Build the report' } },
