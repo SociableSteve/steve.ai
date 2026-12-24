@@ -73,7 +73,7 @@ export function missionStore(data, prices = modelPrices()) {
   const lastProviderEvent = db.prepare(`
     SELECT json_extract(body, '$.message') AS message FROM conversation_event
     WHERE conversation_id = ? AND json_extract(body, '$.replyAttemptId') = ?
-      AND json_extract(body, '$.message') IN ('Model request started', 'Model response')
+      AND json_extract(body, '$.message') IN ('Model request started', 'Model request rejected', 'Model response')
     ORDER BY sequence DESC LIMIT 1
   `);
   const allConversations = db.prepare(`

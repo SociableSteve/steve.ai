@@ -89,7 +89,8 @@ export function web(factory, { conversationLogToken, exportDrainMs = 5000, expor
       return json(415, { error: 'Expected a same-origin request' });
     }
     if (url.pathname === '/api/conversations') {
-      if (request.method === 'GET') return json(200, factory.conversation?.list() ?? []);
+      if (request.method === 'GET') return json(200, (factory.conversation?.list() ?? []).map(thread =>
+        ({ ...thread, logAvailable: Boolean(exportAuthorization) })));
       if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
       try {
         const { id } = await readJson(request);

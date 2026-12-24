@@ -338,11 +338,15 @@ test('an authenticated browser can download the full conversation evidence', asy
     id: 'export', status: 'ready', title: 'Report investigation',
     messages: [{ role: 'Human', text: 'Check the report.' }]
   };
+  let detailUnavailable = false;
   const event = { role: 'Product Owner', message: 'Shell command', evidence: { output: 'Report evidence' } };
   const server = web({
     conversation: {
       list: () => [thread],
-      get: (_id, after) => ({ ...thread, messages: thread.messages.slice(after) }),
+      get(_id, after) {
+        if (detailUnavailable) throw Object.assign(new Error('The previous outcome is unavailable'), { status: 503 });
+        return { ...thread, messages: thread.messages.slice(after) };
+      },
       log: () => ({ thread, events: [event] })
     }
   }, { conversationLogToken: token }).listen(0, '127.0.0.1');
@@ -360,6 +364,14 @@ test('an authenticated browser can download the full conversation evidence', asy
   const content = JSON.parse(await readFile(await download.path(), 'utf8'));
   assert.deepEqual(content.events, [event]);
   assert.deepEqual(content.messages, thread.messages);
+  detailUnavailable = true;
+  await page.reload();
+  await page.getByText('The previous outcome is unavailable', { exact: true }).waitFor();
+  const [fallback] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('link', { name: 'Download conversation log', exact: true }).click()
+  ]);
+  assert.deepEqual(JSON.parse(await readFile(await fallback.path(), 'utf8')), content);
 });
 
 test('conversation search narrows the list without changing the open transcript', async t => {

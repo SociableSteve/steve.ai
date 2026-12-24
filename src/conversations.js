@@ -116,7 +116,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   const pending = new Map();
   const unsaved = new Map();
   const uncertainReplies = new Map(store.unresolvedReplies?.());
-  const savedJournals = new Set(uncertainReplies.keys());
+  const savedJournals = new Map([...uncertainReplies].map(([id, outcome]) => [id, outcome?.event?.replyAttemptId]));
   const reconcileAfter = new Map();
   const interrupted = [];
   let closed = false;
@@ -454,7 +454,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
 
   function reportPersistenceFailure(conversation, error) {
     const failure = conversation.error?.failure;
-    conversation.status = reviewRequired(failure) ? 'blocked' :
+    conversation.status = conversation.status === 'blocked' || reviewRequired(failure) ? 'blocked' :
       conversation.deferredReplyEvent?.message === 'Product Owner reply interrupted' ? 'interrupted' : 'failed';
     conversation.updatedAt = new Date().toISOString();
     conversation.error = { message: 'The factory could not save the Product Owner reply.', failure };
@@ -465,10 +465,11 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
   }
 
   function journalReplyOutcome(id, outcome) {
-    if (!outcome || savedJournals.has(id) || !store.saveUnresolvedReply) return;
+    const attemptId = outcome?.event?.replyAttemptId;
+    if (!attemptId || savedJournals.get(id) === attemptId || !store.saveUnresolvedReply) return;
     try {
       store.saveUnresolvedReply(id, outcome);
-      savedJournals.add(id);
+      savedJournals.set(id, attemptId);
     } catch (error) {
       console.error(`Could not retain conversation outcome ${id}: ${error.message}`);
     }

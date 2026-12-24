@@ -189,15 +189,19 @@
       ['failed', 'interrupted'].includes(thread?.status));
   }
 
+  function renderLogLink(thread = threads.find(item => item.id === selectedId)) {
+    log.hidden = !thread?.logAvailable;
+    if (!log.hidden) log.href = `/api/conversations/${encodeURIComponent(thread.id)}/log`;
+    else log.removeAttribute('href');
+  }
+
   function renderConversation(thread) {
     selected = thread;
     title.textContent = thread?.title ?? (selectedId ? 'Loading conversation…' : 'Product Owner');
     renameButton.hidden = !thread || !renameForm.hidden;
     target.hidden = !thread?.target?.repository;
     target.textContent = thread?.target ? `${thread.target.repository} · ${thread.target.base}` : '';
-    log.hidden = !thread?.logAvailable;
-    if (thread) log.href = `/api/conversations/${encodeURIComponent(thread.id)}/log`;
-    else log.removeAttribute('href');
+    renderLogLink(thread ?? undefined);
     status.textContent = thread?.status === 'working' ?
       (thread.cancelRequested ? 'Stopping the reply…' : 'Product Owner is working…') : '';
     empty.hidden = Boolean(thread?.messages.length);
@@ -285,13 +289,19 @@
     const messages = selected?.id === id ? selected.messages : [];
     const offset = messages.length;
     try {
-      const [summaries, thread] = await Promise.all([
+      const [summaries, detail] = await Promise.allSettled([
         api('/api/conversations'), id ? api(`/api/conversations/${encodeURIComponent(id)}${offset ? '?after=' + offset : ''}`) : null
       ]);
       if (version !== loadVersion || conversationWorkspace.hidden) return;
-      if (offset && thread?.after !== offset) throw new Error('Could not update conversation history');
-      threads = summaries;
+      if (summaries.status === 'rejected') throw summaries.reason;
+      threads = summaries.value;
       renderList();
+      if (detail.status === 'rejected') {
+        renderLogLink();
+        throw detail.reason;
+      }
+      const thread = detail.value;
+      if (offset && thread?.after !== offset) throw new Error('Could not update conversation history');
       const history = thread?.messages?.length ? [...messages, ...thread.messages] : messages;
       renderConversation(offset ? { ...thread, messages: history } : thread);
     } catch (error) {
