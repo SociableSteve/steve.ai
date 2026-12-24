@@ -84,10 +84,17 @@ test('Engineering and QA independently exercise a browser on isolated loopback',
 test('conversation citations and failed checks render as safe, usable links', async t => {
   const github = 'https://github.com/example/repo/actions/runs/123/job/456';
   const source = 'https://github.com/example/repo/blob/main/src/foo(bar).js';
+  const review = 'https://github.com/example/repo/pull/9#discussion_r42';
+  const bracketed = 'https://github.com/example/repo/blob/main/src/[id]';
+  const apostrophe = "https://github.com/example/repo/blob/main/it's.js";
+  const prLink = 'https://github.com/example/repo/pull/9';
   const thread = {
     id: 'thread', status: 'ready', title: 'CI investigation', messages: [
       { role: 'Human', text: '[A human message](https://example.com)' },
-      { role: 'Product Owner', text: `See [failed check](${github}) and \`report-ci\`. [Source](${source}). [Unsafe](javascript:alert) <img src=x>` }
+      { role: 'Product Owner', text: `See [failed check](${github}) and \`report-ci\`. [Source](${source}).
+Read the earlier review (${review}), compare ${source}.
+See “${bracketed}”, 'http://[::1]', (https://example.com),[Another source](https://example.org).
+${prLink},[Merged PR](https://example.org/pull/9). ${prLink},[Related](#details) and '${apostrophe}'. [Unsafe](javascript:alert) <img src=x>` }
     ]
   };
   const mission = {
@@ -118,8 +125,20 @@ test('conversation citations and failed checks render as safe, usable links', as
   assert.equal(await citation.getAttribute('href'), github);
   assert.equal(await citation.getAttribute('rel'), 'noopener noreferrer');
   assert.equal(await page.locator('#transcript code').innerText(), 'report-ci');
-  assert.equal(await page.getByRole('link', { name: 'Source' }).getAttribute('href'), source);
-  assert.equal(await page.locator('#transcript a').count(), 2);
+  assert.equal(await page.getByRole('link', { name: 'Source', exact: true }).getAttribute('href'), source);
+  assert.equal(await page.getByRole('link', { name: review, exact: true }).getAttribute('href'), review);
+  assert.equal(await page.getByRole('link', { name: source, exact: true }).getAttribute('href'), source);
+  assert.equal(await page.getByRole('link', { name: bracketed, exact: true }).getAttribute('href'), bracketed);
+  assert.equal(await page.getByRole('link', { name: 'http://[::1]', exact: true }).getAttribute('href'), 'http://[::1]/');
+  assert.equal(await page.getByRole('link', { name: 'https://example.com', exact: true }).getAttribute('href'), 'https://example.com/');
+  assert.equal(await page.getByRole('link', { name: 'Another source', exact: true }).getAttribute('href'), 'https://example.org/');
+  assert.deepEqual(await page.getByRole('link', { name: prLink, exact: true }).evaluateAll(links => links.map(link => link.href)),
+    [prLink, prLink]);
+  assert.equal(await page.getByRole('link', { name: apostrophe, exact: true }).getAttribute('href'), apostrophe);
+  assert.equal(await page.getByRole('link', { name: 'Related', exact: true }).count(), 0);
+  assert.equal(await page.getByRole('link', { name: 'Merged PR', exact: true }).getAttribute('href'), 'https://example.org/pull/9');
+  assert.match(await page.locator('#transcript').innerText(), /discussion_r42\), compare/);
+  assert.equal(await page.locator('#transcript a').count(), 12);
   assert.equal(await page.locator('#transcript img').count(), 0);
   await page.getByRole('link', { name: 'Missions', exact: true }).click();
   const checks = page.getByRole('list', { name: 'Failed GitHub checks' });
