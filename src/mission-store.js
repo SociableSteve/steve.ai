@@ -300,23 +300,29 @@ export function missionStore(data, prices = modelPrices()) {
         const staged = names.filter(name => stagedOutcomeName.test(name));
         if (!staged.length) return [id, readOutcome(canonical)];
         stagedOutcomeFiles.set(id, staged);
-        const records = names.map(name => ({ name, outcome: readOutcome(join(location, name)) }));
-        let active, settled, remaining;
+        let conversation;
+        let unresolved;
         try {
           const row = getConversation.get(id);
-          const conversation = row && parse(row);
-          active = conversation?.activeReplyAttemptId;
-          settled = conversation?.status === 'ready' && !active;
-          const deferred = conversation?.deferredReplyEvent?.eventId;
-          remaining = records.filter(({ outcome }) => !outcome.event.eventId ||
-            outcome.event.eventId !== deferred && !hasConversationEvent.get(id, outcome.event.eventId));
+          conversation = row && parse(row);
         } catch { return [id, { stageValidationPending: true }]; }
-        if (settled || !remaining.length) {
+        const active = conversation?.activeReplyAttemptId;
+        if (conversation?.status === 'ready' && !active) {
           removeUnresolvedReply(id);
           return;
         }
-        const matching = remaining.filter(({ outcome }) => outcome.event.replyAttemptId === active).map(({ outcome }) => outcome);
-        if (!matching.length || remaining.some(({ name, outcome }) => stagedOutcomeName.test(name) && outcome.event.replyAttemptId !== active) ||
+        const records = names.map(name => ({ name, outcome: readOutcome(join(location, name)) }));
+        const deferred = conversation?.deferredReplyEvent?.eventId;
+        try {
+          unresolved = records.filter(({ outcome }) => !outcome.event.eventId ||
+            outcome.event.eventId !== deferred && !hasConversationEvent.get(id, outcome.event.eventId));
+        } catch { return [id, { stageValidationPending: true }]; }
+        if (!unresolved.length) {
+          removeUnresolvedReply(id);
+          return;
+        }
+        const matching = unresolved.filter(({ outcome }) => outcome.event.replyAttemptId === active).map(({ outcome }) => outcome);
+        if (!matching.length || unresolved.some(({ name, outcome }) => stagedOutcomeName.test(name) && outcome.event.replyAttemptId !== active) ||
             new Set(matching.map(outcome => JSON.stringify(outcome))).size !== 1) {
           throw new Error('Staged conversation outcome does not identify a single active reply');
         }

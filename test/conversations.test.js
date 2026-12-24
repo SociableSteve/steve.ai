@@ -818,8 +818,8 @@ test('startup reconciles a complete staged outcome and keeps an incomplete journ
   } }), { mode: 0o600 });
   const settledMessages = [...messages, { id: 'reply', role: 'Product Owner', text: 'The report is ready.' }];
   store.saveConversation({ id: settled, status: 'ready', messages: settledMessages });
-  await writeFile(stage(settled), await readFile(stage(id)), { mode: 0o600 });
   const partial = '{"status":"failed"';
+  await writeFile(stage(settled), partial, { mode: 0o600 });
   await writeFile(stage(ambiguous), partial, { mode: 0o600 });
   const owner = conversations({ store, repository: 'example/workspace', base: 'main', recoverOnStartup: true,
     listMissions: () => [], agent() { assert.fail('An unresolved journal must never replay the provider'); } });
