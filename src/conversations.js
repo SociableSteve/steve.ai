@@ -220,24 +220,8 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   for (const id of uncertainReplies.keys()) resolveReplyCommit(id);
   for (const conversation of store.pendingConversations()) {
     if (uncertainReplies.has(conversation.id)) continue;
-    if (conversation.status === providerWait &&
-        (conversation.cancelRequested || !recoverOnStartup || !matchesTarget(conversation))) {
-      const stopped = conversation.cancelRequested === true;
-      conversation.status = 'interrupted';
-      conversation.error = { message: stopped ? stoppedReply : 'The factory restarted while the reply waited for the provider.' };
-      delete conversation.providerRetryAt;
-      delete conversation.cancelRequested;
-      if (stopped) delete conversation.providerRetryBudget;
-      if (!conversation.deferredReplyEvent) {
-        try { store.saveConversation(conversation); }
-        catch (error) { reportPersistenceFailure(conversation, error); }
-      }
-    }
+    if (recoverSavedProviderWait(conversation)) continue;
     if (conversation.deferredReplyEvent && !saveReplyEvent(conversation, conversation.deferredReplyEvent)) continue;
-    if (conversation.status === providerWait && recoverOnStartup && matchesTarget(conversation)) {
-      scheduleProviderRetry(conversation);
-      continue;
-    }
     if (conversation.status === 'working' || conversation.providerEvidencePending) recoverInterrupted(conversation);
   }
   initializing = false;
@@ -602,6 +586,25 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     return start(conversation);
   }
 
+  function recoverSavedProviderWait(conversation) {
+    if (conversation.status !== providerWait) return false;
+    if (conversation.cancelRequested || !recoverOnStartup || !matchesTarget(conversation)) {
+      const stopped = conversation.cancelRequested === true;
+      conversation.status = 'interrupted';
+      conversation.error = { message: stopped ? stoppedReply : 'The factory restarted while the reply waited for the provider.' };
+      delete conversation.providerRetryAt;
+      delete conversation.cancelRequested;
+      if (stopped) delete conversation.providerRetryBudget;
+      if (!conversation.deferredReplyEvent) {
+        try { store.saveConversation(conversation); }
+        catch (error) { reportPersistenceFailure(conversation, error); }
+      }
+    }
+    if (conversation.deferredReplyEvent && !saveReplyEvent(conversation, conversation.deferredReplyEvent)) return true;
+    if (conversation.status === providerWait) scheduleProviderRetry(conversation);
+    return true;
+  }
+
   function scheduleProviderRetry(conversation) {
     const id = conversation.id;
     clearTimeout(cooldowns.get(id));
@@ -766,6 +769,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
 
   function finishReconciledReply(saved) {
     if (!saved || initializing || closed || pending.has(saved.id)) return;
+    if (recoverSavedProviderWait(saved)) return;
     if (saved.deferredReplyEvent && !saveReplyEvent(saved, saved.deferredReplyEvent)) return;
     if (saved.safeReplyRecovery) finishDelayedRecovery(saved);
     else if (saved.status === 'working' || saved.providerEvidencePending) recoverInterrupted(saved);

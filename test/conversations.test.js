@@ -2314,6 +2314,48 @@ test('a Product Owner cooldown resumes after its deferred evidence becomes durab
     event.message === 'Product Owner reply waiting for the provider rate limit').length, 1);
 });
 
+test('startup resumes a parked reply after an older outcome journal is reconciled', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-parked-journal-'));
+  const store = missionStore(data);
+  const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  store.saveConversation({
+    id, status: 'waiting-provider', providerRetryAt: new Date(Date.now() + 100).toISOString(),
+    providerRetryBudget: { calls: 1, remainingMs: 1000, cooldowns: 1 },
+    messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }]
+  });
+  store.saveUnresolvedReply(id, { status: 'failed', event: {
+    at: new Date().toISOString(), eventId: 'older-event', replyAttemptId: 'older-attempt', role: 'Runtime',
+    message: 'Product Owner reply failed', evidence: { message: 'Older reply failed' }
+  } });
+  let storageAvailable = false;
+  let calls = 0;
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', recoverOnStartup: true, listMissions: () => [], canResumeMission: () => false,
+    store: {
+      ...store,
+      readConversation(threadId, options) {
+        if (!storageAvailable) throw new Error('Conversation storage is unavailable');
+        return store.readConversation(threadId, options);
+      }
+    },
+    async agent() { calls++; return { action: 'reply', text: 'The report is ready.' }; }
+  });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  assert.equal(calls, 0);
+  storageAvailable = true;
+  t.mock.timers.tick(5001);
+  t.mock.timers.tick(1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.equal(owner.get(id).status, 'ready');
+  assert.deepEqual(store.unresolvedReplies(), []);
+});
+
 test('startup-disabled recovery retains a deferred cooldown without scheduling the provider', async t => {
   t.mock.method(console, 'error', () => {});
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
