@@ -1101,13 +1101,25 @@
       if (!isCurrent()) return;
       incomplete ||= !other;
       if (containsLink(other)) {
-        // A later archive read can already contain a mission returned by a stale active read.
-        const finalArchive = archived && (missionListRequests.has(true)
-          ? await missionListRequests.get(true) : missionListReads.get(true)?.result);
-        if (!isCurrent()) return;
-        if (containsLink(finalArchive || undefined)) renderMissionList(finalArchive, true);
-        else renderMissionList(other, !archived);
-        incomplete = false;
+        if (archived) {
+          // A mission can move while the active response is in flight.
+          let confirmedArchive = await (missionListRequests.get(true) ?? missionListReads.get(true)?.result);
+          if (!isCurrent()) return;
+          if (confirmedArchive && !containsLink(confirmedArchive)) confirmedArchive = await readMissionList(true);
+          if (!isCurrent()) return;
+          if (containsLink(confirmedArchive)) {
+            renderMissionList(confirmedArchive, true);
+            incomplete = false;
+          } else {
+            const confirmedActive = confirmedArchive ? missionListReads.get(false)?.result : await readMissionList(false);
+            if (!isCurrent()) return;
+            incomplete = !containsLink(confirmedActive);
+            if (!incomplete) renderMissionList(confirmedActive, false);
+          }
+        } else {
+          renderMissionList(other, true);
+          incomplete = false;
+        }
       } else if (first && other && archived) {
         // The mission may have moved from active to archived between reads.
         const refreshed = await readMissionList(true);

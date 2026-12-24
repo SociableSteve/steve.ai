@@ -482,6 +482,31 @@ test('an older archive response cannot replace a newer visible mission list', as
   } finally { released.resolve(); }
 });
 
+test('a stale active response cannot reopen a mission just moved to the archive', async t => {
+  const previous = { id: 'previous', status: 'delivered', archived: true, brief: { objective: 'Older delivery' } };
+  const moving = { id: 'moving', status: 'delivered', brief: { objective: 'Moving delivery' } };
+  const server = web({
+    listSummaries: archive => archive ? [previous, ...(moving.archived ? [moving] : [])] : moving.archived ? [] : [moving],
+    history: id => ({ id, events: [] })
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
+  await page.getByRole('button', { name: 'View archived missions' }).click();
+  await page.getByRole('heading', { name: 'Older delivery' }).waitFor();
+  await page.route('**/api/missions', async route => {
+    const response = await route.fetch();
+    moving.archived = true;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await page.evaluate(() => { location.hash = '#mission-moving'; });
+  await page.locator('#mission-moving > details[open]').waitFor();
+  assert.equal(await page.getByRole('button', { name: 'View active missions' }).getAttribute('aria-pressed'), 'true');
+});
+
 test('temporary workspace refresh failures keep the transcript, diagnostics and mission cards visible', async t => {
   const thread = {
     id: 'release', title: 'Release thread', status: 'blocked',
