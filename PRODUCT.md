@@ -32,6 +32,8 @@ A running factory is configured for one GitHub repository and base branch. Its P
 
 Conversations keep separate histories and can be renamed. A conversation can commission multiple missions and links to each one it commissions. The mission record is authoritative for delivery status. Recoverable missions can be resumed from Mission Control or by asking the Product Owner in the linked conversation.
 
+New Product Owner replies appear without moving the reader away from earlier messages. The conversation offers a jump to the latest reply when the reader is above it.
+
 The initial release responds to human requests. Autonomous backlog selection and proactive mission commissioning are later capabilities; the architecture should not require a redesign to support them. The PO may already commission follow-up or recovery work necessary to fulfil an authorised request.
 
 ## Success measures

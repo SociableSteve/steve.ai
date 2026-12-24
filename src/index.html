@@ -171,6 +171,7 @@
   .mission-reference .badge { margin-left: auto; }
   .mission-question { flex-basis: 100%; color: var(--muted); }
   .thread-composer { border-top: 1px solid var(--line); padding: .9rem 1.2rem 1rem; }
+  .thread-jump { margin-bottom: .55rem; }
   .thread-composer textarea { min-height: 4.5rem; margin-top: .25rem; }
   .thread-state { color: var(--muted); font-size: .84rem; margin-top: .75rem; }
   .composer-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
@@ -241,6 +242,9 @@
         <div id="conversation-error" class="provider-note" role="status"></div>
       </div>
       <form id="conversation-form" class="thread-composer">
+        <div class="thread-jump" id="new-reply-action" hidden>
+          <button id="jump-to-reply" type="button" aria-controls="transcript">Jump to new reply</button>
+        </div>
         <label for="conversation-input">Message the Product Owner</label>
         <textarea id="conversation-input" rows="2" maxlength="20000" required placeholder="Ask a question or describe an outcome…"></textarea>
         <div class="composer-footer">

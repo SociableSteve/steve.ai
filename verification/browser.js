@@ -786,6 +786,40 @@ test('conversation search narrows the list without changing the open transcript'
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 });
 
+test('a new Product Owner reply preserves the reading position and offers a jump to the latest message', async t => {
+  const thread = { id: 'long-thread', title: 'Long conversation', status: 'ready', messages: Array.from({ length: 32 }, (_, i) => ({
+    role: i % 2 ? 'Product Owner' : 'Human', text: `Conversation message ${i}`
+  })) };
+  const server = web({ conversation: {
+    list: () => [thread], get: (_id, after) => ({ ...thread, messages: thread.messages.slice(after) })
+  } }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 590, height: 750 } });
+  await page.goto(`http://127.0.0.1:${server.address().port}/#conversation/long-thread`);
+  await page.getByText('Conversation message 31', { exact: true }).waitFor();
+  const content = page.locator('#thread-content');
+  assert.ok(await content.evaluate(node => node.scrollTop > 0));
+  await content.evaluate(node => { node.scrollTop = 0; });
+  const jump = page.getByRole('button', { name: 'Jump to new reply' });
+  assert.equal(await jump.isVisible(), false);
+
+  thread.messages.push({ role: 'Product Owner', text: 'The new reply arrived' });
+  await jump.waitFor({ timeout: 4000 });
+  assert.equal(await content.evaluate(node => node.scrollTop), 0);
+  await jump.click();
+  await jump.waitFor({ state: 'hidden' });
+  assert.ok(await content.evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight < 5));
+  assert.match(await page.locator(':focus').textContent(), /The new reply arrived/);
+
+  thread.messages.push({ role: 'Product Owner', text: 'A reply while already at the bottom' });
+  await page.getByText('A reply while already at the bottom', { exact: true }).waitFor();
+  assert.equal(await jump.isVisible(), false);
+  assert.ok(await content.evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight < 5));
+});
+
 test('a conversational answer sends the question displayed with the linked mission', async t => {
   const missionId = '694971bc-90e3-4d21-a229-bfb8cf7be42d';
   const questionId = 'ea98f6ae-397e-4a3d-bf3d-15b7a6e84b4d';
