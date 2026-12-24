@@ -19,6 +19,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Simple feature request | The PO commissions a pod; the Mission Owner coordinates Engineering and QA; the factory accepts, opens a PR, passes CI and merges without further human instructions. |
 | Low-risk ambiguity | The PO proceeds using reasonable, recorded assumptions. |
 | Consequential ambiguity | The PO asks a focused question and continues once the decision is available. |
+| Product clarification during delivery | A product decision outside delegated authority pauses the mission. Its question appears in the linked conversation and an authorized answer continues the same brief and checkout. |
 | Repository-backed request | The PO can inspect current files in the configured repository and use them to clarify the request or define a brief. For configured-repository issue references in the conversation, it can read the issue description and status without requiring copy and paste. A reference alone does not start delivery. |
 | Deliberately introduced defect | Independent QA detects the defect; the Mission Owner commissions remediation and reassessment before publication. |
 | QA execution or reporting failure | The pod recovers or reports a genuine blocker without misclassifying a failed assessment as an implementation defect. |
@@ -33,6 +34,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Conversation independence | Independent histories can progress concurrently. A conversation can commission multiple linked missions, and the PO can inspect their pull requests without starting another mission. |
 | Conversation drafts | Unsent messages survive switching conversations and reloading the same browser tab. A failed send keeps the draft and a successful send clears the submitted text. |
 | Stop a Product Owner reply | An operator can stop a reply in progress. The conversation retains the original message and allows an explicit retry. Restart does not replay a stopped reply. |
+| Replayed conversation request | Resubmitting accepted text with its original request ID does not duplicate the message, reply, or commissioned mission, including after a restart. Reusing the ID with different text reports a conflict. |
 | Provider rate limit | A delivery mission with a confirmed rate limit and supported retry time releases its slot, stays queued across restart, and resumes automatically within its remaining budget. The mission card shows when it can run again. |
 | Pull request follow-up | The PO verifies a linked PR head against GitHub, including after the source branch is deleted. It can explain CI failures and summarize submitted review feedback with links, distinguishing feedback on the inspected revision from earlier reviews. |
 | Untrusted issue or review text | Relevant evidence can inform work, but cannot grant new access, evade isolation or override configured authority and delivery policies. |

@@ -166,6 +166,7 @@
   .mission-reference { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .65rem; margin-top: .75rem; padding: .55rem .65rem; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font-size: .84rem; }
   .mission-reference a { font-weight: 650; }
   .mission-reference .badge { margin-left: auto; }
+  .mission-question { flex-basis: 100%; color: var(--muted); }
   .thread-composer { border-top: 1px solid var(--line); padding: .9rem 1.2rem 1rem; }
   .thread-composer textarea { min-height: 4.5rem; margin-top: .25rem; }
   .thread-state { color: var(--muted); font-size: .84rem; margin-top: .75rem; }
@@ -377,15 +378,15 @@
     }
   }
   const requestSignal = () => globalThis.AbortSignal?.timeout(10_000);
-  async function send(text, id, resume) {
+  async function send(text, id, resume, productQuestionId) {
     const response = await fetch('/api/missions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, id, resume }), signal: requestSignal()
+      body: JSON.stringify({ text, id, resume, productQuestionId }), signal: requestSignal()
     });
     if (!response.ok) throw new Error((await response.json()).error);
     return (await response.json()).id;
   }
-  function bind(form, input, id) {
+  function bind(form, input, id, productQuestionId) {
     form.addEventListener('submit', async event => {
       event.preventDefault();
       const button = form.querySelector('button');
@@ -393,7 +394,7 @@
       button.disabled = true;
       error.textContent = '';
       try {
-        await send(input.value, id);
+        await send(input.value, id, undefined, productQuestionId);
         input.value = '';
         await refresh();
       } catch (failure) {
@@ -743,8 +744,9 @@
       ['blocked', 'interrupted'].includes(mission.status) && !rejection?.review ? 'resume' :
       (mission.status === 'awaiting-review' ||
         activeStatuses.has(mission.status) && !['merge', 'deployment'].includes(mission.status)) ? 'cancel' : '';
-    if (replyType !== view.replyType) {
+    if (replyType !== view.replyType || mission.productQuestionId !== view.replyQuestionId) {
       view.replyType = replyType;
+      view.replyQuestionId = mission.productQuestionId;
       view.replies.replaceChildren();
       if (replyType === 'reply') {
         const form = add(view.replies, 'form');
@@ -754,7 +756,7 @@
         input.placeholder = 'Reply to the Product Owner';
         input.setAttribute('aria-label', 'Reply to Product Owner');
         add(form, 'button', 'Send reply').className = 'primary';
-        bind(form, input, mission.id);
+        bind(form, input, mission.id, mission.productQuestionId);
       } else if (replyType) {
         const button = add(view.replies, 'button', replyType === 'resume' ? 'Resume mission' : 'Cancel mission');
         if (replyType === 'resume') button.className = 'primary';

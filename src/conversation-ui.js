@@ -23,7 +23,7 @@
   const input = byId('conversation-input');
   const sendButton = byId('conversation-send');
   const stopButton = byId('stop-conversation-reply');
-  const drafts = new Map();
+  const tabFallback = new Map();
   let selectedId;
   let selected = null;
   let renderedId;
@@ -36,19 +36,35 @@
 
   const conversationHash = id => `#conversation/${encodeURIComponent(id)}`;
   const draftKey = id => `steve.conversation.draft/${encodeURIComponent(id ?? '')}`;
-  function draft(id) {
-    if (drafts.has(id)) return drafts.get(id);
-    try { return sessionStorage.getItem(draftKey(id)) ?? ''; }
+  const attemptKey = id => `steve.conversation.send/${encodeURIComponent(id ?? '')}`;
+  function tabValue(key) {
+    if (tabFallback.has(key)) return tabFallback.get(key);
+    try { return sessionStorage.getItem(key) ?? ''; }
     catch { return ''; }
   }
-  function saveDraft(id, value) {
+  function saveTabValue(key, value) {
     try {
-      if (value) sessionStorage.setItem(draftKey(id), value);
-      else sessionStorage.removeItem(draftKey(id));
-      drafts.delete(id);
+      if (value) sessionStorage.setItem(key, value);
+      else sessionStorage.removeItem(key);
+      tabFallback.delete(key);
     } catch {
-      drafts.set(id, value);
+      tabFallback.set(key, value);
     }
+  }
+  const draft = id => tabValue(draftKey(id));
+  const saveDraft = (id, value) => saveTabValue(draftKey(id), value);
+  function sendAttempt(id, value) {
+    const key = attemptKey(id);
+    let pending;
+    try { pending = JSON.parse(tabValue(key) || 'null'); } catch { /* A corrupt attempt can be replaced. */ }
+    if (pending?.value === value) return pending;
+    const productQuestions = (selected?.missions ?? [])
+      .filter(mission => mission.productQuestionId && missionRefs.has(mission.id)).slice(0, 100)
+      .map(mission => ({ missionId: mission.id, questionId: mission.productQuestionId }));
+    if (!globalThis.crypto?.randomUUID) return { id, productQuestions };
+    const attempt = { value, id: id ?? globalThis.crypto.randomUUID(), requestId: globalThis.crypto.randomUUID(), productQuestions };
+    saveTabValue(key, JSON.stringify(attempt));
+    return attempt;
   }
   async function api(url, payload) {
     const options = { signal: requestSignal() };
@@ -166,17 +182,24 @@
         link.href = `#mission-${encodeURIComponent(message.missionId)}`;
         const badge = add(reference, 'span');
         badge.className = 'badge';
+        const question = add(reference, 'p');
+        question.className = 'mission-question';
+        question.hidden = true;
         if (!missionRefs.has(message.missionId)) missionRefs.set(message.missionId, []);
-        missionRefs.get(message.missionId).push({ link, badge });
+        missionRefs.get(message.missionId).push({ link, badge, question });
       }
       renderedCount++;
     }
     for (const mission of thread?.missions ?? []) {
       const label = mission.status === 'awaiting-review' ? 'Awaiting review' : mission.status;
-      for (const { link, badge } of missionRefs.get(mission.id) ?? []) {
+      const references = missionRefs.get(mission.id) ?? [];
+      for (const { link, badge, question } of references) {
         if (mission.objective && mission.objective !== link.textContent) link.textContent = mission.objective;
         if (label !== badge.textContent) badge.textContent = label;
         badge.dataset.status = mission.status;
+        const visibleQuestion = question === references.at(-1).question ? mission.productQuestion : undefined;
+        question.textContent = visibleQuestion ?? '';
+        question.hidden = !visibleQuestion;
       }
     }
     if (nearBottom) content.scrollTop = content.scrollHeight;
@@ -326,8 +349,11 @@
     renderError('');
     updateControls();
     try {
-      const id = originId ?? (await api('/api/conversations', {})).id;
-      await api(`/api/conversations/${encodeURIComponent(id)}/messages`, { text: value });
+      const attempt = sendAttempt(originId, value);
+      const id = originId ?? (await api('/api/conversations', { id: attempt.id })).id;
+      const { requestId, productQuestions } = attempt;
+      await api(`/api/conversations/${encodeURIComponent(id)}/messages`, { text: value, requestId, productQuestions });
+      saveTabValue(attemptKey(originId), '');
       if (draft(originId) === value) saveDraft(originId, '');
       if (selectedId === originId) {
         if (input.value === value) input.value = '';

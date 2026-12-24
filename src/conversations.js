@@ -4,6 +4,9 @@ import { repositoryGuidanceInstructions } from './repository-guidance.js';
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const stoppedReply = 'The Product Owner reply was stopped.';
+const pendingQuestion = mission => mission.status === 'clarification' && !mission.archived && mission.productQuestion;
+const uuid = value => typeof value === 'string' &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
 
 export function validBrief(brief) {
   return text(brief?.objective) && ['requirements', 'acceptance', 'constraints', 'assumptions']
@@ -29,9 +32,15 @@ If a related mission is already underway, explain its status before commissionin
 If the user explicitly asks to continue, repair, or retry an existing linked mission with canResume=true,
 resume that mission when the requested work fits its existing brief. Status questions alone do not authorize a resume.
 If the request would change the brief, discuss or commission that scope instead. Do not resume a mission for a provider rejection.
+If a linked mission has a productQuestion, show the question when the user asks about its status.
+Send an answer to the pod only when the user's message supplies a direction for that specific question.
+If the user accepts an earlier recommendation, resolve that reference in the direction you send. Ask if it is unclear.
+Use the existing brief and recorded product decisions to interpret the answer. Keep the direction within the existing brief.
 
 Return {action:"reply", text} for a plain-text response or a question.
 Return {action:"resume", text, missionId} when the user authorizes continuing an existing resumable mission.
+Return {action:"answer", text, missionId, direction} when the user answers the linked mission's product question.
+The direction is a concise description of what the user authorized, with any relevant conversational reference resolved.
 Return {action:"commission", text, brief} when the request authorizes delivery. The brief has an objective
 string, nonempty requirements and acceptance arrays of strings, and constraints and assumptions arrays of strings.
 The reply should describe the commission and any material assumptions, without claiming work has been delivered.`;
@@ -42,8 +51,10 @@ function validate(decision, missions, canInspect = false) {
   if (decision?.action === 'reply' && text(decision.text)) return;
   if (decision?.action === 'resume' && text(decision.text) &&
       missions.some(mission => mission.id === decision.missionId && mission.canResume)) return;
+  if (decision?.action === 'answer' && text(decision.text) && text(decision.direction) && decision.direction.length <= 2000 &&
+      missions.some(mission => mission.id === decision.missionId && mission.productQuestion)) return;
   if (decision?.action === 'commission' && text(decision.text) && validBrief(decision.brief)) return;
-  return 'Return a valid reply, complete commission, authorized resume, or repository inspection request if available';
+  return 'Return a valid reply, complete commission, authorized resume, product answer, or repository inspection request if available';
 }
 
 function reviewRequired(failure) {
@@ -92,7 +103,7 @@ function issueNumbers(message, repository) {
 }
 
 export function conversations({ store, agent, repository, base, maxModelCalls, maxRunMs, recoverOnStartup,
-  inspect, lookupIssue, commission, listMissions, canResumeMission, resumeMission }) {
+  inspect, lookupIssue, commission, listMissions, canResumeMission, resumeMission, answerMission }) {
   const target = { repository, base };
   const pending = new Map();
   const interrupted = [];
@@ -115,10 +126,16 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     }
   }
 
-  function create() {
+  function create(id = randomUUID()) {
     const at = new Date().toISOString();
     if (closed) throw new Error('The factory is stopping');
-    const conversation = { id: randomUUID(), title: 'New conversation', createdAt: at, updatedAt: at, status: 'ready', target, messages: [] };
+    if (!uuid(id)) throw new Error('Enter a valid conversation ID');
+    const saved = store.readConversation(id);
+    if (saved) {
+      if (!matchesTarget(saved)) throw new Error('This conversation belongs to a different repository or base branch');
+      return saved;
+    }
+    const conversation = { id, title: 'New conversation', createdAt: at, updatedAt: at, status: 'ready', target, messages: [] };
     store.saveConversation(conversation);
     return conversation;
   }
@@ -127,8 +144,9 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   function get(id, after = 0) {
     const conversation = store.readConversation(id);
     if (!conversation) return;
-    const missions = listMissions(id).map(({ id, status, brief, blocker }) =>
-      ({ id, status, objective: brief?.objective, blocker: blocker?.reason }));
+    const missions = listMissions(id).map(({ id, status, brief, blocker, productQuestion, productQuestionId }) =>
+      ({ id, status, objective: brief?.objective, blocker: blocker?.reason,
+        ...(status === 'clarification' && productQuestion && { productQuestion, productQuestionId }) }));
     return { ...conversation, target: conversation.target ?? target, messages: conversation.messages.slice(after), missions };
   }
 
@@ -151,6 +169,8 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     timer.unref();
     const signal = controller.signal;
     let calls = 0;
+    const source = conversation.messages.at(-1);
+    const displayedQuestions = source.productQuestions ?? [];
     const messages = conversation.messages.slice(-24).map(({ role, text, missionId }) => ({ role, text, missionId }));
     const available = listMissions(conversation.id);
     const request = messages.at(-1).text.toLowerCase();
@@ -159,13 +179,16 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const mentioned = available.filter(mission => mission.brief?.objective?.length >= 8 &&
       request.includes(mission.brief.objective.toLowerCase()));
     const recent = available.slice(0, 6);
-    const linked = [...new Set([...referenced, ...recent, ...mentioned, ...available.filter(canResumeMission), ...available])]
+    const linked = [...new Set([...referenced, ...available.filter(pendingQuestion), ...recent, ...mentioned,
+      ...available.filter(canResumeMission), ...available])]
       .slice(0, 12);
     const missions = linked.map(mission => {
       const { id, status, brief, blocker, outcome, pr } = mission;
       const canResume = canResumeMission(mission);
+      const productQuestion = pendingQuestion(mission);
       return { id, status, objective: brief?.objective, blocker: blocker?.reason, outcome: outcome?.summary,
-        canResume, ...(canResume && { brief }), ...(pr?.number && { pr: { number: pr.number, url: pr.url } }) };
+        canResume, ...((canResume || productQuestion) && { brief }), ...(pr?.number && { pr: { number: pr.number, url: pr.url } }),
+        productQuestion: productQuestion || undefined, productDecisions: mission.productDecisions?.slice(-6) };
     });
     const input = { repository, base, messages, missions };
     let reply;
@@ -227,7 +250,18 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       delete complete.error;
       if (decision.action === 'commission') commission(complete, reply, decision.brief, turnEvents);
       else if (decision.action === 'resume') resumeMission(complete, reply, decision.missionId, turnEvents);
-      else store.saveConversation(complete);
+      else if (decision.action === 'answer') {
+        const question = linked.find(mission => mission.id === decision.missionId);
+        if (displayedQuestions.some(({ missionId, questionId }) =>
+          missionId === question.id && questionId === question.productQuestionId)) {
+          const context = messages.slice(-7, -1).map(({ role, text }) => ({ role, text: text.slice(0, 1200).toWellFormed() }));
+          answerMission(complete, reply, question, { direction: decision.direction.trim(), context }, turnEvents);
+        } else {
+          reply.missionId = question.id;
+          reply.text = 'Please review the current delivery question shown below and confirm your answer.';
+          store.saveConversation(complete);
+        }
+      } else store.saveConversation(complete);
     } catch (error) {
       const observed = turnEvents.findLast(event => event.evidence?.kind === error.failure?.kind &&
         event.evidence?.requestId === error.failure?.requestId);
@@ -252,20 +286,35 @@ Inspect relevant files before you respond, and cite their paths and relevant che
     }
   }
 
-  function submit(id, request) {
+  function submit(id, request, requestId = randomUUID(), productQuestions) {
     if (!text(request) || request.length > 20_000) throw new Error('Enter a message of up to 20,000 characters');
+    if (!uuid(requestId)) {
+      throw new Error('Enter a valid message request ID');
+    }
+    if (productQuestions !== undefined && (!Array.isArray(productQuestions) || productQuestions.length > 100 ||
+        productQuestions.some(item => !uuid(item?.missionId) || !uuid(item?.questionId)))) {
+      throw new Error('Enter valid displayed product question IDs');
+    }
     const conversation = store.readConversation(id);
     if (!conversation) throw new Error('Conversation not found');
     if (!matchesTarget(conversation)) throw new Error('This conversation belongs to a different repository or base branch');
+    const content = request.trim();
+    const accepted = conversation.messages.find(message => message.id === requestId);
+    if (accepted) {
+      if (accepted.role !== 'Human' || accepted.text !== content) {
+        throw Object.assign(new Error('This message request ID has already been accepted with different content'), { status: 409 });
+      }
+      return conversation.id;
+    }
     if (pending.has(id)) throw new Error('The Product Owner is still replying in this conversation');
     if (conversation.status === 'blocked') throw new Error('The provider rejection in this conversation requires review');
-    const content = request.trim();
     if (!conversation.messages.length && !conversation.customTitle) {
       const title = content.split(/[\r\n]/, 1)[0];
       conversation.title = title.length > 64 ? title.slice(0, 63).toWellFormed().trimEnd() + '…' : title;
     }
     const at = new Date().toISOString();
-    conversation.messages.push({ id: randomUUID(), role: 'Human', text: content, at });
+    conversation.messages.push({ id: requestId, role: 'Human', text: content, at,
+      ...(productQuestions?.length && { productQuestions }) });
     delete conversation.recoveredOnStartup;
     return start(conversation);
   }

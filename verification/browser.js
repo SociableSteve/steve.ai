@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createAgents } from '../src/agents.js';
+import { createFactory } from '../src/factory.js';
 import { web } from '../src/server.js';
 
 process.env.PLAYWRIGHT_BROWSERS_PATH ??= '0';
@@ -286,6 +287,41 @@ test('a long reply can be stopped from the conversation composer', async t => {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 });
 
+test('a conversational answer sends the question displayed with the linked mission', async t => {
+  const missionId = '694971bc-90e3-4d21-a229-bfb8cf7be42d';
+  const questionId = 'ea98f6ae-397e-4a3d-bf3d-15b7a6e84b4d';
+  const question = 'Should the report keep the current filter?';
+  const thread = {
+    id: 'delivery-question', status: 'ready', title: 'Report delivery',
+    messages: [{ role: 'Product Owner', text: 'I commissioned the report updates.', missionId }],
+    missions: [{ id: missionId, status: 'clarification', objective: 'Update the report', productQuestion: question, productQuestionId: questionId }]
+  };
+  const submitted = Promise.withResolvers();
+  const server = web({
+    conversation: {
+      list: () => [thread],
+      get: (_id, after) => ({ ...thread, messages: thread.messages.slice(after) }),
+      submit(id, text, _requestId, productQuestions) {
+        submitted.resolve({ id, text, productQuestions });
+        return id;
+      }
+    }
+  }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}/#conversation/${thread.id}`);
+  await page.getByText(question, { exact: true }).waitFor();
+  const input = page.getByRole('textbox', { name: 'Message the Product Owner' });
+  await input.fill('Yes.');
+  await input.press('Control+Enter');
+  assert.deepEqual(await submitted.promise, {
+    id: thread.id, text: 'Yes.', productQuestions: [{ missionId, questionId }]
+  });
+});
+
 test('each conversation retains its draft across reloads and clears it only after a successful send', async t => {
   const threads = ['Operations', 'Release'].map(title => ({
     id: title.toLowerCase(), title, status: 'ready', messages: []
@@ -374,6 +410,48 @@ test('each conversation retains its draft across reloads and clears it only afte
     assert.equal(await input.inputValue(), newer);
   }
   await page.getByRole('button', { name: 'New conversation' }).click();
+  assert.equal(await input.inputValue(), '');
+});
+
+test('a lost first-send response can be retried after reload without duplicating the conversation or reply', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-browser-replay-'));
+  let replies = 0;
+  const factory = createFactory({
+    data, repository: 'example/workspace', base: 'main', remote: {},
+    async agent() {
+      replies++;
+      return { action: 'reply', text: 'The report is ready.' };
+    }
+  });
+  const server = web(factory).listen(0, '127.0.0.1');
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    await factory.close();
+    await rm(data, { recursive: true, force: true });
+  });
+  await once(server, 'listening');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const sent = 'What is the report status?';
+  await page.goto(`http://127.0.0.1:${server.address().port}/#conversations`);
+  await page.route('**/api/conversations/*/messages', async route => {
+    const response = await route.fetch();
+    assert.equal(response.status(), 202);
+    await route.abort();
+  }, { times: 1 });
+  const input = page.getByRole('textbox', { name: 'Message the Product Owner' });
+  await input.fill(sent);
+  await input.press('Control+Enter');
+  await page.locator('#conversation-error').getByText('Failed to fetch').waitFor();
+  await page.reload();
+  assert.equal(await input.inputValue(), sent);
+  await input.press('Control+Enter');
+  await page.getByText('The report is ready.', { exact: true }).waitFor();
+  assert.equal(factory.conversation.list().length, 1);
+  const [thread] = factory.conversation.list();
+  assert.equal(factory.conversation.get(thread.id).messages.length, 2);
+  assert.equal(replies, 1);
   assert.equal(await input.inputValue(), '');
 });
 
