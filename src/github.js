@@ -68,7 +68,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
   const failedCheckDetails = (rollup, { signal } = {}) => Promise.all(
     describeChecks(rollup).filter(check => unsuccessful.has(check.state)).slice(0, 4).map(check => addAnnotations(check, signal))
   );
-  async function reviewFeedback(number, branch, candidate, signal) {
+  async function reviewFeedback(number, branch, candidate, signal, metadataOnly = false) {
     const [owner, name] = repository.split('/');
     const query = `query($owner:String!,$name:String!,$number:Int!,$after:String) {
       repository(owner:$owner,name:$name) {
@@ -165,7 +165,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         if (!after) break;
       }
       metadataIncomplete ||= Boolean(after);
-      let truncated = metadataIncomplete || reviews.length > 5 || comments.length > 8;
+      if (metadataOnly) return { revisions: [...reviews, ...comments].map(revision).sort(), metadataIncomplete };
+      const feedbackOmitted = reviews.length > 5 || comments.length > 8;
+      let truncated = metadataIncomplete || feedbackOmitted;
       const selectedReviews = reviews.slice(0, 5);
       const selectedComments = comments.slice(0, 8);
       const selected = [...selectedReviews, ...selectedComments];
@@ -218,7 +220,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       return {
         reviews: selectedReviews.filter(item => bodies.has(item.id)).map(withBody),
         comments: selectedComments.filter(item => !inactiveThreads.has(item.threadId) && bodies.has(item.id)).map(withBody),
-        feedbackTruncated: truncated,
+        feedbackTruncated: truncated, feedbackOmitted,
         revisions: [...reviews, ...comments.filter(item => !inactiveThreads.has(item.threadId))].map(revision).sort(),
         metadataIncomplete
       };
@@ -277,9 +279,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         body: issue.body?.slice(0, 8000).toWellFormed(), truncated: issue.body?.length > 8000 };
     },
     failedCheckDetails,
-    async refreshReviewFeedback(number, branch, candidate, { signal, timeoutMs = waitMs } = {}) {
+    async refreshReviewFeedback(number, branch, candidate, { signal, timeoutMs = waitMs, metadataOnly = false } = {}) {
       return withReviewBudget(number, Date.now() + timeoutMs, signal, reviewSignal =>
-        reviewFeedback(number, branch, candidate, reviewSignal));
+        reviewFeedback(number, branch, candidate, reviewSignal, metadataOnly));
     },
     async reviewDetails({ number, headRefOid }, { signal } = {}) {
       if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid pull request number');
@@ -348,7 +350,8 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       let reportedReviewWait = false;
       do {
         if (targetAdvanced?.()) throw failure('stale-base-during-ci', 'The target advanced during CI. Integrate and verify again.');
-        const current = recheckingReview
+        const reviewRecheck = recheckingReview;
+        const current = reviewRecheck
           ? await withReviewBudget(number, deadline, signal, reviewSignal => view(number, { signal: reviewSignal }))
           : await view(number, { signal });
         recheckingReview = false;
@@ -361,7 +364,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         // accepting the assurance status for this particular approval.
         if (assuranceKey) {
           rollup = rollup.filter(check => check.name !== assuranceCheck);
-          const run = await assuranceRun(candidate, assuranceKey, signal);
+          const run = reviewRecheck
+            ? await withReviewBudget(number, deadline, signal, reviewSignal => assuranceRun(candidate, assuranceKey, reviewSignal))
+            : await assuranceRun(candidate, assuranceKey, signal);
           if (run) rollup.push({ name: assuranceCheck, state: 'SUCCESS', url: run.details_url });
         }
         missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));

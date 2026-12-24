@@ -60,7 +60,7 @@ async function fixture(t, {
   const feedback = {
     reviews: [{ reviewer: 'reviewer', body: 'Add evidence for the edge case.' }],
     comments: [{ path: 'answer.txt', body: 'Document the rounding boundary.' }],
-    feedbackTruncated: false, revisions: ['review:', 'comment:'], metadataIncomplete: false
+    feedbackTruncated: false, feedbackOmitted: false, revisions: ['review:', 'comment:'], metadataIncomplete: false
   };
   let failingReviewChecks = false;
   let lostLookup = false;
@@ -169,9 +169,10 @@ async function fixture(t, {
         assert.equal(Object.hasOwn(input, 'assessmentFailure'), false);
         assert.ok(!readOnly);
         if (input.reviewFeedback) {
-          assert.ok(['fix', 'no-op'].includes(requestedChanges));
+          assert.ok(['fix', 'no-op', 'withdraw-after-edit'].includes(requestedChanges));
           assert.deepEqual(input.reviewFeedback, feedback);
-          if (requestedChanges === 'fix') await writeFile(join(directory, 'rounding.txt'), 'Documented rounding boundary.\n');
+          if (requestedChanges !== 'no-op') await writeFile(join(directory, 'rounding.txt'), 'Documented rounding boundary.\n');
+          if (requestedChanges === 'withdraw-after-edit') reviewDecision = 'APPROVED';
         }
         if (recoveryFailureType === 'unclassified') {
           throw Object.assign(new Error('Provider rejection body could not be read'), { failure: {
@@ -828,6 +829,17 @@ test('an unchanged candidate cannot be recorded as addressing a blocking review'
   assert.equal(blocked.blocker.failure.kind, 'github-review-remediation-no-progress');
   assert.equal(blocked.addressedReview, undefined);
   assert.ok(!calls.includes('Merge'));
+});
+
+test('review feedback withdrawn during Engineering is retired and the local candidate gets fresh QA', async t => {
+  const { factory, url, qaInputs, git, remote } = await fixture(t, { requestedChanges: 'withdraw-after-edit' });
+  const delivered = await waitFor(factory, await submit(url), ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(qaInputs.length, 2);
+  assert.notEqual(qaInputs[0].candidate, qaInputs[1].candidate);
+  assert.equal(qaInputs[1].reviewFeedback, undefined);
+  assert.equal(await git(remote, 'show', 'main:rounding.txt'), 'Documented rounding boundary.');
+  assert.ok(delivered.events.some(event => event.message === 'Retired superseded review feedback and kept the local work'));
 });
 
 test('an approval that arrives during a recovery decision skips both obsolete Engineering and stale blockers', async t => {

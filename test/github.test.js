@@ -257,6 +257,11 @@ test('the final review read drops resolved threads and tracks comment revisions 
     ...feedback.revisions, 'c8:2026-12-23T12:05:00Z'
   ] }), false);
   assert.equal(matchesReviewRevisions(feedback.revisions, { ...feedback, metadataIncomplete: true }), false);
+  bodyReads = 0;
+  const metadata = await remote.refreshReviewFeedback(1, branch, candidate, { metadataOnly: true });
+  assert.equal(bodyReads, 0);
+  assert.ok(metadata.revisions.includes('next-page:2026-12-23T12:00:00Z'));
+  assert.equal(metadata.comments, undefined);
   editPrior = true;
   assert.deepEqual(await remote.refreshReviewFeedback(1, branch, candidate), { changed: true });
 });
@@ -337,6 +342,30 @@ test('a changed review decision cannot return CI success after the recheck deadl
   await assert.rejects(remote.waitForChecks(1, branch, candidate),
     error => error.failure?.kind === 'github-review-recheck-timeout');
   assert.equal(cancelled, true);
+});
+
+test('a keyed assurance read remains inside the recheck deadline after approval', async () => {
+  const assuranceKey = 'c'.repeat(64);
+  let pulls = 0;
+  let assuranceReads = 0;
+  const run = { name: 'factory/independent-assurance', app: { slug: 'github-actions' },
+    conclusion: 'success', external_id: assuranceKey };
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], assuranceWorkflow: 'assurance.yml', waitMs: 60,
+    async execute(_file, args, { signal }) {
+      if (args[0] === 'pr') return JSON.stringify({
+        ...checked, reviewDecision: ++pulls === 1 ? 'CHANGES_REQUESTED' : 'APPROVED'
+      });
+      if (args[1] === 'graphql') return JSON.stringify({ data: { repository: { pullRequest: {
+        ...checked, reviewDecision: 'APPROVED'
+      } } } });
+      if (++assuranceReads > 1) await delay(300, undefined, { signal });
+      return JSON.stringify({ check_runs: [run] });
+    }
+  });
+  await assert.rejects(remote.waitForChecks(1, branch, candidate, { assuranceKey }),
+    error => error.failure?.kind === 'github-review-recheck-timeout');
+  assert.equal(assuranceReads, 2);
 });
 
 test('a factory with a durable review monitor can release CI immediately while approval is required', async () => {
