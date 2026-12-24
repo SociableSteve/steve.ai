@@ -405,6 +405,34 @@ test('a missing mission link preserves the current list and a temporary outage r
   await activeOutage.locator('#mission-past > details[open]').waitFor();
 });
 
+test('archiving a mission refreshes the displayed list during a pending deep-link lookup', async t => {
+  const current = { id: 'current', status: 'delivered', brief: { objective: 'Current delivery' } };
+  const linked = { id: 'past', archived: true, status: 'delivered', brief: { objective: 'Past delivery' } };
+  const server = web({
+    listSummaries: archived => archived ? [linked, ...(current.archived ? [current] : [])] : current.archived ? [] : [current],
+    archive(id) { current.archived = true; return id; },
+    history: id => ({ id, events: [] })
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const release = Promise.withResolvers();
+  await page.route('**/api/missions?archived=true', async route => {
+    await release.promise;
+    await route.continue();
+  }, { times: 1 });
+  try {
+    await page.goto(`http://127.0.0.1:${server.address().port}/#mission-past`);
+    const card = page.locator('#mission-current');
+    await card.locator('summary').first().click();
+    await card.getByRole('button', { name: 'Archive mission' }).click();
+    await page.locator('#mission-past > details[open]').waitFor({ timeout: 3000 });
+    await card.getByText('Archived mission', { exact: true }).waitFor();
+  } finally { release.resolve(); }
+});
+
 test('temporary workspace refresh failures keep the transcript, diagnostics and mission cards visible', async t => {
   const thread = {
     id: 'release', title: 'Release thread', status: 'blocked',

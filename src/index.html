@@ -1009,10 +1009,10 @@
     if (!response.ok) throw new Error('Could not load missions');
     return response.json();
   }
-  function refresh() {
+  function refresh({ reuseLookup = false } = {}) {
     const link = linkedMission;
     const archived = showingArchived;
-    if (link && missionLookup?.link === link && missionLookup.archived === archived) return missionLookup.task;
+    if (reuseLookup && link && missionLookup?.link === link && missionLookup.archived === archived) return missionLookup.task;
     const version = ++refreshVersion;
     const task = refreshMissionList(archived, link, () =>
       version === refreshVersion && linkedMission === link && (!link || location.hash === link.hash));

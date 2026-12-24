@@ -439,5 +439,6 @@
   window.addEventListener('hashchange', route);
   void route();
   pollVisibleWorkspace(conversationWorkspace, load, refreshStatus, 'Live conversation updates are unavailable. Retrying…');
-  pollVisibleWorkspace(missionsWorkspace, refresh, missionRefreshStatus, 'Live mission updates are unavailable. Retrying…');
+  pollVisibleWorkspace(missionsWorkspace, () => refresh({ reuseLookup: true }), missionRefreshStatus,
+    'Live mission updates are unavailable. Retrying…');
 })();
