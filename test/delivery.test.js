@@ -20,9 +20,12 @@ async function waitFor(factory, id, statuses) {
 }
 
 function providerThrottle(cooldownMs) {
+  const elapsed = cooldownMs < 0;
+  const receivedAt = Date.now() - (elapsed ? 2000 : 0);
   return Object.assign(new Error('Model API returned HTTP 429'), { failure: {
     kind: 'transient', code: 'rate_limit_exceeded', httpStatus: 429, retryDeferred: true,
-    rateLimitRetryAt: new Date(Date.now() + cooldownMs).toISOString()
+    receivedAt: new Date(receivedAt).toISOString(),
+    rateLimitRetryAt: new Date(receivedAt + Math.abs(cooldownMs)).toISOString()
   } });
 }
 
@@ -1154,6 +1157,19 @@ test('cooldown recovery preserves model-call limits and does not retry endlessly
   assert.equal(blocked.providerCooldowns, 2);
   assert.equal(blocked.providerRetryAt, undefined);
   assert.deepEqual(limited.calls, ['Product Owner', 'Product Owner', 'Product Owner']);
+});
+
+test('an elapsed provider rate limit immediately returns an eligible mission to the queue', async t => {
+  const { factory, url, calls } = await fixture(t, { throttledBriefings: 1, cooldownMs: -1000 });
+  const id = await submit(url, 'Please verify the answer after throttling.');
+  const delivered = await waitFor(factory, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(delivered.providerCooldowns, 1);
+  const scheduled = delivered.events.find(event => event.message === 'Waiting for the provider rate limit to reset');
+  const resumed = delivered.events.find(event => event.message === 'Resuming after the provider rate limit reset');
+  assert.ok(Date.parse(scheduled.evidence.retryAt) < Date.parse(scheduled.at));
+  assert.ok(Date.parse(resumed.at) >= Date.parse(scheduled.at));
+  assert.equal(calls.filter(role => role === 'Engineering').length, 1);
 });
 
 test('a restarted cooldown retains the active-time budget and excludes time spent waiting', async t => {
