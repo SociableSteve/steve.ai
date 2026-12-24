@@ -52,6 +52,9 @@ export function missionStore(data, prices = modelPrices()) {
       body TEXT NOT NULL,
       PRIMARY KEY (conversation_id, sequence)
     ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS conversation_event_attempt ON conversation_event (
+      conversation_id, json_extract(body, '$.replyAttemptId'), sequence DESC
+    );
     CREATE TABLE IF NOT EXISTS mission_event (
       mission_id TEXT NOT NULL REFERENCES mission(id),
       sequence INTEGER NOT NULL,

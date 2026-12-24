@@ -373,6 +373,10 @@ test('an uncertain conversation commit cannot overwrite a reply or commission it
     assert.equal(commissions, 1);
     assert.equal(rows.get(thread.id).messages.length, committed ? 2 : 1);
     noReads = false;
+    const snapshot = owner.log(thread.id);
+    assert.equal(snapshot.thread.outcomeUnresolved, true);
+    assert.equal(snapshot.thread.status, committed ? 'ready' : 'failed');
+    assert.deepEqual([...snapshot.events].map(event => event.message), committed ? [] : ['Product Owner reply failed']);
     now += 5001;
     const current = owner.get(thread.id);
     assert.equal(current.status, committed ? 'ready' : 'failed');
@@ -482,6 +486,53 @@ test('persisting the deferred outcome clears reconciliation before the next repl
   second.resolve({ action: 'reply', text: 'The dashboard is ready.' });
   await until(() => owner.get(id), thread => thread.status === 'ready');
   assert.equal([...store.conversationEvents(id)].filter(event => event.message === 'Product Owner reply failed').length, 1);
+});
+
+test('the factory automatically saves deferred provider evidence once storage recovers', async t => {
+  t.mock.method(console, 'error', () => {});
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const rows = new Map();
+  const events = [];
+  let available = true;
+  const failure = { kind: 'provider-policy', requestId: 'req_deferred' };
+  const store = {
+    pendingConversations: () => [],
+    readConversation: id => structuredClone(rows.get(id)),
+    saveConversation(thread) {
+      if (!available) throw new Error('Storage is unavailable');
+      rows.set(thread.id, structuredClone(thread));
+    },
+    appendConversationEvent(id, event, thread) {
+      store.appendConversationEvents(id, [event], thread);
+    },
+    appendConversationEvents(_id, entries, thread) {
+      if (!available) throw new Error('Storage is unavailable');
+      if (thread) store.saveConversation(thread);
+      events.push(...entries);
+    },
+    saveUnresolvedReply() { throw new Error('Journal is unavailable'); }
+  };
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', maxRunMs: 1000, store, listMissions: () => [],
+    canResumeMission: () => false,
+    async agent(_role, _instructions, _input, { requestStarted, record }) {
+      requestStarted({ model: 'fixture', turn: 1 });
+      available = false;
+      record('Model request rejected', failure);
+    }
+  });
+  t.after(() => owner.close());
+  const { id } = owner.create();
+  owner.submit(id, 'Check the report.');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(rows.get(id).status, 'working');
+  assert.equal(owner.get(id).status, 'blocked');
+  available = true;
+  t.mock.timers.tick(5000);
+  assert.equal(rows.get(id).status, 'blocked');
+  assert.equal(rows.get(id).error.failure.requestId, failure.requestId);
+  assert.deepEqual(events.map(event => event.message),
+    ['Model request started', 'Model request rejected', 'Product Owner reply failed']);
 });
 
 test('a provider rejection remains blocked when SQLite cannot save the reply before shutdown', async t => {
@@ -1254,12 +1305,15 @@ test('factory startup resumes a recoverable mission and keeps a recorded policy 
 
 test('a safely interrupted PO reply resumes once without duplicating the user message', async t => {
   let calls = 0;
-  const f = await fixture(t, async (_role, _instructions, input, { beforeModel, requestStarted, signal }) => {
+  const f = await fixture(t, async (_role, _instructions, input, { beforeModel, requestStarted, record, signal }) => {
     beforeModel();
     requestStarted({ model: 'fixture', turn: 1 });
     calls++;
     assert.equal(input.messages.length, 1);
-    if (calls === 1) await delay(10_000, null, { signal, ref: false });
+    if (calls === 1) {
+      record('Model response', { model: 'fixture', turn: 1 });
+      await delay(10_000, null, { signal, ref: false });
+    }
     return { action: 'reply', text: 'Recovered the Product Owner reply.' };
   });
   const thread = await f.create();
@@ -1275,13 +1329,40 @@ test('a safely interrupted PO reply resumes once without duplicating the user me
   assert.equal(recovered.messages[1].text, 'Recovered the Product Owner reply.');
   assert.equal(calls, 2);
   assert.deepEqual(factory.conversation.get(thread.id, 1).messages, recovered.messages.slice(1));
-  const [first, interrupted, retry] = [...factory.conversation.log(thread.id).events];
+  const [first, response, interrupted, retry] = [...factory.conversation.log(thread.id).events];
   assert.deepEqual(first.evidence, { model: 'fixture', turn: 1 });
+  assert.equal(response.message, 'Model response');
   assert.equal(first.replyAttemptId, interrupted.replyAttemptId);
   assert.equal(interrupted.message, 'Product Owner reply interrupted');
   assert.equal(interrupted.evidence.message, 'The factory stopped.');
   assert.notEqual(retry.replyAttemptId, first.replyAttemptId);
   assert.deepEqual(factory.list(), []);
+});
+
+test('shutdown keeps an unconfirmed provider outcome blocked after restart', async t => {
+  let calls = 0;
+  const entered = Promise.withResolvers();
+  const f = await fixture(t, async (_role, _instructions, _input, { requestStarted, signal, record }) => {
+    calls++;
+    requestStarted({ model: 'fixture', turn: 1 });
+    entered.resolve();
+    try { await delay(10_000, null, { signal, ref: false }); }
+    catch (error) {
+      record('Model request interrupted', { kind: 'cancelled', stage: 'response-body' });
+      throw error;
+    }
+  });
+  const thread = await f.create();
+  await f.send(thread.id, 'What should the team do next?');
+  await entered.promise;
+  const reopened = await f.restart();
+  const blocked = reopened.conversation.get(thread.id);
+  assert.equal(blocked.status, 'blocked');
+  assert.match(blocked.error.message, /provider request outcome was not saved/);
+  assert.equal(calls, 1);
+  assert.throws(() => reopened.conversation.retry(thread.id), /requires review/);
+  assert.deepEqual([...reopened.conversation.log(thread.id).events].map(event => event.message),
+    ['Model request started', 'Model request interrupted', 'Product Owner reply failed']);
 });
 
 test('startup closes an abruptly interrupted reply attempt before starting a new one', async t => {
@@ -1397,8 +1478,9 @@ test('startup does not replay a reply with a persisted stop request', async t =>
   const thread = await f.create();
   const message = { id: 'source', role: 'Human', text: 'Check the report.' };
   const store = missionStore(f.data);
-  store.saveConversation({ ...thread, status: 'working', cancelRequested: true,
-    activeReplyAttemptId: 'stopped-attempt', messages: [message] });
+  store.appendConversationEvent(thread.id, {
+    message: 'Model request started', replyAttemptId: 'stopped-attempt', sourceMessageId: message.id
+  }, { ...thread, status: 'working', cancelRequested: true, activeReplyAttemptId: 'stopped-attempt', messages: [message] });
   store.close();
   const reopened = await f.restart();
   await new Promise(resolve => setImmediate(resolve));
@@ -1407,7 +1489,7 @@ test('startup does not replay a reply with a persisted stop request', async t =>
   assert.equal(stopped.cancelRequested, undefined);
   assert.deepEqual(stopped.messages, [message]);
   assert.equal(calls, 0);
-  const [record] = [...reopened.conversation.log(thread.id).events];
+  const [, record] = [...reopened.conversation.log(thread.id).events];
   assert.equal(record.message, 'Product Owner reply interrupted');
   assert.equal(record.evidence.message, 'The Product Owner reply was stopped.');
   assert.equal(record.replyAttemptId, 'stopped-attempt');

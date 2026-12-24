@@ -119,6 +119,9 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   const savedJournals = new Map([...uncertainReplies].map(([id, outcome]) => [id, outcome?.event?.replyAttemptId]));
   const reconcileAfter = new Map();
   const interrupted = [];
+  const persistenceBackoffMs = 5000;
+  const unconfirmedReply = 'The provider request outcome was not saved. Review the execution log for this reply.';
+  let persistenceTimer;
   let closed = false;
   const matchesTarget = thread => !thread.target ||
     (thread.target.repository === repository && thread.target.base === base);
@@ -141,7 +144,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
       saveReplyEvent(conversation, conversation.deferredReplyEvent);
       continue;
     }
-    const requestUnconfirmed = conversation.activeReplyAttemptId &&
+    const requestUnconfirmed = !conversation.cancelRequested && conversation.activeReplyAttemptId &&
       store.providerReplyPending?.(conversation.id, conversation.activeReplyAttemptId);
     const blocked = reviewRequired(conversation.error?.failure) || requestUnconfirmed;
     const source = conversation.messages.at(-1);
@@ -150,7 +153,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     if (!shouldRecover) {
       conversation.status = blocked ? 'blocked' : 'interrupted';
       conversation.error ??= { message: requestUnconfirmed ?
-        'The provider request outcome was not saved before restart. Review the execution log for this reply.' :
+        unconfirmedReply :
         conversation.cancelRequested ? stoppedReply : 'The factory restarted before the Product Owner replied.' };
       delete conversation.cancelRequested;
     }
@@ -206,8 +209,14 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const outcomeUnresolved = uncertainReplies.has(id) && !resolveReplyCommit(id);
     const saved = unsaved.get(id) ?? store.readConversation(id);
     if (!saved) return;
-    const { deferredTurnEvents = [], deferredReplyEvent } = saved;
-    const thread = { ...publicThread(saved), target: saved.target ?? target, ...(outcomeUnresolved && { outcomeUnresolved }) };
+    const journal = outcomeUnresolved && uncertainReplies.get(id);
+    const matchingOutcome = journal?.event?.replyAttemptId && journal.event.replyAttemptId === saved.activeReplyAttemptId ? journal : undefined;
+    const deferredTurnEvents = matchingOutcome?.deferredTurnEvents ?? saved.deferredTurnEvents ?? [];
+    const deferredReplyEvent = matchingOutcome?.event ?? saved.deferredReplyEvent;
+    const snapshot = matchingOutcome
+      ? { ...saved, status: matchingOutcome.status, updatedAt: deferredReplyEvent.at, error: deferredReplyEvent.evidence }
+      : saved;
+    const thread = { ...publicThread(snapshot), target: saved.target ?? target, ...(outcomeUnresolved && { outcomeUnresolved }) };
     const storedEvents = store.conversationEvents(id);
     return { thread, events: (function* () {
       yield* storedEvents;
@@ -237,6 +246,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const replyAttemptId = conversation.activeReplyAttemptId;
     const sourceMessageId = conversation.messages.at(-1)?.id;
     let reply;
+    let requestRecorded = false;
     const turnEvents = [];
     try {
       signal.throwIfAborted();
@@ -283,6 +293,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
           },
           requestStarted(evidence) {
             recordStart('Model request started', evidence);
+            requestRecorded = true;
           },
           toolStarted(evidence) {
             recordStart('Shell command started', evidence);
@@ -367,13 +378,19 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         ? diagnostics(error.failure, observed?.at ?? storedFailure?.receivedAt) : storedFailure;
       const requiresReview = reviewRequired(failure);
       const cancelled = conversation.cancelRequested === true;
+      let requestUnconfirmed = false;
+      if (closed && !cancelled && !requiresReview && requestRecorded) {
+        try { requestUnconfirmed = store.providerReplyPending?.(conversation.id, replyAttemptId) ?? true; }
+        catch { requestUnconfirmed = true; }
+      }
+      const blocked = requiresReview || requestUnconfirmed;
       delete conversation.activeReplyAttemptId;
-      const interrupted = !requiresReview && (closed || cancelled);
+      const interrupted = !blocked && (closed || cancelled);
       const at = new Date().toISOString();
       const evidence = { message: requiresReview ? (conversation.error?.message ?? error.message) :
-        cancelled ? stoppedReply : signal.aborted ? signal.reason.message : error.message, failure };
-      if (!closed || requiresReview || cancelled) {
-        conversation.status = requiresReview ? 'blocked' : cancelled ? 'interrupted' : 'failed';
+        requestUnconfirmed ? unconfirmedReply : cancelled ? stoppedReply : signal.aborted ? signal.reason.message : error.message, failure };
+      if (!closed || blocked || cancelled) {
+        conversation.status = blocked ? 'blocked' : cancelled ? 'interrupted' : 'failed';
         delete conversation.cancelRequested;
         conversation.updatedAt = at;
         conversation.error = evidence;
@@ -461,7 +478,31 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     delete conversation.activeReplyAttemptId;
     console.error(`Conversation ${conversation.id} could not persist its reply: ${error.message}`);
     try { store.saveConversation(conversation); }
-    catch { unsaved.set(conversation.id, conversation); }
+    catch {
+      unsaved.set(conversation.id, conversation);
+      schedulePersistence();
+    }
+  }
+
+  function schedulePersistence() {
+    if (closed || persistenceTimer ||
+        (!unsaved.size && ![...uncertainReplies.values()].some(outcome => outcome?.event?.replyAttemptId))) return;
+    persistenceTimer = setTimeout(() => {
+      persistenceTimer = undefined;
+      for (const id of uncertainReplies.keys()) resolveReplyCommit(id);
+      for (const [id, conversation] of unsaved) {
+        if (conversation.deferredReplyEvent) {
+          saveReplyEvent(conversation, conversation.deferredReplyEvent);
+        } else {
+          try {
+            store.saveConversation(conversation);
+            unsaved.delete(id);
+          } catch { /* Retry when storage is available. */ }
+        }
+      }
+      schedulePersistence();
+    }, persistenceBackoffMs);
+    persistenceTimer.unref();
   }
 
   function journalReplyOutcome(id, outcome) {
@@ -479,7 +520,8 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     const outcome = uncertainReplies.get(id);
     if (!outcome?.event?.replyAttemptId || (!force && Date.now() < reconcileAfter.get(id))) return false;
     const postpone = () => {
-      reconcileAfter.set(id, Date.now() + 5000);
+      reconcileAfter.set(id, Date.now() + persistenceBackoffMs);
+      schedulePersistence();
       return false;
     };
     const { event, status, deferredTurnEvents } = outcome;
@@ -580,6 +622,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     create, get, list, log, rename, submit, retry, cancel,
     async close() {
       closed = true;
+      clearTimeout(persistenceTimer);
       const running = [...pending.values()];
       for (const { controller } of running) controller.abort(new Error('The factory stopped.'));
       await Promise.allSettled(running.map(({ task }) => task));
