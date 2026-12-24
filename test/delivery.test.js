@@ -36,7 +36,8 @@ async function fixture(t, {
   qaFollowUpModel, maxModelCalls, maxRunMs, maxConcurrentMissions, slowBriefing = false, lostMergeResponse = false,
   loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
   repositoryGuidance, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false,
-  checkProgressUpdates, needsTargetProtection = false, ciWaitMs = 3000, observeDeployment = false, deploymentWaitMs = 3000, reviewPollMs = 50
+  checkProgressUpdates, needsTargetProtection = false, ciWaitMs = 3000, observeDeployment = false, deploymentWaitMs = 3000, reviewPollMs = 50,
+  actionsBillingBlocked = false
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
@@ -299,6 +300,9 @@ async function fixture(t, {
       },
       async waitForChecks(number, branch, candidate, { signal, deferReview, deferPending, onCheckProgress }) {
         calls.push('CI');
+        if (actionsBillingBlocked) throw Object.assign(new Error('GitHub Actions billing blocked a required check'), {
+          failure: { kind: 'github-actions-billing' }
+        });
         for (const pending of checkProgressUpdates ?? []) {
           onCheckProgress({ pendingCount: pending.length, pending });
         }
@@ -395,6 +399,7 @@ async function fixture(t, {
     setCheckLookupUnavailable(unavailable) { checkLookupUnavailable = unavailable; },
     confirmDeployment(commit, state = 'success') { deploymentResults.set(commit, { state }); },
     changeDeploymentEnvironment() { deploymentEnvironment = 'production'; },
+    resolveActionsBilling() { actionsBillingBlocked = false; },
     failReviewChecks() { failingReviewChecks = true; } };
 }
 
@@ -477,6 +482,23 @@ test('a deployment wait expires or ends when the configured environment changes'
     assert.equal(finished.deployment.environment, 'staging');
     assert.match(finished.deployment.reason, environmentChanges ? /environment changed/ : /within the configured wait/);
   }
+});
+
+test('resolving GitHub Billing resumes the same verified PR without more model calls', async t => {
+  const f = await fixture(t, { actionsBillingBlocked: true });
+  const id = await submit(f.url);
+  const blocked = await waitFor(f.factory, id, ['blocked']);
+  assert.equal(blocked.blocker.failure.kind, 'github-actions-billing');
+  assert.ok(blocked.pr?.number);
+  assert.equal(blocked.assurance.passed, true);
+  assert.equal(f.calls.filter(role => role === 'Mission Owner').length, 2);
+  f.resolveActionsBilling();
+  f.factory.resume(id);
+  const delivered = await waitFor(f.factory, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(delivered.candidate, blocked.candidate);
+  assert.equal(f.calls.filter(role => role === 'QA').length, 1);
+  assert.equal(f.calls.filter(role => role === 'Mission Owner').length, 2);
 });
 
 test('a QA finding prevents publication even when the Mission Owner recommends delivery', async (t) => {

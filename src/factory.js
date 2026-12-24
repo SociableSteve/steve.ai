@@ -21,7 +21,7 @@ const recordedProductDecisions = mission => mission.events.filter(event => event
 const requiresReview = failure => failure?.kind === 'provider-policy' || failure?.rejectionUnclassified === true;
 const stopRecovery = failure => requiresReview(failure) || failure?.retryDeferred ||
   ['provider-request', 'provider-quota', 'github-review-required', 'github-git-authentication', 'github-target-protection-required',
-    'assurance-no-progress'].includes(failure?.kind);
+    'github-actions-billing', 'assurance-no-progress'].includes(failure?.kind);
 async function cloneBranch(runGit, signal, directory, workspace, remote, base) {
   const args = ['clone', '--no-tags', '--single-branch', '--branch', base, '--', remote, workspace];
   try { await runGit(signal, directory, ...args); }
@@ -609,7 +609,7 @@ For an engineering or assurance action, you may optionally include {model, model
           reusePublishedCandidate = exactVerifiedCandidate && Boolean(mission.pr?.number) &&
             ((parkedReview?.candidate === candidate && parkedReview?.number === mission.pr.number) ||
               (mission.recoveredOnStartup === true && previousBlocker?.during === 'ci') ||
-              previousBlocker?.failure?.kind === 'github-target-protection-required');
+              ['github-target-protection-required', 'github-actions-billing'].includes(previousBlocker?.failure?.kind));
           reuseVerifiedCandidate = exactVerifiedCandidate && !mission.pr?.number &&
             ['queued', 'evaluation', 'publication'].includes(previousBlocker?.during) &&
             previousBlocker?.failure?.kind === 'github-git-authentication';
@@ -1147,7 +1147,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
             }
             continue;
           }
-          if (!['github-ci-failed', 'github-review-required', 'github-review-changes'].includes(error.failure?.kind)) {
+          if (!['github-ci-failed', 'github-actions-billing', 'github-review-required', 'github-review-changes'].includes(error.failure?.kind)) {
             if (!expireCheckWait(current) && !current.checkWait.lookupUnavailable) {
               current.checkWait.lookupUnavailable = true;
               record(current, 'Runtime', 'GitHub check status unavailable', { reason: error.message });
