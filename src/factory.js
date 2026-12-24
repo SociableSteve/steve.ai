@@ -725,6 +725,7 @@ For an engineering or assurance action, you may optionally include {model, model
         const savedHead = await git(engineering, 'rev-parse', 'HEAD');
         const dirty = Boolean(await git(engineering, 'status', '--porcelain'));
         const hadPendingWork = dirty || !mission.candidate || mission.candidate !== savedHead || mergeInProgress();
+        const confirmedReplacement = await confirmPublicationReview();
         try {
           await git(engineering, 'fetch', '--no-tags', '--', remote.remote, `refs/heads/${base}`);
           targetTip = await git(engineering, 'rev-parse', 'FETCH_HEAD');
@@ -792,8 +793,7 @@ For an engineering or assurance action, you may optionally include {model, model
             (sameReview || sameParkedReview || (previousBlocker?.during === 'ci' &&
               (mission.recoveredOnStartup === true || previousBlocker.failure?.kind === 'github-review-changes')) ||
               ['github-target-protection-required', 'github-actions-billing'].includes(previousBlocker?.failure?.kind) ||
-              previousBlocker?.failure?.kind === 'github-publication-review-race' &&
-                mission.publicationReviewCheckpoint?.replacement === candidate);
+              confirmedReplacement === candidate);
           reuseVerifiedCandidate = exactVerifiedCandidate && !mission.pr?.number &&
             ['queued', 'evaluation', 'publication'].includes(previousBlocker?.during) &&
             previousBlocker?.failure?.kind === 'github-git-authentication';
@@ -1247,9 +1247,9 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         }
         delete mission.publicationReviewCheckpoint;
         save(mission);
+        if (pull.headRefOid === checkpoint.replacement) return pull.headRefOid;
       }
       try {
-        await confirmPublicationReview();
         if (reusePublishedCandidate) {
           delete mission.recovery;
           delete mission.reviewWait;
@@ -1339,7 +1339,12 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             mission.reviewRemediation.publishedCandidate = mission.candidate;
             save(mission);
           }
-          await confirmPublicationReview({ pushed: true });
+          if (mission.publicationReviewCheckpoint) {
+            releasePublication();
+            releasePublication = undefined;
+            await confirmPublicationReview({ pushed: true });
+            releasePublication = await acquirePublication(signal);
+          }
           checkTime();
           if (!await requireCurrentBase()) {
             return await continueWithAssurance('The target advanced before PR publication. Integrate and verify again.');

@@ -93,6 +93,21 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       return false;
     }
   }
+  async function enrichFailedCheck(check, required, deadline, signal) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return { detail: check, billing: false };
+    const budget = AbortSignal.timeout(remaining);
+    const lookupSignal = signal ? AbortSignal.any([signal, budget]) : budget;
+    let detail = check;
+    try {
+      detail = await addAnnotations(check, lookupSignal);
+      return { detail, billing: required && await actionsBillingBlocked(detail, lookupSignal) };
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!budget.aborted) throw error;
+      return { detail, billing: false };
+    }
+  }
   const failedCheckDetails = (rollup, { signal } = {}) => Promise.all(
     failedChecks(describeChecks(rollup), checks).slice(0, 4).map(check => addAnnotations(check, signal))
   );
@@ -174,12 +189,13 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     let comments = [];
     let after;
     let metadataIncomplete = false;
-    let extraCommentPages = 0;
-    let threadPages = 0;
+    let paginatedComments = false;
+    const threadCursors = new Set();
     let paginatedOpinions = false;
     async function loadThread(thread, reviewers) {
       const collected = [];
       let connection = thread.comments;
+      const cursors = new Set();
       for (;;) {
         for (const comment of connection.nodes) {
           if (reviewers.has(comment.author?.login)) collected.push({
@@ -187,11 +203,13 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           });
         }
         if (!connection.pageInfo?.hasNextPage) return collected;
-        if (!connection.pageInfo.endCursor || extraCommentPages >= 6) {
+        const cursor = connection.pageInfo.endCursor;
+        if (!cursor || cursors.has(cursor)) {
           metadataIncomplete = true;
           return collected;
         }
-        extraCommentPages++;
+        cursors.add(cursor);
+        paginatedComments = true;
         const response = await read(() => gh(['api', 'graphql', '-f', `query=${threadComments}`,
           '-f', `id=${thread.id}`, '-f', `after=${connection.pageInfo.endCursor}`], signal), signal);
         const current = response.data?.node;
@@ -204,8 +222,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       }
     }
     try {
-      for (let page = 0; page < 3; page++) {
-        threadPages++;
+      for (;;) {
         const response = await read(() => gh(['api', 'graphql', '-f', `query=${query}`,
           ...pullArgs,
           ...(after ? ['-f', `after=${after}`] : [])], signal), signal);
@@ -226,13 +243,17 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           if (thread.isResolved || thread.isOutdated) continue;
           comments.push(...await loadThread(thread, reviewers));
         }
-        after = pull.reviewThreads.pageInfo.hasNextPage ? pull.reviewThreads.pageInfo.endCursor : undefined;
-        if (!after) break;
+        if (!pull.reviewThreads.pageInfo.hasNextPage) break;
+        after = pull.reviewThreads.pageInfo.endCursor;
+        if (!after || threadCursors.has(after)) {
+          metadataIncomplete = true;
+          break;
+        }
+        threadCursors.add(after);
       }
-      metadataIncomplete ||= Boolean(after);
       if (metadataOnly) {
         const revisions = [...reviews, ...comments].map(revision).sort();
-        if (confirmPagination && !metadataIncomplete && (paginatedOpinions || threadPages > 1 || extraCommentPages > 0)) {
+        if (confirmPagination && !metadataIncomplete && (paginatedOpinions || threadCursors.size > 0 || paginatedComments)) {
           const confirmation = await reviewFeedback(number, branch, candidate, signal, true, false);
           if (confirmation.changed || confirmation.feedbackUnavailable) return confirmation;
           if (confirmation.metadataIncomplete || JSON.stringify(confirmation.revisions) !== JSON.stringify(revisions)) return unstable;
@@ -660,6 +681,25 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
         let failed = failedChecks(rollup, requiredChecks);
         let feedback;
+        const failedAssuranceChecks = () => assuranceKey ? failedChecks(rawRollup, requiredChecks)
+          .filter(check => check.name === assuranceCheck) : [];
+        function billingFailure(billing, checks = []) {
+          reportCheckProgress();
+          return failure('github-actions-billing', 'GitHub could not start a required check because Actions billing is blocked. Check Billing & plans on GitHub.', {
+            checks: [...new Set([...billing, ...checks])].slice(0, 4), url: current.url,
+            ...(reviewAddressed && { addressedReviewRevisions }),
+            ...(feedback && !feedback.changed && { review: { url: current.url, ...feedback } })
+          });
+        }
+        const initialAssuranceFailures = failedAssuranceChecks();
+        const assuranceDuringReview = current.reviewDecision === 'CHANGES_REQUESTED' && initialAssuranceFailures.length > 0
+          ? Promise.all([
+            withReviewBudget(number, deadline, signal, lookupSignal => readCheckStatus(
+              () => assuranceRun(candidate, assuranceKey, lookupSignal), { ...options, signal: lookupSignal })),
+            Promise.all(initialAssuranceFailures.map(check => enrichFailedCheck(check, true, deadline, signal)))
+          ]).then(([assurance, checks]) => ({ assurance, billing: checks.filter(check => check.billing).map(check => check.detail) }),
+            error => ({ error }))
+          : undefined;
         const previouslyAddressed = reviewAddressed;
         reviewAddressed = false;
         if (current.reviewDecision === 'CHANGES_REQUESTED') {
@@ -697,6 +737,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
             });
           } catch (error) {
             signal?.throwIfAborted();
+            const assuranceEvidence = await assuranceDuringReview;
+            signal?.throwIfAborted();
+            if (assuranceEvidence?.billing?.length && !assuranceEvidence.assurance) throw billingFailure(assuranceEvidence.billing);
             if (error.failure?.kind === 'github-review-recheck-timeout' && previouslyAddressed &&
                 !failed.length && (missing.length || rollup.some(check => !successful.has(check.state)))) break;
             if (!failed.length) throw error;
@@ -720,16 +763,21 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         }
         let assuranceRead = false;
         let assurance;
+        let knownAssuranceBilling = [];
         const readAssurance = () => reviewRecheck || reviewAddressed
           ? withReviewBudget(number, deadline, signal, reviewSignal =>
             readCheckStatus(() => assuranceRun(candidate, assuranceKey, reviewSignal), { ...options, signal: reviewSignal }))
           : readCheckStatus(() => assuranceRun(candidate, assuranceKey, signal), options);
-        const assuranceFailures = assuranceKey ? failedChecks(rawRollup, requiredChecks)
-          .filter(check => check.name === assuranceCheck) : [];
+        const assuranceFailures = failedAssuranceChecks();
         if (assuranceFailures.length) {
           try {
-            assurance = await readAssurance();
+            const early = await assuranceDuringReview;
+            if (early?.error) throw early.error;
+            assurance = early ? early.assurance : await readAssurance();
             assuranceRead = true;
+            if (!assurance && early?.billing.length) {
+              knownAssuranceBilling = early.billing.filter(check => assuranceFailures.some(failed => failed.url === check.url));
+            }
           } catch (error) {
             signal?.throwIfAborted();
             if (!failed.length) {
@@ -743,32 +791,15 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           reportCheckProgress();
           const displayed = failed.slice(0, 4);
           const requiredFailures = failed.filter(check => requiredChecks.includes(check.name));
-          if (assuranceRead && !assurance) requiredFailures.push(...assuranceFailures);
-          const remaining = deadline - Date.now();
-          const enrichmentBudget = remaining > 0 ? AbortSignal.timeout(remaining) : AbortSignal.abort();
-          const enrichmentSignal = signal ? AbortSignal.any([signal, enrichmentBudget]) : enrichmentBudget;
+          if (assuranceRead && !assurance) requiredFailures.push(...assuranceFailures.filter(check =>
+            !knownAssuranceBilling.some(detail => detail.url === check.url)));
           const required = new Set(requiredFailures);
           const annotated = new Map(await Promise.all([...new Set([...displayed, ...requiredFailures])]
-            .map(async check => {
-              let detail = check;
-              try {
-                enrichmentSignal.throwIfAborted();
-                detail = await addAnnotations(check, enrichmentSignal);
-                return [check, { detail, billing: required.has(check) && await actionsBillingBlocked(detail, enrichmentSignal) }];
-              } catch (error) {
-                signal?.throwIfAborted();
-                if (!enrichmentBudget.aborted) throw error;
-                return [check, { detail, billing: false }];
-              }
-            })));
+            .map(async check => [check, await enrichFailedCheck(check, required.has(check), deadline, signal)])));
           const checks = displayed.map(check => annotated.get(check).detail);
-          const billing = requiredFailures.filter(check => annotated.get(check).billing).map(check => annotated.get(check).detail);
-          if (billing.length) {
-            throw failure('github-actions-billing', 'GitHub could not start a required check because Actions billing is blocked. Check Billing & plans on GitHub.',
-              { checks: [...new Set([...billing, ...checks])].slice(0, 4), url: current.url,
-                ...(reviewAddressed && { addressedReviewRevisions }),
-                ...(feedback && !feedback.changed && { review: { url: current.url, ...feedback } }) });
-          }
+          const billing = [...knownAssuranceBilling,
+            ...requiredFailures.filter(check => annotated.get(check).billing).map(check => annotated.get(check).detail)];
+          if (billing.length) throw billingFailure(billing, checks);
           if (failed.length) {
             const names = [...new Set(failed.map(check => ['SKIPPED', 'NEUTRAL'].includes(check.state)
               ? `${check.name} (${check.state.toLowerCase()})` : check.name))];
