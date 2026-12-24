@@ -181,7 +181,15 @@ test('a configured-repo PR link supplies review evidence without a mission or ch
     assert.equal(pull.mergeCommit, 'fixture-merge');
     assert.equal(pull.description.length, 3000);
     assert.equal(pull.descriptionTruncated, true);
-    assert.deepEqual(pull.reviews, reviews);
+    if (reviews.headChanged) {
+      assert.equal(pull.headChanged, true);
+      assert.equal(pull.reviewDecision, undefined);
+      assert.equal(pull.reviews, undefined);
+      assert.equal(pull.failedChecks, undefined);
+    } else {
+      assert.deepEqual(pull.reviews, reviews);
+      assert.equal(pull.reviewDecision, reviews.unavailable ? 'REVIEW_REQUIRED' : reviews.decision);
+    }
     return { action: 'reply', text: `The [linked pull request](${current}) was approved and merged.` };
   }, async remote => {
     remote.issue = async number => ({ number, title: 'A separate issue' });
@@ -190,7 +198,7 @@ test('a configured-repo PR link supplies review evidence without a mission or ch
       assert.equal(includeDescription, true);
       pulls.push(number);
       return { number, url: current, state: 'MERGED', title: 'Check the report data', body: 'x'.repeat(4000),
-        headRefOid: 'fixture-head', mergeCommit: { oid: 'fixture-merge' }, statusCheckRollup: [] };
+        headRefOid: 'fixture-head', reviewDecision: 'REVIEW_REQUIRED', mergeCommit: { oid: 'fixture-merge' }, statusCheckRollup: [] };
     };
     remote.reviewDetails = async () => reviews;
   });
@@ -200,7 +208,15 @@ test('a configured-repo PR link supplies review evidence without a mission or ch
   const reply = await until(() => f.detail(thread.id), item => item.status !== 'working');
   assert.equal(reply.status, 'ready', reply.error?.message);
   assert.match(reply.messages.at(-1).text, /approved and merged/);
-  assert.deepEqual(pulls, [9]);
+  for (const refresh of [{ decision: null }, { unavailable: true }, { headChanged: true }]) {
+    for (const key of Object.keys(reviews)) delete reviews[key];
+    Object.assign(reviews, refresh);
+    const followUp = await f.create();
+    await f.send(followUp.id, `What happened with ${current}? Context from issue #12.`);
+    const followUpReply = await until(() => f.detail(followUp.id), item => item.status !== 'working');
+    assert.equal(followUpReply.status, 'ready', followUpReply.error?.message);
+  }
+  assert.deepEqual(pulls, [9, 9, 9, 9]);
   assert.deepEqual(f.factory.list(), []);
 });
 

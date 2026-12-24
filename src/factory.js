@@ -1344,10 +1344,11 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       const [failedChecks, reviews] = await Promise.all([
         remote.failedCheckDetails?.(pull.statusCheckRollup, { signal }), remote.reviewDetails?.(pull, { signal })
       ]);
+      const reviewDecision = reviews && !reviews.unavailable ? reviews.decision : pull.reviewDecision;
       return { number, url: pull.url, title: pull.title, state: pull.state, target: pull.baseRefName,
         candidate: pull.headRefOid, mergeCommit: pull.mergeCommit?.oid,
         description: pull.body?.slice(0, 3000).toWellFormed(), descriptionTruncated: pull.body?.length > 3000,
-        ...(reviews?.headChanged ? { headChanged: true } : { reviewDecision: pull.reviewDecision, failedChecks, reviews }) };
+        ...(reviews?.headChanged ? { headChanged: true } : { reviewDecision, failedChecks, reviews }) };
     }),
     canResumeMission: mission => !mission.archived && isResumable(mission) && !blockedByProvider(mission),
     resumeMission: (conversation, reply, id, turnEvents) => resume(id, { conversation, reply, turnEvents }),
