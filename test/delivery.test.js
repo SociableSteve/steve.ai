@@ -840,6 +840,22 @@ test('successful checks discovered after an expired wait require an explicit res
   assert.equal(delivered.candidate, waiting.candidate);
 });
 
+test('a resumed check wait consumes its saved budget before a reconciliation failure', async t => {
+  const f = await fixture(t, { pendingChecks: 'park' });
+  const id = await submit(f.url);
+  const waiting = await waitFor(f.factory, id, ['awaiting-checks']);
+  assert.ok(waiting.checkWait.budget.remainingMs > 0);
+  f.denyNextRead();
+  f.passChecks();
+  const blocked = await waitFor(f.factory, id, ['blocked']);
+  assert.equal(blocked.blocker.failure.kind, 'github-git-authentication');
+  assert.equal(blocked.checkWait.budget, undefined);
+  f.factory.resume(id);
+  const delivered = await waitFor(f.factory, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(delivered.candidate, waiting.candidate);
+});
+
 test('cancelling after a check lookup outage stops the parked mission before it can merge', async t => {
   const f = await fixture(t, { pendingChecks: 'park' });
   const id = await submit(f.url);

@@ -180,6 +180,7 @@ An API policy or unclassified rejection always requires review and is never a re
     if (resumed) delete mission.blocker;
     const previousBudget = mission.providerRetryBudget ?? parkedChecks?.budget;
     delete mission.providerRetryBudget;
+    if (parkedChecks) delete parkedChecks.budget;
     const runMs = Math.min(maxRunMs, previousBudget?.remainingMs ?? maxRunMs);
     const deadline = runState?.deadline ?? performance.now() + runMs;
     const deadlineTimer = runState ? null :
