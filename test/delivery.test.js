@@ -1525,6 +1525,32 @@ test('active summary projection excludes nested and unknown execution payloads, 
   } finally { await new Promise(resolve => fallback.close(resolve)); }
 });
 
+test('a failed conversation or mission listing returns an error without taking down the factory', async t => {
+  const failures = new Set(['conversations', 'missions']);
+  const consoleError = t.mock.method(console, 'error', () => {});
+  const list = name => {
+    if (failures.delete(name)) throw new Error('SQLite could not read the requested rows');
+    return [];
+  };
+  const server = web({
+    conversation: { list: () => list('conversations') },
+    listSummaries: () => list('missions')
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  for (const view of ['conversations', 'missions']) {
+    const failed = await fetch(`${origin}/api/${view}`);
+    assert.equal(failed.status, 503);
+    assert.deepEqual(await failed.json(), { error: 'The factory could not read the requested data. Please try again.' });
+    const recovered = await fetch(`${origin}/api/${view}`);
+    assert.equal(recovered.status, 200);
+    assert.deepEqual(await recovered.json(), []);
+  }
+  assert.equal(await (await fetch(origin)).status, 200);
+  assert.equal(consoleError.mock.callCount(), 2);
+});
+
 test('mission listing exposes compact summaries and scoped detail API retains evidence', async t => {
   const { factory, url } = await fixture(t, { unchanged: true });
   const id = factory.submit('Please set the answer.');
