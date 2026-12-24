@@ -610,11 +610,11 @@ test('an open linked mission follows its card when a later refresh finds it was 
   await closedPage.goto(`http://127.0.0.1:${server.address().port}/#mission-moving`);
   const details = closedPage.locator('#mission-moving > details');
   await details.and(closedPage.locator('[open]')).waitFor();
-  await details.locator('summary').first().click();
-  await details.evaluate(async card => {
-    if (card.open) throw new Error('The linked mission did not close');
-    card.open = true;
-    await new Promise(resolve => card.addEventListener('toggle', resolve, { once: true }));
+  await details.locator('summary').first().evaluate(summary => {
+    summary.click();
+    if (summary.parentElement.open) throw new Error('The linked mission did not close');
+    summary.click();
+    if (!summary.parentElement.open) throw new Error('The mission did not reopen manually');
   });
   mission.archived = true;
   await details.waitFor({ state: 'detached' });

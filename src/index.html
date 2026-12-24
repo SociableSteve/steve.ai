@@ -670,7 +670,7 @@
       const replies = add(article, 'div');
       replies.className = 'mission-replies';
       const details = add(article, 'details');
-      add(details, 'summary', 'Mission details and execution history');
+      const detailsSummary = add(details, 'summary', 'Mission details and execution history');
       const originalRequest = add(details, 'section');
       originalRequest.className = 'original-request';
       const missionBrief = add(details, 'section');
@@ -753,12 +753,16 @@
       view.failedChecks.setAttribute('aria-label', 'Failed GitHub checks');
       view.events.className = 'execution-history';
       articles.set(mission.id, view);
+      const dismissLink = () => {
+        if (openedMissionLink?.id === mission.id) openedMissionLink = undefined;
+        if (linkedMission?.id === mission.id && linkedMission.provisional) linkedMission.dismissed = true;
+      };
+      detailsSummary.addEventListener('click', () => {
+        if (details.open) dismissLink();
+      });
       details.addEventListener('toggle', () => {
         if (details.open) loadDetails(mission.id, view);
-        else {
-          if (openedMissionLink?.id === mission.id) openedMissionLink = undefined;
-          if (linkedMission?.id === mission.id && linkedMission.provisional) linkedMission.dismissed = true;
-        }
+        else dismissLink();
       });
     }
     view.mission = mission;
