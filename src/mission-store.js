@@ -83,7 +83,8 @@ export function missionStore(data, prices = modelPrices()) {
       OR json_type(body, '$.deferredReplyEvent') = 'object'
   `);
   const conversationSummaries = db.prepare(`
-    SELECT json_remove(body, '$.messages', '$.error', '$.activeReplyAttemptId', '$.deferredReplyEvent', '$.deferredTurnEvents', '$.providerRetryBudget') AS body
+    SELECT json_remove(body, '$.messages', '$.error', '$.activeReplyAttemptId', '$.deferredReplyEvent', '$.deferredTurnEvents',
+      '$.safeReplyRecovery', '$.providerRetryBudget') AS body
     FROM conversation ORDER BY json_extract(body, '$.updatedAt') DESC, rowid DESC
   `);
   const conversationMissions = db.prepare(`
@@ -215,6 +216,8 @@ export function missionStore(data, prices = modelPrices()) {
             !['Product Owner reply interrupted', 'Product Owner reply failed'].includes(event.message) ||
             typeof event.at !== 'string' || !Number.isFinite(Date.parse(event.at)) ||
             typeof event.evidence?.message !== 'string' ||
+            (outcome.safeReplyRecovery !== undefined && (outcome.safeReplyRecovery !== true ||
+              outcome.status !== 'interrupted' || event.message !== 'Product Owner reply interrupted')) ||
             (outcome.deferredTurnEvents !== undefined && (!Array.isArray(outcome.deferredTurnEvents) ||
               outcome.deferredTurnEvents.some(entry => !entry || typeof entry.role !== 'string' ||
                 typeof entry.message !== 'string' || typeof entry.at !== 'string' ||

@@ -148,6 +148,10 @@ ${prLink},[Merged PR](https://example.org/pull/9). ${prLink},[Related](#details)
   assert.equal(await checks.getByRole('link', { name: 'External build' }).getAttribute('href'), 'https://ci.example.com/job/42');
   assert.equal(await checks.getByRole('link').count(), 2);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  mission.blocker.reason = 'GitHub could not start a required check because Actions billing is blocked.';
+  mission.blocker.failure.kind = 'github-actions-billing';
+  await page.getByText('Outstanding issues: GitHub could not start a required check because Actions billing is blocked.').waitFor();
+  assert.equal(await checks.getByRole('link', { name: 'report-ci' }).getAttribute('href'), github);
 });
 
 test('a queued provider cooldown shows the retry time on the mission card', async t => {

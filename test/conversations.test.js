@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { chmod, link, mkdtemp, readFile, rm, mkdir, symlink, writeFile } from 'node:fs/promises';
-import { get } from 'node:http';
+import { createServer, get } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
+import { createAgents } from '../src/agents.js';
 import { createFactory } from '../src/factory.js';
 import { conversations } from '../src/conversations.js';
 import { missionStore } from '../src/mission-store.js';
@@ -248,7 +250,7 @@ test('a persistent log write failure isolates the reply and exposes a recoverabl
   assert.equal(modelCalls, 2);
 });
 
-test('a startup event write failure retains the interrupted attempt without automatically replaying it', async t => {
+test('startup resumes a verified-safe interruption only after deferred evidence is saved', async t => {
   const first = { id: 'first', status: 'working', activeReplyAttemptId: 'interrupted-attempt',
     messages: [{ id: 'source', role: 'Human', text: 'Check report notes.' }] };
   const rows = new Map([[first.id, first]]);
@@ -257,7 +259,7 @@ test('a startup event write failure retains the interrupted attempt without auto
   let modelCalls = 0;
   t.mock.method(console, 'error', () => {});
   const store = {
-    pendingConversations: () => [structuredClone(first)],
+    pendingConversations: () => [...rows.values()].map(row => structuredClone(row)),
     readConversation: id => rows.has(id) ? structuredClone(rows.get(id)) : undefined,
     saveConversation(thread) { rows.set(thread.id, structuredClone(thread)); },
     appendConversationEvent(_id, event, thread) {
@@ -266,19 +268,22 @@ test('a startup event write failure retains the interrupted attempt without auto
       if (thread) rows.set(thread.id, structuredClone(thread));
     }
   };
-  const owner = conversations({
+  const reopen = () => conversations({
     repository: 'example/workspace', base: 'main', recoverOnStartup: true, maxRunMs: 1000,
     store, listMissions: () => [], canResumeMission: () => false,
     async agent() { modelCalls++; return { action: 'reply', text: 'Report notes checked.' }; }
   });
+  const owner = reopen();
   t.after(() => owner.close());
-  assert.equal(owner.get(first.id).status, 'interrupted');
+  assert.equal(owner.get(first.id).status, 'working');
   assert.equal(owner.get(first.id).deferredReplyEvent, undefined);
   assert.equal(rows.get(first.id).deferredReplyEvent.replyAttemptId, first.activeReplyAttemptId);
   assert.equal(modelCalls, 0);
+  await owner.close();
   unavailable = false;
-  owner.retry(first.id);
-  await until(() => owner.get(first.id), item => item.status === 'ready');
+  const recovered = reopen();
+  t.after(() => recovered.close());
+  await until(() => recovered.get(first.id), item => item.status === 'ready');
   assert.equal(evidence[0].replyAttemptId, first.activeReplyAttemptId);
   assert.equal(modelCalls, 1);
 });
@@ -1386,6 +1391,56 @@ test('startup holds a legacy or started reply and preserves its request ID in di
   await owner.close();
 });
 
+test('an abrupt process exit holds the real provider request and exports its client request ID', { timeout: 8000 }, async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-crash-'));
+  t.after(() => rm(data, { recursive: true, force: true }));
+  const received = Promise.withResolvers();
+  let calls = 0;
+  const provider = createServer((request, response) => {
+    request.resume();
+    calls++;
+    if (calls === 1) received.resolve(request.headers['x-client-request-id']);
+    else response.writeHead(500).end();
+  }).listen(0, '127.0.0.1');
+  t.after(() => { provider.closeAllConnections(); return new Promise(resolve => provider.close(resolve)); });
+  await once(provider, 'listening');
+  const endpoint = `http://127.0.0.1:${provider.address().port}/v1/chat/completions`;
+  const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  const script = `
+    import { createAgents } from ${JSON.stringify(new URL('../src/agents.js', import.meta.url).href)};
+    import { conversations } from ${JSON.stringify(new URL('../src/conversations.js', import.meta.url).href)};
+    import { missionStore } from ${JSON.stringify(new URL('../src/mission-store.js', import.meta.url).href)};
+    const [data, endpoint, id] = process.argv.slice(1);
+    const owner = conversations({ store: missionStore(data), repository: 'example/workspace', base: 'main',
+      listMissions: () => [], canResumeMission: () => false, maxRunMs: 6000,
+      agent: createAgents({ apiKey: 'fixture', endpoint }) });
+    owner.create(id);
+    owner.submit(id, 'Check the report.');
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script, data, endpoint, id], { stdio: 'ignore' });
+  t.after(() => child.kill('SIGKILL'));
+  const exit = once(child, 'exit');
+  const clientRequestId = await Promise.race([received.promise, exit.then(() => assert.fail('Provider was not contacted'))]);
+  assert.ok(clientRequestId);
+  child.kill('SIGKILL');
+  assert.deepEqual(await exit, [null, 'SIGKILL']);
+
+  const store = missionStore(data);
+  const owner = conversations({ store, repository: 'example/workspace', base: 'main', recoverOnStartup: true,
+    listMissions: () => [], canResumeMission: () => false, maxRunMs: 1000, agent: createAgents({ apiKey: 'fixture', endpoint }) });
+  const server = web({ conversation: owner, async shutdown() { await owner.close(); store.close(); } },
+    { conversationLogToken: logToken }).listen(0, '127.0.0.1');
+  t.after(() => server.shutdown());
+  await once(server, 'listening');
+  const log = await fetch(`http://127.0.0.1:${server.address().port}/api/conversations/${id}/log`, { headers: logHeaders });
+  assert.equal(log.status, 200);
+  const exported = await log.json();
+  assert.equal(owner.get(id).status, 'blocked');
+  assert.equal(owner.get(id).error.failure.clientRequestId, clientRequestId);
+  assert.equal(exported.events.find(event => event.message === 'Model request started').evidence.clientRequestId, clientRequestId);
+  assert.equal(calls, 1);
+});
+
 test('shutdown keeps an unconfirmed provider outcome blocked after restart', async t => {
   let calls = 0;
   const entered = Promise.withResolvers();
@@ -1426,7 +1481,35 @@ test('a live connection reset keeps an unconfirmed Product Owner request blocked
   assert.equal(blocked.error.failure.code, 'ECONNRESET');
   assert.match(blocked.error.message, /provider request outcome was not saved/);
   const reopened = await f.restart();
-  assert.throws(() => reopened.conversation.retry(id), /requires review/);
+  assert.throws(() => reopened.conversation.retry(id), /unconfirmed provider request outcome requires review/);
+});
+
+test('buffered transport evidence retains the provider request ID and code after a write failure', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-buffered-transport-'));
+  const store = missionStore(data);
+  const owner = conversations({ repository: 'example/workspace', base: 'main', maxRunMs: 1000,
+    listMissions: () => [], canResumeMission: () => false,
+    store: { ...store, appendConversationEvent(id, event, thread) {
+      if (event.message === 'Model transport failed') throw new Error('Temporary write failure');
+      store.appendConversationEvent(id, event, thread);
+    } },
+    async agent(_role, _instructions, _input, { requestStarted, record }) {
+      requestStarted({ clientRequestId: 'original-request' });
+      record('Model transport failed', { kind: 'model-transport', stage: 'request', code: 'ECONNRESET',
+        clientRequestId: 'original-request' });
+    }
+  });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { recursive: true, force: true });
+  });
+  const { id } = owner.create();
+  owner.submit(id, 'Check the report.');
+  const blocked = await until(() => owner.get(id), item => item.status === 'blocked');
+  assert.equal(blocked.error.failure.code, 'ECONNRESET');
+  assert.equal(blocked.error.failure.clientRequestId, 'original-request');
+  assert.throws(() => owner.submit(id, 'Check the report again.'), /unconfirmed provider request outcome requires review/);
 });
 
 test('a stop request that could not be saved leaves the provider outcome protected', async t => {
@@ -1702,7 +1785,9 @@ test('a Product Owner cooldown resumes after its deferred evidence becomes durab
     store: {
       ...store,
       appendConversationEvent(id, event, thread) {
-        if (!eventStorageAvailable && thread?.status === 'waiting-provider') throw new Error('Event storage is unavailable');
+        if (!eventStorageAvailable && event.message === 'Product Owner reply waiting for the provider rate limit') {
+          throw new Error('Event storage is unavailable');
+        }
         store.appendConversationEvent(id, event, thread);
       }
     },
