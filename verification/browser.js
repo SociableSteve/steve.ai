@@ -171,6 +171,25 @@ test('a queued provider cooldown shows the retry time on the mission card', asyn
   await card.getByText(`The model provider paused requests. Delivery resumes after ${formatted}`, { exact: true }).waitFor();
 });
 
+test('the mission card identifies checks that are still pending', async t => {
+  const server = web({
+    listVisible: () => [{
+      id: 'ci-wait', status: 'ci', brief: { objective: 'Verify the report change' },
+      checkProgress: { pendingCount: 4, pending: ['report-ci', 'browser', 'assurance', 'lint'] }
+    }]
+  }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
+  await page.locator('#mission-ci-wait').getByText('Waiting for report-ci, browser, assurance (+1 more)', {
+    exact: true
+  }).waitFor();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+});
+
 test('run log search and role filters retain the complete downloadable history', async t => {
   const id = 'finished-mission';
   const at = '2026-12-23T20:00:00Z';
