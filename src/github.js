@@ -7,8 +7,8 @@ const unsuccessful = new Set(['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACT
 const failure = (kind, message, evidence = {}) => Object.assign(new Error(message), { failure: { kind, ...evidence } });
 const transientRead = error => /HTTP 50[0234]\b|connection reset|TLS handshake timeout|i\/o timeout|temporary failure/i
   .test(error.message);
-const throttledRead = error => /HTTP 429\b/i.test(error.message) ||
-  (/HTTP 403\b/i.test(error.message) && /API rate limit exceeded|exceeded a secondary rate limit/i.test(error.message));
+const throttledRead = error =>
+  /HTTP 429\b|API rate limit exceeded|exceeded a secondary rate limit/i.test(error.message);
 const describeChecks = rollup => (rollup ?? []).map(check => ({
   name: check.name ?? check.context, state: check.conclusion || check.state || check.status,
   url: check.detailsUrl ?? check.targetUrl

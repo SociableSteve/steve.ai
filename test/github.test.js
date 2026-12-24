@@ -222,6 +222,7 @@ test('an unavailable status read defers CI without turning a transport error int
     ['HTTP 502: Bad Gateway', 3],
     ['HTTP 429: Too Many Requests', 1],
     ['You have exceeded a secondary rate limit (HTTP 403)', 1],
+    ['GraphQL: API rate limit exceeded for user ID 1234.', 1],
     ['Resource not accessible by integration (HTTP 403)', 1]
   ]) {
     let reads = 0;
