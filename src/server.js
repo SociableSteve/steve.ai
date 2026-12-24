@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { createAgents } from './agents.js';
 import { createFactory } from './factory.js';
 import { github } from './github.js';
+import { missionOutcome } from './mission-outcome.js';
 import { defaultModel, isModelId, modelPrices } from './models.js';
 
 const page = readFileSync(new URL('./index.html', import.meta.url));
@@ -140,7 +141,7 @@ export function web(factory) {
       // Legacy factory implementations still receive the same strict allow-list projection.
       return json(200, missions.map(mission => ({
         id: mission.id, createdAt: mission.createdAt, updatedAt: mission.updatedAt, status: mission.status,
-        archived: mission.archived, brief: mission.brief, answer: mission.answer, outcome: mission.outcome,
+        archived: mission.archived, brief: mission.brief, answer: mission.answer, outcome: missionOutcome(mission),
         blocker: mission.blocker, currentActivity: mission.currentActivity, progress: mission.progress,
         resumeCount: mission.resumeCount, target: mission.target,
         requestPreview: mission.requestPreview, eventCount: mission.eventCount, conversationId: mission.conversationId,

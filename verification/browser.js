@@ -155,12 +155,15 @@ test('a queued provider cooldown shows the retry time on the mission card', asyn
 test('run log search and role filters retain the complete downloadable history', async t => {
   const id = 'finished-mission';
   const at = '2026-12-23T20:00:00Z';
+  const earlier = 'Proceed with publication once checks are complete.';
   const events = [
     { at, role: 'Engineering', message: 'Shell command', evidence: { output: 'marker in engineering evidence' } },
     { at, role: 'QA', message: 'Independent assessment recorded', evidence: { passed: true } },
+    { at, role: 'Mission Owner', message: 'Reported delivery outcome', evidence: { summary: earlier } },
     { at, role: 'Runtime', message: 'GitHub CI passed' }
   ];
-  const mission = { id, status: 'delivered', brief: { objective: 'Verify report' }, events };
+  const mission = { id, status: 'delivered', brief: { objective: 'Verify report' }, events,
+    outcome: { summary: earlier }, target: { repository: 'example/workspace', base: 'release' } };
   const server = web({
     listSummaries: () => [{ ...mission, events: undefined, eventCount: events.length }],
     history: (_id, after) => ({ ...mission, events: events.slice(after) }),
@@ -172,11 +175,13 @@ test('run log search and role filters retain the complete downloadable history',
   t.after(() => browser.close());
   const page = await browser.newPage();
   await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
+  await page.getByText('GitHub merged the verified change into release.', { exact: true }).waitFor();
+  assert.equal(await page.getByText(earlier, { exact: true }).count(), 0);
   await page.getByText('Mission details and execution history', { exact: true }).click();
   await page.getByText(/^View full run log/).click();
   const history = page.locator('.execution-history');
   await history.getByText(/GitHub CI passed/).waitFor();
-  assert.equal(await history.locator('li').count(), 3);
+  assert.equal(await history.locator('li').count(), 4);
   await page.getByLabel('Search log').fill('marker');
   assert.equal(await history.locator('li').count(), 1);
   assert.match(await history.innerText(), /Engineering · Shell command/);
@@ -184,11 +189,13 @@ test('run log search and role filters retain the complete downloadable history',
   await page.getByText('No matching events').waitFor();
   const link = page.getByRole('link', { name: 'Download full run log' });
   const download = await page.request.get(new URL(await link.getAttribute('href'), page.url()).href);
-  assert.equal((await download.json()).events.length, 3);
+  const log = await download.json();
+  assert.equal(log.events.length, 4);
+  assert.equal(log.events[2].evidence.summary, earlier);
   await page.getByLabel('Search log').fill('');
   assert.match(await history.innerText(), /QA · Independent assessment recorded/);
   await page.getByLabel('Agent or runtime').selectOption('');
-  assert.equal(await history.locator('li').count(), 3);
+  assert.equal(await history.locator('li').count(), 4);
 });
 
 test('mission filters narrow the list and direct links reveal a filtered mission', async t => {
