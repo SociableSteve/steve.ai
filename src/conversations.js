@@ -311,7 +311,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     return { id, title: name };
   }
 
-  async function respond(conversation, controller, deadline, timer) {
+  async function respond(conversation, controller, deadline, timer, hasPriorAttempts) {
     const signal = controller.signal;
     const replyAttemptId = conversation.activeReplyAttemptId;
     const replyChainId = conversation.replyChainId;
@@ -471,6 +471,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       delete complete.replyChainId;
       delete complete.inspectionSelection;
       function deliveryEvents() {
+        if (!hasPriorAttempts) return turnEvents;
         const prior = store.previousReplyEvents?.(conversation.id, sourceMessageId, replyChainId, replyAttemptId) ?? [];
         return [...prior, ...turnEvents];
       }
@@ -653,6 +654,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     conversation.status = 'working';
     conversation.updatedAt = new Date().toISOString();
     conversation.activeReplyAttemptId = randomUUID();
+    const hasPriorAttempts = Boolean(conversation.replyChainId);
     conversation.replyChainId ??= randomUUID();
     delete conversation.safeReplyRecovery;
     delete conversation.error;
@@ -665,7 +667,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     if (activeMs <= 0) controller.abort(new Error('The Product Owner response reached the time limit.'));
     const timer = setTimeout(() => controller.abort(new Error('The Product Owner response reached the time limit.')), activeMs);
     timer.unref();
-    const task = Promise.resolve().then(() => respond(conversation, controller, deadline, timer));
+    const task = Promise.resolve().then(() => respond(conversation, controller, deadline, timer, hasPriorAttempts));
     pending.set(conversation.id, { controller, task, conversation });
     return conversation.id;
   }

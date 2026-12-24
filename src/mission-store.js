@@ -65,6 +65,9 @@ export function missionStore(data, prices = modelPrices()) {
     CREATE INDEX IF NOT EXISTS conversation_event_attempt ON conversation_event (
       conversation_id, json_extract(body, '$.replyAttemptId'), sequence DESC
     );
+    CREATE INDEX IF NOT EXISTS conversation_event_chain ON conversation_event (
+      conversation_id, json_extract(body, '$.sourceMessageId'), json_extract(body, '$.replyChainId'), sequence
+    );
     CREATE UNIQUE INDEX IF NOT EXISTS conversation_event_identity ON conversation_event (
       conversation_id, json_extract(body, '$.eventId')
     );
@@ -95,7 +98,7 @@ export function missionStore(data, prices = modelPrices()) {
     ORDER BY sequence DESC
   `);
   const previousReplyEvents = db.prepare(`
-    SELECT body FROM conversation_event
+    SELECT body FROM conversation_event INDEXED BY conversation_event_chain
     WHERE conversation_id = ? AND json_extract(body, '$.sourceMessageId') = ?
       AND json_extract(body, '$.replyChainId') = ? AND json_extract(body, '$.replyAttemptId') <> ?
       AND json_extract(body, '$.role') = 'Product Owner'

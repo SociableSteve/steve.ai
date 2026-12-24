@@ -2240,6 +2240,38 @@ test('a longer inspection cooldown resumes at the saved inspection after restart
   assert.equal(inspections, 2);
 });
 
+test('prior reply evidence uses all chain lookup keys and keeps saved sequence order', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-chain-query-'));
+  const prepare = DatabaseSync.prototype.prepare;
+  let plan;
+  t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
+    if (sql.includes('INDEXED BY conversation_event_chain')) {
+      plan = prepare.call(this, `EXPLAIN QUERY PLAN ${sql}`).all('thread', 'source', 'chain', 'latest');
+    }
+    return prepare.call(this, sql);
+  });
+  const store = missionStore(data);
+  t.after(async () => {
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  store.saveConversation({ id: 'thread' });
+  store.saveConversation({ id: 'other-thread' });
+  const turn = {
+    role: 'Product Owner', message: 'Model response', replyAttemptId: 'earlier', replyChainId: 'chain', sourceMessageId: 'source'
+  };
+  store.appendConversationEvent('other-thread', { ...turn, eventId: 'different-thread' });
+  store.appendConversationEvents('thread', [
+    { ...turn, eventId: 'first' }, { ...turn, eventId: 'different-source', sourceMessageId: 'other' },
+    { ...turn, eventId: 'different-chain', replyChainId: 'other' },
+    { ...turn, eventId: 'saved-second' }, { ...turn, eventId: 'latest', replyAttemptId: 'latest' }
+  ]);
+  assert.deepEqual(store.previousReplyEvents('thread', 'source', 'chain', 'latest').map(event => event.eventId),
+    ['first', 'saved-second']);
+  assert.equal(plan.length, 1);
+  assert.match(plan[0].detail, /SEARCH conversation_event USING INDEX conversation_event_chain \(conversation_id=\? AND <expr>=\? AND <expr>=\?\)/);
+});
+
 test('a commissioned mission keeps model evidence from safe startup recovery', async t => {
   const data = await mkdtemp(join(tmpdir(), 'steve-conversation-recovered-delivery-'));
   const store = missionStore(data);
