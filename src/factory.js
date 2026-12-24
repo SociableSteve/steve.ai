@@ -2,6 +2,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { missionOutcome } from './mission-outcome.js';
 import { isActivity, missionStore } from './mission-store.js';
 import { run } from './process.js';
 import { conversations, validBrief } from './conversations.js';
@@ -125,6 +126,7 @@ An API policy or unclassified rejection always requires review and is never a re
 
   function phase(mission, status, role, message, evidence) {
     mission.status = status;
+    if (status === 'delivered' || status === 'satisfied') mission.outcome = missionOutcome(mission);
     if (['delivered', 'satisfied', 'answered', 'cancelled'].includes(status)) delete mission.pendingOperatorRequest;
     record(mission, role, message, evidence);
   }
@@ -366,8 +368,6 @@ Optionally include engineeringModel or qaModel and a modelReason when assigning 
           if (signal.reason === stopping) throw stopping;
           mission.deployment = { state: 'unconfirmed', reason: error.message };
         }
-        const reported = mission.events.findLast(event => event.message === 'Reported delivery outcome');
-        mission.outcome ??= { summary: reported?.evidence?.summary };
         phase(mission, 'delivered', 'Runtime', 'Delivery merged. Deployment outcome recorded separately.', mission.deployment);
       }
       async function reconcileMerge() {
@@ -853,7 +853,6 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           }
           if (await git(engineering, 'rev-parse', `${mission.candidate}^{tree}`) ===
               await git(engineering, 'rev-parse', `${currentBase()}^{tree}`)) {
-            mission.outcome = { summary: outcome.summary };
             phase(mission, 'satisfied', 'Runtime', 'Verified that the configured base already satisfies the brief');
             return;
           }
