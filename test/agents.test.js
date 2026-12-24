@@ -443,13 +443,31 @@ test('a short conversation rate limit is deferred for durable scheduling', async
   const agent = createAgents({ apiKey: 'fixture', retryTransient: true });
   const events = [];
   await assert.rejects(agent('Product Owner', 'Discuss the product.', {}, {
-    durableProviderCooldown: true, record: (message, evidence) => events.push({ message, evidence })
+    providerRetryMode: 'durable', record: (message, evidence) => events.push({ message, evidence })
   }), error => {
     assert.equal(error.failure.retryDeferred, true);
     assert.equal(Date.parse(error.failure.rateLimitRetryAt) - Date.parse(error.failure.receivedAt), 20_000);
     assert.equal(events.at(-1).evidence.rateLimitRetryAt, error.failure.rateLimitRetryAt);
     return true;
   });
+});
+
+test('a short inspection rate limit retries inside the current model execution', async t => {
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (++calls === 1) return Response.json({ error: { code: 'rate_limit_exceeded' } }, {
+      status: 429, headers: { 'retry-after': '0.01' }
+    });
+    return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
+  });
+  const agent = createAgents({ apiKey: 'fixture', retryTransient: true, maxTurns: 2 });
+  const events = [];
+  assert.deepEqual(await agent('Product Owner', 'Inspect the repository.', {}, {
+    directory: '/fixture', providerRetryMode: 'inline', record: (message, evidence) => events.push({ message, evidence })
+  }), { ok: true });
+  assert.equal(calls, 2);
+  assert.equal(events[0].evidence.retryInMs, 1000);
+  assert.equal(events[0].evidence.rateLimitRetryAt, undefined);
 });
 
 test('a long provider cooldown is available only for an explicit, bounded rate limit', async t => {

@@ -5,11 +5,14 @@ export const providerWaitEvent = 'Product Owner reply waiting for the provider r
 export function validProviderRetryBudget(budget) {
   return Number.isSafeInteger(budget?.calls) && budget.calls >= 0 &&
     Number.isSafeInteger(budget.remainingMs) && budget.remainingMs >= 0 &&
-    Number.isSafeInteger(budget.cooldowns) && budget.cooldowns > 0 && budget.cooldowns <= providerCooldownLimit;
+    Number.isSafeInteger(budget.cooldowns) && budget.cooldowns > 0 && budget.cooldowns <= providerCooldownLimit &&
+    (budget.attemptIds === undefined || Array.isArray(budget.attemptIds) && budget.attemptIds.length <= budget.cooldowns &&
+      budget.attemptIds.every(id => typeof id === 'string' && id.length > 0) &&
+      new Set(budget.attemptIds).size === budget.attemptIds.length);
 }
 
 export function matchesSavedProviderWait(conversation, outcome) {
-  return outcome.status === 'waiting-provider' && conversation?.status === 'waiting-provider' &&
+  return outcome?.status === 'waiting-provider' && conversation?.status === 'waiting-provider' &&
     !conversation.activeReplyAttemptId && conversation.providerRetryAt === outcome.providerRetryAt &&
     conversation.messages?.at(-1)?.id === outcome.event.sourceMessageId;
 }

@@ -94,6 +94,14 @@ export function missionStore(data, prices = modelPrices()) {
     WHERE conversation_id = ? AND json_extract(body, '$.replyAttemptId') = ?
     ORDER BY sequence DESC
   `);
+  const providerRetryEvents = db.prepare(`
+    SELECT body FROM conversation_event
+    WHERE conversation_id = ? AND json_extract(body, '$.sourceMessageId') = ?
+      AND json_extract(body, '$.replyAttemptId') IN (SELECT value FROM json_each(?))
+      AND json_extract(body, '$.role') = 'Product Owner'
+      AND json_extract(body, '$.message') NOT IN ('Model request started', 'Shell command started')
+    ORDER BY sequence
+  `);
   const allConversations = db.prepare(`
     SELECT body FROM conversation WHERE json_extract(body, '$.status') IN ('working', 'waiting-provider')
       OR json_type(body, '$.deferredReplyEvent') = 'object'
@@ -361,6 +369,7 @@ export function missionStore(data, prices = modelPrices()) {
     appendConversationEvents,
     appendConversationEvent: (id, event, updatedConversation) => appendConversationEvents(id, [event], updatedConversation),
     conversationEvents: id => eventSnapshot(id, lastConversationEvent, conversationEventBatch),
+    providerRetryEvents: (id, sourceId, attempts) => providerRetryEvents.all(id, sourceId, JSON.stringify(attempts)).map(parse),
     readConversation: id => {
       const row = getConversation.get(id);
       return row && parse(row);

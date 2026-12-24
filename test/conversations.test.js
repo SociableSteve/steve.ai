@@ -2199,6 +2199,80 @@ function replyRateLimit(delayMs) {
   } });
 }
 
+test('a commissioned mission inherits automatic attempts from its own reply only', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-delivery-attempts-'));
+  const store = missionStore(data);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  let calls = 0;
+  let deliveredEvents;
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', maxRunMs: 1000, store, listMissions: () => [],
+    canResumeMission: () => false,
+    commission(thread, _reply, _brief, events) { deliveredEvents = events; store.saveConversation(thread); },
+    async agent(_role, _instructions, _input, { beforeModel, record }) {
+      beforeModel();
+      calls++;
+      record('Model response', { requestId: `attempt-${calls}`, usage: { prompt_tokens: 10, completion_tokens: 1 } });
+      if (calls === 1) throw new Error('The first reply failed');
+      if (calls === 2) throw replyRateLimit(300);
+      return { action: 'commission', text: 'Commissioned the work.', brief };
+    }
+  });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  const { id } = owner.create();
+  owner.submit(id, 'Build the report.');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(owner.get(id).status, 'failed');
+  owner.retry(id);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(owner.get(id).status, 'waiting-provider');
+  t.mock.timers.tick(301);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(owner.get(id).status, 'ready');
+  assert.deepEqual(deliveredEvents.map(event => event.evidence.requestId), ['attempt-2', 'attempt-3']);
+});
+
+test('conversation exports show a journaled cooldown while reconciliation waits on SQLite', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-parked-export-'));
+  const store = missionStore(data);
+  const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  const attempt = 'waiting-attempt';
+  const failure = replyRateLimit(5000).failure;
+  const retryAt = failure.rateLimitRetryAt;
+  const budget = { calls: 1, remainingMs: 500, cooldowns: 1, attemptIds: [attempt] };
+  const event = { eventId: 'waiting-event', replyAttemptId: attempt, sourceMessageId: 'source', role: 'Runtime',
+    at: failure.receivedAt, message: 'Product Owner reply waiting for the provider rate limit', evidence: { retryAt, failure } };
+  store.saveConversation({ id, status: 'waiting-provider', providerRetryAt: retryAt, providerRetryBudget: budget,
+    messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }] });
+  store.saveUnresolvedReply(id, { status: 'waiting-provider', providerRetryAt: retryAt, providerRetryBudget: budget, event });
+  let failRead = true;
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', recoverOnStartup: true, listMissions: () => [],
+    store: { ...store, readConversation(...args) {
+      if (failRead) {
+        failRead = false;
+        throw new Error('Conversation read temporarily unavailable');
+      }
+      return store.readConversation(...args);
+    } }
+  });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  const log = owner.log(id);
+  assert.equal(log.thread.outcomeUnresolved, true);
+  assert.equal(log.thread.status, 'waiting-provider');
+  assert.equal(log.thread.providerRetryAt, retryAt);
+  assert.equal(log.thread.error, undefined);
+  assert.deepEqual([...log.events], [event]);
+});
+
 test('a rate-limited Product Owner reply resumes across restart without duplicating the message', async t => {
   let calls = 0;
   const f = await fixture(t, async (_role, _instructions, input, { beforeModel }) => {
@@ -2667,7 +2741,7 @@ test('a stop saved between a provider rejection and reply cleanup survives resta
   const id = '5a042d8f-6f81-465a-ab2a-3531604ae22b';
   store.saveConversation({ id, status: 'waiting-provider', cancelRequested: true,
     providerRetryAt: new Date(Date.now() - 1).toISOString(),
-    providerRetryBudget: { calls: 1, remainingMs: 1000, cooldowns: 1 },
+    providerRetryBudget: { calls: 1, remainingMs: 1000, cooldowns: 1, attemptIds: ['stopped-attempt'] },
     messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }] });
   const owner = conversations({ store, repository: 'example/workspace', base: 'main', recoverOnStartup: true,
     listMissions: () => [], maxRunMs: 1000, agent() { assert.fail('A stopped reply must never auto-resume'); } });
@@ -2679,6 +2753,9 @@ test('a stop saved between a provider rejection and reply cleanup survives resta
   assert.equal(owner.get(id).status, 'interrupted');
   assert.equal(owner.get(id).error.message, 'The Product Owner reply was stopped.');
   assert.equal(store.readConversation(id).providerRetryBudget, undefined);
+  const events = [...store.conversationEvents(id)];
+  assert.equal(events.at(-1).message, 'Product Owner reply interrupted');
+  assert.equal(events.at(-1).replyAttemptId, 'stopped-attempt');
 });
 
 test('stopping a Product Owner cooldown leaves its original request available for an explicit retry', async t => {
