@@ -77,7 +77,7 @@ An explicit GitHub PR URL from the configured repository can also supply status,
 
 For each reply, the runtime can read up to three distinct configured-repository issues referenced in recent human messages, starting with the latest turn. References can be issue URLs, qualified issue numbers, or `#number`. The runtime supplies bounded issue details as evidence and marks failed lookups as unavailable. Issue lookups do not change the repository or start delivery on their own.
 
-The runtime keeps conversations, mission state, and sequenced mission events in SQLite. Mission Control reads summaries and requests details on demand. Run logs preserve individual model and shell events. Estimated usage is aggregated by run and agent role when token counts and model rates are available.
+The runtime keeps conversations, mission state, and sequenced mission events in SQLite. Mission Control reads summaries and requests details on demand. It uses sequence-based pages for recent and older events and reads the full history when a search or role filter needs it. Run logs preserve individual model and shell events. Model usage, estimated cost and the number of executions per role are aggregated with the event append. The card and breakdown table can read these totals without loading the run history.
 
 ## Delivery coordination
 
