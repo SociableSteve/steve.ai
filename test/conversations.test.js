@@ -2207,8 +2207,8 @@ test('startup honors the saved deadline of a short inspection retry', async t =>
   const attempt = 'inspection-attempt';
   const failure = replyRateLimit(300).failure;
   store.saveConversation({ id, status: 'working', activeReplyAttemptId: attempt, replyChainId: 'same-reply',
-    inspectionSelection: {}, messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }],
-    inlineProviderCooldown: {
+    inspectionSelection: {}, recoveredOnStartup: true,
+    messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }], inlineProviderCooldown: {
       state: { status: 'waiting-provider', providerRetryAt: failure.rateLimitRetryAt,
         providerRetryBudget: { calls: 2, remainingMs: 500, cooldowns: 1, attemptIds: [attempt] } },
       failure
@@ -2520,6 +2520,27 @@ test('shutdown persists an exhausted cooldown budget instead of recovering the r
   assert.equal(failed.status, 'failed');
   assert.match(failed.error.message, /exhausted the reply retry budget/);
   assert.equal(calls, 3);
+});
+
+test('a saved provider wait survives the reply timer expiring during cleanup', async t => {
+  let calls = 0;
+  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel, requestStarted, record }) => {
+    beforeModel();
+    requestStarted({ model: 'fixture' });
+    if (++calls === 1) {
+      const error = replyRateLimit(500);
+      record('Model request rejected', error.failure);
+      await delay(180);
+      throw error;
+    }
+    return { action: 'reply', text: 'The report is ready.' };
+  }, undefined, { maxRunMs: 125 });
+  const { id } = await f.create();
+  await f.send(id, 'Check the report.');
+  await until(() => f.detail(id), thread => thread.status === 'waiting-provider');
+  const ready = await until(() => f.detail(id), thread => thread.status !== 'waiting-provider');
+  assert.equal(ready.status, 'ready', ready.error?.message);
+  assert.equal(calls, 2);
 });
 
 test('a durable response checkpoints the active time spent after a provider cooldown', async t => {

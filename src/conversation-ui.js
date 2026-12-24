@@ -225,9 +225,10 @@
     target.hidden = !thread?.target?.repository;
     target.textContent = thread?.target ? `${thread.target.repository} · ${thread.target.base}` : '';
     renderLogLink(thread ?? undefined);
-    status.textContent = thread?.status === 'working' ?
-      (thread.cancelRequested ? 'Stopping the reply…' : 'Product Owner is working…') :
-      thread?.status === 'waiting-provider' ? `Provider rate limit. Will retry at ${new Date(thread.providerRetryAt).toLocaleTimeString()}.` : '';
+    if (thread?.status === 'working' && thread.cancelRequested) status.textContent = 'Stopping the reply…';
+    else if (thread?.providerRetryAt && ['working', 'waiting-provider'].includes(thread.status)) {
+      status.textContent = `Provider rate limit. Will retry at ${new Date(thread.providerRetryAt).toLocaleTimeString()}.`;
+    } else status.textContent = thread?.status === 'working' ? 'Product Owner is working…' : '';
     empty.hidden = Boolean(thread?.messages.length);
     renderConversationError(thread);
     updateControls();

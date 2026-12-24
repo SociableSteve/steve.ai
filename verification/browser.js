@@ -852,6 +852,10 @@ test('a waiting Product Owner reply shows when it will retry and can be stopped'
   await page.goto(`http://127.0.0.1:${server.address().port}/#conversation/throttled`);
   await page.getByText(/Provider rate limit. Will retry at/).waitFor();
   assert.equal(await page.getByRole('button', { name: 'Send message', exact: true }).isDisabled(), true);
+  thread.status = 'working';
+  await page.reload();
+  await page.getByText(/Provider rate limit. Will retry at/).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Send message', exact: true }).isDisabled(), true);
   const stop = page.getByRole('button', { name: 'Stop reply', exact: true });
   await stop.click();
   await page.getByRole('button', { name: 'Retry reply', exact: true }).waitFor();

@@ -6,7 +6,11 @@ import { matchesSavedProviderWait, providerCooldownLimit, providerRetryTime, pro
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const publicThread = ({ activeReplyAttemptId, deferredReplyEvent, deferredTurnEvents, providerRetryBudget,
-  safeReplyRecovery, providerEvidencePending, replyChainId, inspectionSelection, inlineProviderCooldown, ...thread }) => thread;
+  safeReplyRecovery, providerEvidencePending, replyChainId, inspectionSelection, inlineProviderCooldown, ...thread }) => {
+  const inlineRetryAt = inlineProviderCooldown?.state?.providerRetryAt;
+  return thread.status === 'working' && Date.parse(inlineRetryAt) > Date.now()
+    ? { ...thread, providerRetryAt: inlineRetryAt } : thread;
+};
 const providerWait = 'waiting-provider';
 const stoppedReply = 'The Product Owner reply was stopped.';
 const pendingQuestion = mission => mission.status === 'clarification' && !mission.archived && mission.productQuestion;
@@ -188,7 +192,9 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const shouldRecover = !blocked && canRecoverReply(conversation);
     const { inlineProviderCooldown, activeReplyAttemptId } = conversation;
     delete conversation.inlineProviderCooldown;
-    if (shouldRecover && inlineProviderCooldown && activeReplyAttemptId) {
+    const mayResumeWait = !blocked && recoverOnStartup && !conversation.cancelRequested && matchesTarget(conversation) &&
+      source?.role === 'Human';
+    if (mayResumeWait && inlineProviderCooldown && activeReplyAttemptId) {
       persistProviderCooldown(conversation, inlineProviderCooldown.state, inlineProviderCooldown.failure, activeReplyAttemptId, source?.id);
       return;
     }
@@ -525,7 +531,8 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         const remainingMs = Math.floor(deadline - performance.now());
         delete conversation.inlineProviderCooldown;
         const cooldown = savedCooldown ?? inlineCooldown?.state ?? cooldownState(providerFailure);
-        if (!reply && !cancelled && !requiresReview && (!signal.aborted || closed) && cooldown) {
+        const persistedWait = (savedCooldown ?? inlineCooldown?.state)?.status === providerWait;
+        if (!reply && !cancelled && !requiresReview && cooldown && (!signal.aborted || closed || persistedWait)) {
           persistProviderCooldown(conversation, cooldown, failure, replyAttemptId, sourceMessageId);
           return;
         }
@@ -809,6 +816,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         providerRetryAt: stopped ? undefined : providerRetryAt, providerRetryBudget: stopped ? undefined : providerRetryBudget ?? saved.providerRetryBudget };
       delete restored.activeReplyAttemptId;
       delete restored.providerEvidencePending;
+      delete restored.inlineProviderCooldown;
       delete restored.cancelRequested;
       const stopEvent = stopped && waiting ? stopCooldownEvent(restored, event) : undefined;
       if (stopEvent) restored.deferredTurnEvents = [...(deferredTurnEvents ?? []), event];
