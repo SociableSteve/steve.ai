@@ -1,6 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { run } from './process.js';
 
+const explicitDenial = /invalid username or token|authentication failed/i;
+const credentialChallenge = /could not read username/i;
 const retryableReads = new Set(['ls-remote', 'fetch']);
 const networkOperations = new Set(['clone', 'fetch', 'ls-remote', 'push']);
 
@@ -32,7 +34,7 @@ export function gitTransport(remote, { environment = process.env, execute = run 
         if (useAuthorization) {
           error.message = error.message.replaceAll(token, '[redacted]').replaceAll(authorization, '[redacted]');
         }
-        if (forGitHub && /Invalid username or token|Authentication failed|could not read Username/i.test(error.message)) {
+        if (forGitHub && (explicitDenial.test(error.message) || credentialChallenge.test(error.message))) {
           error.failure = { kind: 'github-git-authentication', operation: command };
         }
         throw error;
@@ -42,7 +44,7 @@ export function gitTransport(remote, { environment = process.env, execute = run 
     try { return await invoke(); }
     catch (error) {
       if (!retryableReads.has(command) || error.failure?.kind !== 'github-git-authentication' ||
-          !/could not read Username/i.test(error.message)) throw error;
+          explicitDenial.test(error.message) || !credentialChallenge.test(error.message)) throw error;
       await delay(200, undefined, { signal: options?.signal });
       return invoke(['-c', 'http.version=HTTP/1.1']);
     }

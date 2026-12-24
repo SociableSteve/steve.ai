@@ -82,7 +82,7 @@ test('a definitive auth denial is reported immediately and a failed challenge re
     environment: {},
     execute() {
       calls++;
-      throw new Error(ambiguous ? 'fatal: could not read Username' : 'Invalid username or token');
+      throw new Error(ambiguous ? 'fatal: could not read Username' : 'Invalid username or token; fatal: could not read Username');
     }
   });
   const args = ['fetch', '--no-tags', '--', remote, 'refs/heads/main'];
