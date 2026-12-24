@@ -772,7 +772,7 @@ test('a repository question returns the Product Owner answer without a delivery 
   const id = await submit(url, 'What does this repo do?');
   const mission = await waitFor(factory, id, ['answered', 'blocked']);
   assert.equal(mission.status, 'answered', JSON.stringify(mission.events));
-  const [visible] = await (await fetch(`${url}/api/missions`)).json();
+  const [visible] = await (await fetch(`${url}/api/missions?archived=true`)).json();
   assert.equal(visible.answer, 'The repository contains answer.txt with the value 42.');
   assert.deepEqual(calls, ['Product Owner', 'Product Owner']);
   assert.deepEqual(mission.events.at(-1).evidence, { repository: 'owner/test', commit: initial });
@@ -2022,6 +2022,38 @@ test('active target reconciliation integrates the newest tip and obtains fresh Q
   assert.equal(mission.assurance.candidate, mission.candidate);
 });
 
+for (const [status, options] of [['delivered', {}], ['satisfied', { unchanged: true }]]) {
+  test(`completed ${status} missions archive and remain accessible after restart`, async t => {
+    const f = await fixture(t, options);
+    const id = await submit(f.url);
+    const completed = await waitFor(f.factory, id, [status, 'blocked']);
+    assert.equal(completed.status, status, JSON.stringify(completed.blocker));
+    assert.equal(completed.archived, true);
+    assert.equal(f.factory.listVisible().some(mission => mission.id === id), false);
+    assert.equal(f.factory.listVisible(true).some(mission => mission.id === id), true);
+    const summaries = f.factory.listSummaries(true);
+    assert.ok(summaries.some(mission => mission.id === id && mission.archived === true));
+
+    const restarted = await f.restart();
+    const archivedSummary = restarted.listSummaries(true).find(mission => mission.id === id);
+    assert.equal(archivedSummary?.status, status);
+    assert.equal(archivedSummary?.archived, true);
+    assert.equal(restarted.listVisible().some(mission => mission.id === id), false);
+    assert.equal(restarted.listVisible(true).some(mission => mission.id === id), true);
+    const restoredDetail = restarted.detail(id);
+    assert.equal(restoredDetail?.status, status);
+    assert.equal(restoredDetail?.archived, true);
+  });
+}
+
+test('active missions are not automatically archived', async t => {
+  const f = await fixture(t, { slowBriefing: true });
+  const id = f.factory.submit('Complete a delivery mission.');
+  const active = await waitFor(f.factory, id, ['briefing']);
+  assert.notEqual(active.archived, true);
+  assert.equal(f.factory.listVisible().some(mission => mission.id === id), true);
+});
+
 test('archive is limited to terminal missions and preserves the complete mission record', async (t) => {
   const f = await fixture(t);
   const id = f.factory.submit('What does this repo do?');
@@ -2030,11 +2062,13 @@ test('archive is limited to terminal missions and preserves the complete mission
   assert.match((await archiveResponse.json()).error, /Only terminal missions/);
   const completed = await waitFor(f.factory, id, ['answered']);
   const before = structuredClone(completed);
+  assert.equal(before.archived, true);
   assert.throws(() => f.factory.archive('missing'), /Only terminal missions/);
-  assert.equal(f.factory.listVisible().some(mission => mission.id === id), true);
+  assert.equal(f.factory.listVisible().some(mission => mission.id === id), false);
+  assert.equal(f.factory.listVisible(true).some(mission => mission.id === id), true);
   f.factory.archive(id);
   const archived = f.factory.list().find(mission => mission.id === id);
-  assert.deepEqual(Object.fromEntries(Object.entries(archived).filter(([key]) => key !== 'archived')), before);
+  assert.deepEqual(archived, before);
   assert.equal(f.factory.listVisible().some(mission => mission.id === id), false);
   assert.equal(f.factory.listVisible(true).some(mission => mission.id === id), true);
   const restarted = await f.restart();
@@ -2096,7 +2130,7 @@ test('mission listing exposes compact summaries and scoped detail API retains ev
   const { factory, url } = await fixture(t, { unchanged: true });
   const id = factory.submit('Please set the answer.');
   await waitFor(factory, id, ['satisfied']);
-  const summaryResponse = await fetch(`${url}/api/missions`);
+  const summaryResponse = await fetch(`${url}/api/missions?archived=true`);
   assert.equal(summaryResponse.status, 200);
   const summaries = await summaryResponse.json();
   assert.ok(summaries.some(item => item.id === id && item.status));
