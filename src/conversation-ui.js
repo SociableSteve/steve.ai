@@ -343,24 +343,10 @@
     const inactive = showMissions ? conversationsNav : missionsNav;
     active.setAttribute('aria-current', 'page');
     inactive.removeAttribute('aria-current');
+    setMissionLink(hash);
     if (showMissions) {
-      try {
-        if (await refresh() === false) return;
-        if (hash.startsWith('#mission-') && location.hash === hash) {
-          const id = decodeURIComponent(hash.slice('#mission-'.length));
-          let article = articles.get(id)?.article;
-          if (!article) {
-            if (await showArchive(!showingArchived) === false) return;
-            article = articles.get(id)?.article;
-          }
-          if (article) {
-            revealMission(article);
-            const details = article.querySelector('details');
-            if (details) details.open = true;
-            article.scrollIntoView({ block: 'start' });
-          }
-        }
-      } catch (error) { byId('error').textContent = error.message; }
+      try { await refresh(); }
+      catch (error) { byId('error').textContent = error.message; }
     } else {
       let id;
       try { id = hash.startsWith('#conversation/') ? decodeURIComponent(hash.slice('#conversation/'.length)) : null; }
@@ -474,5 +460,6 @@
   window.addEventListener('hashchange', route);
   void route();
   pollVisibleWorkspace(conversationWorkspace, load, refreshStatus, 'Live conversation updates are unavailable. Retrying…');
-  pollVisibleWorkspace(missionsWorkspace, refresh, missionRefreshStatus, 'Live mission updates are unavailable. Retrying…');
+  pollVisibleWorkspace(missionsWorkspace, () => refresh({ reuseLookup: true }), missionRefreshStatus,
+    'Live mission updates are unavailable. Retrying…');
 })();
