@@ -255,6 +255,45 @@ test('a conversation can be renamed and retains its transcript', async t => {
   assert.equal(await page.getByText('Keep this conversation', { exact: true }).count(), 1);
 });
 
+test('conversation search narrows the list without changing the open transcript', async t => {
+  const threads = [
+    { id: 'ops', title: 'Operations', status: 'ready', target: { repository: 'example/reporting', base: 'main' },
+      messages: [{ role: 'Human', text: 'Check the test results' }] },
+    { id: 'release', title: 'Release plan', status: 'ready', target: { repository: 'example/dashboard', base: 'main' }, messages: [] },
+    { id: 'qa', title: 'Quality goals', status: 'ready', target: { repository: 'example/dashboard', base: 'candidate' }, messages: [] }
+  ];
+  const server = web({
+    conversation: {
+      list: () => threads,
+      get: (id, after) => {
+        const thread = threads.find(item => item.id === id);
+        return { ...thread, messages: thread.messages.slice(after) };
+      }
+    }
+  }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await page.goto(`http://127.0.0.1:${server.address().port}/#conversation/ops`);
+  const transcript = page.getByText('Check the test results', { exact: true });
+  await transcript.waitFor();
+  const search = page.getByRole('searchbox', { name: 'Search conversations' });
+  const links = page.getByRole('navigation', { name: 'Recent conversations' }).getByRole('link');
+  await search.fill('RELEASE');
+  assert.deepEqual(await links.allTextContents(), ['Release plan']);
+  await search.fill('candidate dashboard');
+  assert.deepEqual(await links.allTextContents(), ['Quality goals']);
+  await search.fill('missing');
+  await page.getByText('No conversations match your search.', { exact: true }).waitFor();
+  assert.equal(await transcript.count(), 1);
+  await search.fill('');
+  assert.equal(await links.count(), 3);
+  assert.equal(await page.getByRole('link', { name: 'Operations', exact: true }).getAttribute('aria-current'), 'page');
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+});
+
 test('a conversational answer sends the question displayed with the linked mission', async t => {
   const missionId = '694971bc-90e3-4d21-a229-bfb8cf7be42d';
   const questionId = 'ea98f6ae-397e-4a3d-bf3d-15b7a6e84b4d';
