@@ -14,11 +14,21 @@ class Element {
   }
   append(node) { if (typeof node === 'string') node = new TextNode(node); node.parentNode = this; this.children.push(node); }
   prepend(node) { if (typeof node === 'string') node = new TextNode(node); node.parentNode = this; this.children.unshift(node); }
+  insertBefore(node, sibling) {
+    node.remove();
+    const index = sibling === null ? this.children.length : this.children.indexOf(sibling);
+    this.children.splice(index, 0, node);
+    node.parentNode = this;
+  }
+  get nextSibling() {
+    return this.parentNode?.children[this.parentNode.children.indexOf(this) + 1] ?? null;
+  }
   replaceChildren() { this.children = []; }
   remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); }
   setAttribute(name, value) { this.attributes[name] = value; }
   removeAttribute(name) { delete this.attributes[name]; }
   addEventListener(name, callback) { this.listeners ??= {}; this.listeners[name] = callback; }
+  removeEventListener(name) { delete this.listeners?.[name]; }
   querySelector(selector) {
     const match = node => selector === '[data-cancel]' ? node.dataset?.cancel !== undefined :
       selector === '[data-resume]' ? node.dataset?.resume !== undefined : selector === 'form' ? node.tagName === 'form' : false;
@@ -99,6 +109,10 @@ test('mission summary remains compact and fetches scoped details only on demand'
   const runLog = details.children.find(child => child.tagName === 'details');
   runLog.open = true;
   runLog.listeners.toggle();
+  const list = runLog.children.find(child => child.tagName === 'ol');
+  const evidence = list.children[0].children.find(child => child.tagName === 'details');
+  evidence.open = true;
+  evidence.listeners.toggle();
   assert.match(treeText(details), /specific execution proof/);
   context.render({ ...mission, status: 'delivered' });
   assert.equal(root.children.length, 1);
@@ -178,6 +192,10 @@ test('details load errors are surfaced and can be retried by reopening the panel
   const runLog = details.children.find(child => child.tagName === 'details');
   runLog.open = true;
   runLog.listeners.toggle();
+  const list = runLog.children.find(child => child.tagName === 'ol');
+  const evidence = list.children[0].children.find(child => child.tagName === 'details');
+  evidence.open = true;
+  evidence.listeners.toggle();
   assert.match(treeText(details), /retry proof/);
 });
 
