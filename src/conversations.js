@@ -516,6 +516,10 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       delete conversation.deferredReplyEvent;
       delete conversation.deferredTurnEvents;
       unsaved.delete(conversation.id);
+      if (event.replyAttemptId && uncertainReplies.get(conversation.id)?.event?.replyAttemptId === event.replyAttemptId) {
+        uncertainReplies.delete(conversation.id);
+        reconcileAfter.delete(conversation.id);
+      }
       clearReplyJournal(conversation.id);
       return true;
     } catch (error) {

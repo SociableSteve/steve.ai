@@ -32,6 +32,23 @@ const brief = {
 const logToken = 'fixture-conversation-log-token';
 const logHeaders = { Authorization: 'Basic ' + Buffer.from('operator:' + logToken).toString('base64') };
 
+test('an export store failure returns 503 and malformed encoding returns 400', async t => {
+  t.mock.method(console, 'error', () => {});
+  const server = web({
+    conversation: { log() { throw new Error('Internal SQLite read detail'); } },
+    async shutdown() {}
+  }, { conversationLogToken: logToken }).listen(0, '127.0.0.1');
+  t.after(() => server.shutdown());
+  await once(server, 'listening');
+  const url = `http://127.0.0.1:${server.address().port}/api/conversations`;
+  const unavailable = await fetch(url + '/fixture/log', { headers: logHeaders });
+  assert.equal(unavailable.status, 503);
+  assert.match((await unavailable.json()).error, /Please try again/);
+  const invalid = await fetch(url + '/%E0%A4%A/log', { headers: logHeaders });
+  assert.equal(invalid.status, 400);
+  await invalid.json();
+});
+
 test('conversation export drains on shutdown and releases stalled downloads', { timeout: 5000 }, async t => {
   for (const mode of ['complete', 'shutdown-timeout', 'idle-timeout']) {
     const stalled = mode !== 'complete';
@@ -418,6 +435,55 @@ test('a journaled reply outcome survives a database read failure through shutdow
   assert.deepEqual(reopened.unresolvedReplies(), []);
 });
 
+test('persisting the deferred outcome clears reconciliation before the next reply starts', async t => {
+  t.mock.method(console, 'error', () => {});
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-deferred-outcome-'));
+  const store = missionStore(data);
+  let writable = true;
+  let calls = 0;
+  const second = Promise.withResolvers();
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', maxRunMs: 1000,
+    listMissions: () => [], canResumeMission: () => false,
+    store: {
+      ...store,
+      saveConversation(thread) {
+        if (!writable) throw new Error('SQLite is read-only');
+        store.saveConversation(thread);
+      },
+      appendConversationEvent(id, event, thread) {
+        if (!writable) throw new Error('SQLite is read-only');
+        store.appendConversationEvent(id, event, thread);
+      }
+    },
+    async agent() {
+      if (++calls === 1) return { action: 'commission', text: 'The work has been commissioned.', brief };
+      return second.promise;
+    },
+    commission() {
+      writable = false;
+      throw new Error('The delivery transaction was interrupted');
+    }
+  });
+  t.after(async () => {
+    second.resolve({ action: 'reply', text: 'The dashboard is ready.' });
+    await owner.close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  const { id } = owner.create();
+  owner.submit(id, 'Check the dashboard.');
+  await until(() => store.unresolvedReplies(), journals => journals.length === 1);
+  writable = true;
+  owner.retry(id);
+  assert.equal(owner.get(id).status, 'working');
+  assert.equal(owner.list()[0].status, 'working');
+  assert.deepEqual(store.unresolvedReplies(), []);
+  second.resolve({ action: 'reply', text: 'The dashboard is ready.' });
+  await until(() => owner.get(id), thread => thread.status === 'ready');
+  assert.equal([...store.conversationEvents(id)].filter(event => event.message === 'Product Owner reply failed').length, 1);
+});
+
 test('a provider rejection remains blocked when SQLite cannot save the reply before shutdown', async t => {
   for (const journalWritable of [true, false]) {
     const data = await mkdtemp(join(tmpdir(), 'steve-conversation-refusal-outcome-'));
@@ -488,15 +554,19 @@ test('a provider rejection remains blocked when SQLite cannot save the reply bef
   }
 });
 
-test('an unreadable outcome journal leaves the saved transcript available for export', async t => {
+test('an incomplete outcome journal leaves the active attempt intact and the transcript available for export', async t => {
   const data = await mkdtemp(join(tmpdir(), 'steve-conversation-journal-export-'));
   t.after(() => rm(data, { force: true, recursive: true }));
   t.mock.method(console, 'error', () => {});
   const store = missionStore(data);
   const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  const activeReplyAttemptId = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54e';
   const message = { id: 'source', role: 'Human', text: 'Check the report.' };
-  store.saveConversation({ id, status: 'working', messages: [message] });
-  await writeFile(join(data, `conversation-outcome-${id}.json`), 'incomplete journal', { mode: 0o600 });
+  const saved = { id, activeReplyAttemptId, status: 'working', messages: [message] };
+  store.saveConversation(saved);
+  const journalPath = join(data, `conversation-outcome-${id}.json`);
+  const incomplete = JSON.stringify({ event: { replyAttemptId: activeReplyAttemptId } });
+  await writeFile(journalPath, incomplete, { mode: 0o600 });
   const owner = conversations({ store, repository: 'example/workspace', base: 'main',
     recoverOnStartup: true, listMissions: () => [] });
   t.after(() => { store.close(); });
@@ -505,6 +575,32 @@ test('an unreadable outcome journal leaves the saved transcript available for ex
   assert.equal(log.thread.outcomeUnresolved, true);
   assert.deepEqual(log.thread.messages, [message]);
   assert.throws(() => owner.retry(id), /journal|outcome/);
+  assert.deepEqual(store.readConversation(id), saved);
+  assert.equal(await readFile(journalPath, 'utf8'), incomplete);
+});
+
+test('only a decoded response failure or confirmed pre-connection failure closes a started request', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-provider-evidence-'));
+  const store = missionStore(data);
+  t.after(async () => {
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  store.saveConversation({ id: 'conversation' });
+  const cases = [
+    ['Model response could not be decoded', {}, false],
+    ['Model transport failed', { stage: 'request', code: 'ECONNREFUSED' }, false],
+    ['Model transport failed', { stage: 'request', code: 'EAI_AGAIN' }, false],
+    ['Model transport failed', { stage: 'request', code: 'ECONNRESET' }, true],
+    ['Model transport failed', { stage: 'response-body', code: 'ECONNREFUSED', rejectionUnclassified: true }, true]
+  ];
+  for (const [index, [message, evidence, pending]] of cases.entries()) {
+    const replyAttemptId = String(index);
+    store.appendConversationEvents('conversation', [
+      { replyAttemptId, message: 'Model request started' }, { replyAttemptId, message, evidence }
+    ]);
+    assert.equal(store.providerReplyPending('conversation', replyAttemptId), pending, JSON.stringify(evidence));
+  }
 });
 
 test('a Product Owner inspects a linked pull request with a deleted branch, failed checks and reviews', async t => {

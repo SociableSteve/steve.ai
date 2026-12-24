@@ -73,7 +73,15 @@ export function missionStore(data, prices = modelPrices()) {
   const lastProviderEvent = db.prepare(`
     SELECT json_extract(body, '$.message') AS message FROM conversation_event
     WHERE conversation_id = ? AND json_extract(body, '$.replyAttemptId') = ?
-      AND json_extract(body, '$.message') IN ('Model request started', 'Model request rejected', 'Model response')
+      AND (
+        json_extract(body, '$.message') IN (
+          'Model request started', 'Model request rejected', 'Model response', 'Model response could not be decoded'
+        ) OR (
+          json_extract(body, '$.message') = 'Model transport failed'
+          AND json_extract(body, '$.evidence.stage') = 'request'
+          AND json_extract(body, '$.evidence.code') IN ('ECONNREFUSED', 'EAI_AGAIN')
+        )
+      )
     ORDER BY sequence DESC LIMIT 1
   `);
   const allConversations = db.prepare(`
@@ -206,7 +214,17 @@ export function missionStore(data, prices = modelPrices()) {
         if (!file.isFile() || file.nlink !== 1 || (owner !== undefined && (file.uid !== owner || (file.mode & 0o777) !== 0o600))) {
           throw new Error('Conversation outcome file is not private');
         }
-        results.push([id, JSON.parse(readFileSync(outcomePath(id), 'utf8'))]);
+        const outcome = JSON.parse(readFileSync(outcomePath(id), 'utf8'));
+        const event = outcome?.event;
+        if (!['blocked', 'failed', 'interrupted'].includes(outcome?.status) ||
+            typeof event?.replyAttemptId !== 'string' || !event.replyAttemptId ||
+            !['Product Owner reply interrupted', 'Product Owner reply failed'].includes(event.message) ||
+            typeof event.at !== 'string' || !Number.isFinite(Date.parse(event.at)) ||
+            typeof event.evidence?.message !== 'string' ||
+            (outcome.deferredTurnEvents !== undefined && !Array.isArray(outcome.deferredTurnEvents))) {
+          throw new Error('Conversation outcome file is incomplete');
+        }
+        results.push([id, outcome]);
       } catch (error) {
         console.error(`Could not read conversation outcome ${id}: ${error.message}`);
         // Keep this conversation out of automatic recovery until its outcome can be checked.

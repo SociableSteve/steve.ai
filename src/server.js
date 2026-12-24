@@ -103,8 +103,10 @@ export function web(factory, { conversationLogToken, exportDrainMs = 5000, expor
       const action = conversationMatch[2];
       const posting = action && action !== 'log';
       if (request.method !== (posting ? 'POST' : 'GET')) return json(405, { error: 'Method not allowed' });
+      let id;
+      try { id = decodeURIComponent(conversationMatch[1]); }
+      catch { return json(400, { error: 'Invalid conversation ID' }); }
       try {
-        const id = decodeURIComponent(conversationMatch[1]);
         if (action === 'log') {
           if (!exportAuthorization) return json(403, { error: 'Conversation exports are disabled until an operator token is configured' });
           const credential = /^Basic[ \t]+(\S+)$/i.exec(request.headers.authorization?.trim() ?? '')?.[1];
@@ -152,6 +154,7 @@ export function web(factory, { conversationLogToken, exportDrainMs = 5000, expor
           json(404, { error: 'Conversation not found' });
       } catch (error) {
         if (response.headersSent || response.destroyed) return response.destroy();
+        if (action === 'log' && error.status === undefined) throw error;
         return json(error.status ?? 400, { error: error.message });
       }
     }
