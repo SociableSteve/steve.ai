@@ -35,7 +35,7 @@ async function fixture(t, {
   recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [],
   qaFollowUpModel, maxModelCalls, maxRunMs, maxConcurrentMissions, slowBriefing = false, lostMergeResponse = false,
   loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
-  repositoryGuidance, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false, needsTargetProtection = false
+  repositoryGuidance, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false, checkProgressUpdates, needsTargetProtection = false
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
@@ -289,8 +289,11 @@ async function fixture(t, {
         publishedCandidate = { branch, candidate };
         return { number: 1, url: 'https://github.com/owner/test/pull/1', branch };
       },
-      async waitForChecks(number, branch, candidate, { signal, deferReview }) {
+      async waitForChecks(number, branch, candidate, { signal, deferReview, onCheckProgress }) {
         calls.push('CI');
+        for (const pending of checkProgressUpdates ?? []) {
+          onCheckProgress({ pendingCount: pending.length, pending });
+        }
         if (failingReviewChecks) {
           throw Object.assign(new Error('CI failed while review was pending'), { failure: { kind: 'github-ci-failed' } });
         }
@@ -688,6 +691,22 @@ test('a lost merge response is reconciled automatically from GitHub without repe
   assert.equal(mission.mergeCommit, mission.candidate);
   assert.ok(mission.events.some(event => event.message === 'Reconciled the merge with GitHub'));
   assert.equal(calls.filter(role => role === 'Merge').length, 1);
+});
+
+test('check progress persists complete distinct sets while the mission summary stays compact', async t => {
+  const first = ['a', 'b', 'c', 'd'];
+  const second = ['a', 'b', 'c', 'e'];
+  const { factory, url } = await fixture(t, { pendingChecks: true, checkProgressUpdates: [first, first, second] });
+  const id = await submit(url);
+  await waitFor(factory, id, ['ci']);
+  const [summary] = await (await fetch(`${url}/api/missions`)).json();
+  assert.deepEqual(summary.checkProgress, { pendingCount: 4, pending: ['a', 'b', 'c'] });
+  const details = await (await fetch(`${url}/api/missions/${id}/details`)).json();
+  const events = details.events.filter(event => event.message === 'GitHub check progress changed');
+  assert.deepEqual(events.map(event => event.evidence.pending), [first, second]);
+  assert.ok(events.every(event => event.evidence.candidate === factory.detail(id).candidate));
+  assert.equal(factory.cancel(id), id);
+  await waitFor(factory, id, ['cancelled']);
 });
 
 test('cancel stops an outstanding CI wait before the mission can merge', async t => {
