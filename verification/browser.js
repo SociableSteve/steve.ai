@@ -328,11 +328,13 @@ test('long run logs render a recent window and search or download the full histo
   assert.deepEqual((await download.json()).events, events);
   await page.getByLabel('Search log').fill('marker in unread tail');
   await page.getByText('No matching events').waitFor();
+  await page.route('**/details', route => route.abort(), { times: 1 });
   events.push(...Array.from({ length: 150 }, (_, index) => ({ at: '2026-12-23T20:02:00Z',
     role: 'Runtime', message: index === 149 ? 'Marker in unread tail' : `Appended turn ${index}` })));
+  await page.getByText('The full history could not be searched', { exact: true }).waitFor();
   await entries.getByText(/Marker in unread tail/).waitFor();
   assert.ok(requests.includes('?after=205&limit=100'));
-  assert.equal(requests.filter(suffix => suffix === '').length, 2);
+  assert.equal(requests.filter(suffix => suffix === '').length, 3);
 });
 
 test('an open mission history retries a temporary read failure on background refresh', async t => {

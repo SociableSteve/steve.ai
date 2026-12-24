@@ -441,7 +441,10 @@
     return concise.length > maxLength ? concise.slice(0, maxLength - 1).trimEnd() + '…' : concise;
   }
   function refreshOpenDetails(id, view) {
-    if (view.details.open && (view.detailErrorScope !== 'latest' || view.detailRetryAt <= Date.now())) {
+    if (!view.details.open) return;
+    if (view.detailErrorScope === 'full' && (view.logQuery.value.trim() || view.logRole.value)) {
+      if (view.detailRetryAt <= Date.now()) void loadDetails(id, view, 'full');
+    } else if (view.detailErrorScope !== 'latest' || view.detailRetryAt <= Date.now()) {
       void loadDetails(id, view);
     }
   }
@@ -505,7 +508,7 @@
       } catch (failure) {
         view.detailError = failure.message;
         view.detailErrorScope = scope;
-        if (latest && (failure.status === undefined || failure.status === 408 || failure.status === 429 || failure.status >= 500)) {
+        if (scope !== 'older' && (failure.status === undefined || failure.status === 408 || failure.status === 429 || failure.status >= 500)) {
           view.detailFailures = Math.min((view.detailFailures ?? 0) + 1, 5);
           view.detailRetryAt = Date.now() + Math.min(1000 * 2 ** (view.detailFailures - 1), 15_000);
         } else view.detailRetryAt = undefined;
