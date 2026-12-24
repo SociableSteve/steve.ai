@@ -322,7 +322,7 @@
     let active = 0;
     for (const view of articles.values()) {
       const { article, mission, title } = view;
-      const inProgress = activeStatuses.has(mission.status) || mission.status === 'awaiting-review';
+      const inProgress = activeStatuses.has(mission.status) || ['awaiting-review', 'awaiting-checks'].includes(mission.status);
       const matchesStatus = !filter || {
         attention: article.dataset.tone === 'attention', active: inProgress, finished: finishedStatuses.has(mission.status)
       }[filter];
@@ -692,7 +692,8 @@
     renderUsageOverview(view.usage, mission.modelTotals);
     view.status.dataset.status = mission.status;
     const coolingDown = mission.status === 'queued' && mission.providerRetryAt;
-    const statusLabel = coolingDown ? 'Provider cooldown' : mission.status === 'awaiting-review' ? 'Awaiting review' : mission.status;
+    const statusLabel = coolingDown ? 'Provider cooldown' : mission.status === 'awaiting-review' ? 'Awaiting review' :
+      mission.status === 'awaiting-checks' ? 'Awaiting checks' : mission.status;
     view.status.textContent = [statusLabel, deploymentState && deploymentState !== 'not-configured'
       ? 'Deployment ' + deploymentState : ''].filter(Boolean).join(' · ');
     const events = view.detail?.events ?? [];
@@ -713,11 +714,15 @@
       ? 'GitHub review status is unavailable. The factory will retry.'
       : 'Delivery resumes automatically after GitHub review';
     else if (mission.status === 'ci' && mission.currentActivity === 'Waiting for a required GitHub review') progress = 'Waiting for required review';
-    else if (mission.status === 'ci' && mission.checkProgress?.pendingCount) {
+    else if (mission.status === 'awaiting-checks' && mission.currentActivity === 'GitHub check status unavailable') {
+      progress = 'GitHub check status is unavailable. The factory will retry.';
+    }
+    else if (['ci', 'awaiting-checks'].includes(mission.status) && mission.checkProgress?.pendingCount) {
       const { pending, pendingCount } = mission.checkProgress;
       const remaining = pendingCount - pending.length;
       progress = 'Waiting for ' + pending.join(', ') + (remaining > 0 ? ` (+${remaining} more)` : '');
     }
+    else if (mission.status === 'awaiting-checks') progress = 'Waiting for GitHub checks';
     view.progress.textContent = progress;
     view.progress.hidden = !progress;
     const blocker = mission.blocker?.reason ?? mission.blocker?.failure?.message;
@@ -777,7 +782,7 @@
     view.actions.hidden = !view.archiveControl && view.link.hidden && view.conversation.hidden;
     const replyType = showingArchived ? '' : mission.status === 'clarification' ? 'reply' :
       ['blocked', 'interrupted'].includes(mission.status) && !rejection?.review ? 'resume' :
-      (mission.status === 'awaiting-review' ||
+      (['awaiting-review', 'awaiting-checks'].includes(mission.status) ||
         activeStatuses.has(mission.status) && !['merge', 'deployment'].includes(mission.status)) ? 'cancel' : '';
     if (replyType !== view.replyType || mission.productQuestionId !== view.replyQuestionId) {
       view.replyType = replyType;
