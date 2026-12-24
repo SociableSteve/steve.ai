@@ -202,6 +202,35 @@ test('failed GitHub Actions checks carry bounded failure annotations from the co
   });
 });
 
+test('a finished required check that only reports skipped or neutral cannot keep CI waiting', async () => {
+  for (const state of ['SKIPPED', 'NEUTRAL']) {
+    let reads = 0;
+    const statusCheckRollup = [{ name: 'test', conclusion: state }];
+    const remote = github({
+      repository: 'example/workspace', base: 'main', checks: ['test'],
+      execute() {
+        reads++;
+        return JSON.stringify({ ...checked, statusCheckRollup });
+      }
+    });
+    await assert.rejects(remote.waitForChecks(1, branch, candidate), error =>
+      error.failure?.kind === 'github-ci-failed' && error.failure.checks[0].state === state);
+    assert.equal(reads, 1);
+    assert.equal(remote.hasFailedChecks({ statusCheckRollup }), true);
+  }
+});
+
+test('skipped checks are allowed alongside a successful run of the required check', async () => {
+  const statusCheckRollup = [{ name: 'test', conclusion: 'SUCCESS' }, { name: 'test', conclusion: 'SKIPPED' },
+    { name: 'optional', conclusion: 'NEUTRAL' }];
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'],
+    execute: () => JSON.stringify({ ...checked, statusCheckRollup })
+  });
+  await remote.waitForChecks(1, branch, candidate);
+  assert.equal(remote.hasFailedChecks({ statusCheckRollup }), false);
+});
+
 test('a moved base is detected before the GitHub merge mutation', async () => {
   let reads = 0;
   const remote = github({
