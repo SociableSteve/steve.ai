@@ -1743,16 +1743,65 @@ test('a recorded 429 already has a durable cooldown before the live reply catche
   const { id } = await f.create();
   await f.send(id, 'Check the report.');
   const retryAt = await saved.promise;
+  f.factory.conversation.rename(id, 'Report lookup');
   const store = missionStore(f.data);
   try {
     const persisted = store.readConversation(id);
     assert.equal(persisted.status, 'waiting-provider');
     assert.equal(persisted.providerRetryAt, retryAt);
     assert.equal(persisted.activeReplyAttemptId, undefined);
+    assert.equal(persisted.title, 'Report lookup');
     assert.equal(persisted.providerRetryBudget.calls, 1);
     assert.equal(persisted.providerRetryBudget.cooldowns, 1);
     assert.ok(persisted.providerRetryBudget.remainingMs > 0);
   } finally { store.close(); }
+});
+
+test('shutdown persists an exhausted cooldown budget instead of recovering the reply', async t => {
+  const entered = Promise.withResolvers();
+  let calls = 0;
+  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel, record, signal }) => {
+    beforeModel();
+    if (++calls <= 2) throw replyRateLimit(5);
+    entered.resolve();
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    const error = replyRateLimit(100);
+    record('Model request rejected', error.failure);
+    throw error;
+  });
+  const { id } = await f.create();
+  await f.send(id, 'Check the report.');
+  await Promise.race([entered.promise, delay(1000).then(() => assert.fail('The third reply did not start'))]);
+  const reopened = await f.restart();
+  const failed = reopened.conversation.get(id);
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.error.message, /exhausted the reply retry budget/);
+  assert.equal(calls, 3);
+});
+
+test('a durable response checkpoints the active time spent after a provider cooldown', async t => {
+  const recorded = Promise.withResolvers();
+  let calls = 0;
+  let initialBudget;
+  const f = await fixture(t, async (_role, _instructions, _input, { beforeModel, requestStarted, record, signal }) => {
+    beforeModel();
+    if (++calls === 1) throw replyRateLimit(50);
+    requestStarted({ clientRequestId: 'budget-request' });
+    const store = missionStore(f.data);
+    try { initialBudget = store.readConversation(id).providerRetryBudget.remainingMs; }
+    finally { store.close(); }
+    await delay(100, undefined, { signal });
+    record('Model response', {});
+    recorded.resolve();
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    throw signal.reason;
+  });
+  const { id } = await f.create();
+  await f.send(id, 'Check the report.');
+  await Promise.race([recorded.promise, delay(1000).then(() => assert.fail('The provider retry did not record a response'))]);
+  const store = missionStore(f.data);
+  try { assert.ok(store.readConversation(id).providerRetryBudget.remainingMs <= initialBudget - 90); }
+  finally { store.close(); }
 });
 
 test('conversation cooldowns preserve both active time and the model-call budget', async t => {

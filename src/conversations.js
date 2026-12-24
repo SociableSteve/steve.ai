@@ -282,6 +282,13 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     let requestPending = false;
     const turnEvents = [];
     let calls = conversation.providerRetryBudget?.calls ?? 0;
+    let savedCooldown;
+    function checkpointBudget() {
+      if (!conversation.providerRetryBudget) return false;
+      conversation.providerRetryBudget = { ...conversation.providerRetryBudget, calls,
+        remainingMs: Math.max(0, Math.floor(deadline - performance.now())) };
+      return true;
+    }
     function cooldownState(failure) {
       const retryAt = providerRetryTime(failure);
       if (retryAt === undefined || conversation.cancelRequested) return;
@@ -326,7 +333,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
           store.appendConversationEvent(conversation.id, {
             at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
             replyAttemptId, sourceMessageId
-          });
+          }, checkpointBudget() ? conversation : undefined);
         }
         return agent('Product Owner', prompt, { ...input, inspection: inspection && evidence, repositoryGuidance }, {
           directory, readOnly: true, signal,
@@ -335,11 +342,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
             signal.throwIfAborted();
             if (maxModelCalls !== undefined && calls >= maxModelCalls) throw new Error('The Product Owner response reached the model call limit.');
             calls++;
-            if (conversation.providerRetryBudget) {
-              conversation.providerRetryBudget.calls = calls;
-              conversation.providerRetryBudget.remainingMs = Math.max(0, Math.floor(deadline - performance.now()));
-              store.saveConversation(conversation);
-            }
+            if (checkpointBudget()) store.saveConversation(conversation);
           },
           requestStarted(evidence) {
             recordStart('Model request started', evidence);
@@ -362,10 +365,16 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
               return;
             }
             const cooldown = message === 'Model request rejected' && cooldownState(evidence);
+            const budgetChanged = !cooldown && checkpointBudget();
             const { activeReplyAttemptId, ...snapshot } = conversation;
             try {
               store.appendConversationEvent(conversation.id, event,
-                cooldown ? { ...snapshot, ...cooldown, updatedAt: event.at } : blocked ? conversation : undefined);
+                cooldown ? { ...snapshot, ...cooldown, updatedAt: event.at } : blocked || budgetChanged ? conversation : undefined);
+              if (cooldown) {
+                savedCooldown = cooldown;
+                Object.assign(conversation, cooldown, { updatedAt: event.at });
+                delete conversation.activeReplyAttemptId;
+              }
             }
             catch (error) {
               conversation.deferredTurnEvents = [event];
@@ -445,15 +454,20 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       const blocked = requiresReview || requestUnconfirmed;
       delete conversation.activeReplyAttemptId;
       const remainingMs = Math.floor(deadline - performance.now());
-      const cooldown = cooldownState(providerFailure);
-      if (!reply && !requiresReview && (!signal.aborted || closed) && cooldown?.status === providerWait) {
+      const cooldown = savedCooldown ?? cooldownState(providerFailure);
+      if (!reply && !cancelled && !requiresReview && (!signal.aborted || closed) && cooldown) {
         Object.assign(conversation, cooldown);
         conversation.updatedAt = new Date().toISOString();
-        delete conversation.error;
-        saveReplyEvent(conversation, {
-          at: conversation.updatedAt, role: 'Runtime', message: providerWaitEvent,
-          evidence: { retryAt: conversation.providerRetryAt, failure }, replyAttemptId, sourceMessageId
-        });
+        if (cooldown.status === providerWait) {
+          delete conversation.error;
+          saveReplyEvent(conversation, {
+            at: conversation.updatedAt, role: 'Runtime', message: providerWaitEvent,
+            evidence: { retryAt: conversation.providerRetryAt, failure }, replyAttemptId, sourceMessageId
+          });
+        } else {
+          saveReplyEvent(conversation, { at: conversation.updatedAt, role: 'Runtime',
+            message: 'Product Owner reply failed', evidence: conversation.error, replyAttemptId, sourceMessageId });
+        }
         return;
       }
       if (closed && !blocked && !cancelled) conversation.safeReplyRecovery = true;
@@ -467,6 +481,8 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       if (!closed || blocked || cancelled) {
         conversation.status = blocked ? 'blocked' : cancelled ? 'interrupted' : 'failed';
         delete conversation.cancelRequested;
+        delete conversation.providerRetryAt;
+        if (cancelled) delete conversation.providerRetryBudget;
         conversation.updatedAt = at;
         conversation.error = evidence;
       }
