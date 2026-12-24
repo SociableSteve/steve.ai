@@ -1,11 +1,18 @@
 export const defaultModel = 'gpt-6-luna';
+export const terraModel = 'gpt-6.1-terra';
 export const isModelId = value => typeof value === 'string' && /^[\w][\w.:-]{0,127}$/.test(value);
 
-// OpenAI Standard USD rates per million tokens, verified 2026-12-23.
-const lunaStandard = {
-  input: 0.10, cachedInput: 0.01, output: 0.50,
-  long: { input: 0.20, cachedInput: 0.02, output: 0.75 }
-};
+// OpenAI Standard USD rates per million tokens, verified 2026-12-24.
+const standardPrices = [
+  [defaultModel, {
+    input: 0.10, cachedInput: 0.01, output: 0.50,
+    long: { input: 0.20, cachedInput: 0.02, output: 0.75 }
+  }],
+  [terraModel, {
+    input: 1.00, cachedInput: 0.05, output: 5.00,
+    long: { input: 2.00, cachedInput: 0.10, output: 7.50 }
+  }]
+];
 
 const nonnegative = value => Number.isFinite(value) && value >= 0;
 
@@ -14,7 +21,7 @@ export function modelPrices(raw) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('FACTORY_MODEL_PRICES must be a JSON object keyed by model');
   }
-  const prices = new Map([[defaultModel, lunaStandard]]);
+  const prices = new Map(standardPrices);
   function normalized(rates) {
     if (!nonnegative(rates?.input) || !nonnegative(rates?.output) ||
         (rates.cachedInput !== undefined && !nonnegative(rates.cachedInput))) {
@@ -30,9 +37,9 @@ export function modelPrices(raw) {
 }
 
 export function estimateModelCost(prices, requestedModel, reportedModel, usage) {
-  const versionedLuna = /^gpt-6-luna-\d{4}-\d{2}-\d{2}$/.test(reportedModel);
-  const pricedModel = prices.has(reportedModel) ? reportedModel :
-    prices.has(requestedModel) ? requestedModel : versionedLuna ? defaultModel : requestedModel;
+  const modelFamily = id => typeof id === 'string' ? id.replace(/-\d{4}-\d{2}-\d{2}$/, '') : undefined;
+  const pricedModel = [reportedModel, modelFamily(reportedModel), requestedModel, modelFamily(requestedModel)]
+    .find(id => prices.has(id));
   const card = prices.get(pricedModel);
   const input = usage?.prompt_tokens;
   const cached = usage?.cached_tokens ?? 0;
@@ -76,7 +83,11 @@ export function accumulateAgentTotals(totals, events) {
   for (const event of events) {
     if (!requestEvents.has(event.message) || !event.evidence ||
         !['Product Owner', 'Mission Owner', 'Engineering', 'QA'].includes(event.role)) continue;
-    result[event.role] = accumulateModelTotals(result[event.role], [event]);
+    const agent = accumulateModelTotals(result[event.role], [event]);
+    const executions = agent.executionIds ??= [];
+    const id = event.executionId ?? event.role;
+    if (!executions.includes(id)) executions.push(id);
+    result[event.role] = agent;
   }
   return result;
 }

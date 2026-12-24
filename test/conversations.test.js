@@ -620,6 +620,26 @@ test('older mission records migrate with all evidence and serve incremental hist
   assert.deepEqual(reopened.history(row.id, 1).events, events.slice(1));
   assert.equal(reopened.listSummaries()[0].eventCount, 3);
   assert.deepEqual(reopened.listSummaries()[0].agentTotals.QA.tokens, { count: 1, amount: 15 });
+  const server = web(reopened).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const summaries = await (await fetch(`${origin}/api/missions`)).json();
+    assert.deepEqual(summaries[0].agentTotals.QA, {
+      requests: 1, executions: 1, input: { count: 1, amount: 12 }, cached: { count: 1, amount: 0 },
+      output: { count: 1, amount: 3 }, tokens: { count: 1, amount: 15 }, usd: null
+    });
+    const details = `${origin}/api/missions/${row.id}/details`;
+    const recent = await (await fetch(`${details}?limit=2`)).json();
+    assert.deepEqual(recent, { id: row.id, events: events.slice(1), originalRequest: 'Previous request', after: 1, total: 3 });
+    const older = await (await fetch(`${details}?before=1&limit=2`)).json();
+    assert.deepEqual(older, { ...recent, events: events.slice(0, 1), after: 0 });
+    const newer = await (await fetch(`${details}?after=1&limit=1`)).json();
+    assert.deepEqual(newer, { ...recent, events: events.slice(1, 2) });
+    for (const invalid of ['?limit=0', '?limit=501', '?before=1', '?after=1&before=2&limit=1']) {
+      assert.equal((await fetch(details + invalid)).status, 400);
+    }
+  } finally { await new Promise(resolve => server.close(resolve)); }
   assert.equal(reopened.listSummaries()[0].requestPreview, 'Previous request');
   assert.equal(reopened.listSummaries()[0].currentActivity, 'GitHub confirmed merge');
 });
@@ -650,6 +670,34 @@ test('new model rates reconcile historical details, mission totals, and agent to
     assert.deepEqual(summary.modelTotals.usd, { count: 2, amount: 7 });
     assert.deepEqual(summary.agentTotals.QA.usd, summary.modelTotals.usd);
   } finally { priced.close(); }
+});
+
+test('retrying a rolled-back history append counts each execution and model response once', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-usage-rollback-'));
+  t.after(() => rm(data, { recursive: true, force: true }));
+  const store = missionStore(data);
+  const db = new DatabaseSync(join(data, 'missions.sqlite'));
+  const mission = { id: 'retry', status: 'engineering', events: [] };
+  const response = executionId => ({ role: 'Engineering', message: 'Model response', executionId,
+    evidence: { usage: { prompt_tokens: 9, completion_tokens: 1 } } });
+  try {
+    store.append(mission, [response('first')]);
+    const next = [response('first'), response('second')];
+    db.exec("CREATE TRIGGER fail_write BEFORE INSERT ON mission_event BEGIN SELECT raise(ABORT, 'fixture write failure'); END");
+    assert.throws(() => store.append(mission, next), /fixture write failure/);
+    assert.equal(mission.modelTotals.requests, 1);
+    assert.deepEqual(mission.agentTotals.Engineering.executionIds, ['first']);
+    assert.equal(store.history(mission.id, 0).events.length, 1);
+    db.exec('DROP TRIGGER fail_write');
+    store.append(mission, next);
+    const [summary] = store.listSummaries(false);
+    assert.equal(summary.modelTotals.requests, 3);
+    assert.deepEqual(summary.agentTotals.Engineering.executionIds, ['first', 'second']);
+    assert.deepEqual(summary.agentTotals.Engineering.tokens, { count: 3, amount: 30 });
+  } finally {
+    db.close();
+    store.close();
+  }
 });
 
 test('factory startup resumes a recoverable mission and keeps a recorded policy rejection blocked', async t => {

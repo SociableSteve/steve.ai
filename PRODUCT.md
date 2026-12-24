@@ -20,6 +20,8 @@ Product Owner replies link to cited sources, including plain HTTP and HTTPS URLs
 
 Mission Control can search the visible mission list and filter it by delivery status. Links from conversations and shared mission URLs open the referenced mission even when it was filtered out.
 
+Conversations and Mission Control refresh automatically while visible. Returning to the tab immediately checks for updates that arrived in the background.
+
 Mission retrospectives can search event messages and evidence or filter by agent role. The downloadable log contains every recorded event.
 
 Provider failures in conversations and missions show the available HTTP status, provider code, request ID, timestamp, model and rejected parameter. Policy rejections that require review remain blocked and retain the diagnostic information.
@@ -29,6 +31,8 @@ Provider failures in conversations and missions show the available HTTP status, 
 A running factory is configured for one GitHub repository and base branch. Its Product Owner and delivery pods work against that target. Existing conversations and missions retain their original target in the run history.
 
 Conversations keep separate histories and can be renamed. A conversation can commission multiple missions and links to each one it commissions. The mission record is authoritative for delivery status. Recoverable missions can be resumed from Mission Control or by asking the Product Owner in the linked conversation.
+
+New Product Owner replies appear without moving the reader away from earlier messages. The conversation offers a jump to the latest reply when the reader is above it.
 
 The initial release responds to human requests. Autonomous backlog selection and proactive mission commissioning are later capabilities; the architecture should not require a redesign to support them. The PO may already commission follow-up or recovery work necessary to fulfil an authorised request.
 
