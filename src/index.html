@@ -282,6 +282,7 @@
     </div>
     <p id="workspace-status" class="workspace-status">Loading missions…</p>
     <p id="mission-refresh-status" class="refresh-status" role="status"></p>
+    <p id="mission-link-status" class="refresh-status" role="status"></p>
     <p id="mission-empty" class="empty" hidden></p>
     <div id="missions"></div>
   </section>
@@ -292,14 +293,22 @@
   const archiveToggle = document.querySelector('#archive-toggle');
   const workspaceStatus = document.querySelector('#workspace-status');
   const missionRefreshStatus = document.querySelector('#mission-refresh-status');
+  const missionLinkStatus = document.querySelector('#mission-link-status');
   const missionEmpty = document.querySelector('#mission-empty');
   const missionSearch = document.querySelector('#mission-search');
   const missionFilter = document.querySelector('#mission-filter');
   let showingArchived = false;
   let refreshVersion = 0;
+  let linkedMission;
+  let openedMissionLink;
+  let missionLookup;
+  let missionListReadVersion = 0;
+  const missionListReads = new Map();
+  const missionListRequests = new Map();
+  const missionRefreshUnavailable = 'Live mission updates are unavailable. Retrying…';
   const activeStatuses = new Set(['queued', 'briefing', 'inspection', 'planning', 'engineering',
     'implementation', 'evaluation', 'assurance', 'publication', 'ci', 'merge', 'deployment', 'recovering']);
-  async function showArchive(archived) {
+  function setArchiveView(archived) {
     if (archived !== showingArchived) {
       showingArchived = archived;
       archiveToggle.textContent = showingArchived ? 'View active missions' : 'View archived missions';
@@ -308,10 +317,11 @@
       missions.replaceChildren();
       if (missionEmpty) missionEmpty.hidden = true;
     }
-    return refresh();
   }
   archiveToggle.addEventListener('click', async () => {
-    try { await showArchive(!showingArchived); }
+    setMissionLink('');
+    setArchiveView(!showingArchived);
+    try { await refresh(); }
     catch (failure) { error.textContent = failure.message; }
   });
   const articles = new Map();
@@ -356,6 +366,17 @@
     missionSearch.value = '';
     missionFilter.value = '';
     applyMissionFilters();
+  }
+  function setMissionLink(hash) {
+    linkedMission = undefined;
+    openedMissionLink = undefined;
+    setRefreshStatus(missionLinkStatus, '');
+    if (!hash.startsWith('#mission-')) return;
+    try {
+      linkedMission = { hash, id: decodeURIComponent(hash.slice('#mission-'.length)) };
+      setRefreshStatus(missionLinkStatus, 'Looking up this mission…');
+    }
+    catch { setRefreshStatus(missionLinkStatus, 'This mission link is invalid.'); }
   }
   function add(parent, tag, text) {
     const node = document.createElement(tag);
@@ -412,7 +433,7 @@
       try {
         await send(input.value, id, undefined, productQuestionId);
         input.value = '';
-        await refresh();
+        await refresh({ visibleOnly: true });
       } catch (failure) {
         error.textContent = failure.message;
       } finally {
@@ -651,7 +672,7 @@
       const replies = add(article, 'div');
       replies.className = 'mission-replies';
       const details = add(article, 'details');
-      add(details, 'summary', 'Mission details and execution history');
+      const detailsSummary = add(details, 'summary', 'Mission details and execution history');
       const originalRequest = add(details, 'section');
       originalRequest.className = 'original-request';
       const missionBrief = add(details, 'section');
@@ -734,7 +755,17 @@
       view.failedChecks.setAttribute('aria-label', 'Failed GitHub checks');
       view.events.className = 'execution-history';
       articles.set(mission.id, view);
-      details.addEventListener('toggle', () => { if (details.open) loadDetails(mission.id, view); });
+      const dismissLink = () => {
+        if (openedMissionLink?.id === mission.id) openedMissionLink = undefined;
+        if (linkedMission?.id === mission.id && linkedMission.provisional) linkedMission.dismissed = true;
+      };
+      detailsSummary.addEventListener('click', () => {
+        if (details.open) dismissLink();
+      });
+      details.addEventListener('toggle', () => {
+        if (details.open) loadDetails(mission.id, view);
+        else dismissLink();
+      });
     }
     view.mission = mission;
     view.summaryKey = summaryKey;
@@ -753,7 +784,7 @@
         try {
           const response = await fetch(`/api/missions/${encodeURIComponent(mission.id)}/archive`, { method: 'POST', signal: requestSignal() });
           if (!response.ok) throw new Error((await response.json()).error);
-          await refresh();
+          await refresh({ visibleOnly: true });
         } catch (failure) { error.textContent = failure.message; button.disabled = false; }
       });
     }
@@ -917,7 +948,7 @@
               const response = await fetch(`/api/missions/${encodeURIComponent(mission.id)}/cancel`, { method: 'POST', signal: requestSignal() });
               if (!response.ok) throw new Error((await response.json()).error);
             }
-            await refresh();
+            await refresh({ visibleOnly: true });
           } catch (failure) { error.textContent = failure.message; }
           finally { button.disabled = false; }
         });
@@ -1095,20 +1126,52 @@
     if (partial) add(section, 'p', 'A + marks the known subtotal when some requests have missing usage or pricing.');
     if (!usage.usd) add(section, 'p', 'The factory needs model rates and reported token counts to estimate cost.');
   }
-  async function refresh() {
-    const version = ++refreshVersion;
+  async function fetchMissions(archived) {
+    const response = await fetch('/api/missions' + (archived ? '?archived=true' : ''), { signal: requestSignal() });
+    if (!response.ok) throw new Error('Could not load missions');
+    return response.json();
+  }
+  function refresh({ reuseLookup = false, visibleOnly = false } = {}) {
+    const link = linkedMission;
     const archived = showingArchived;
-    let result;
-    try {
-      const response = await fetch('/api/missions' + (archived ? '?archived=true' : ''), { signal: requestSignal() });
-      if (!response.ok) throw new Error('Could not load missions');
-      result = await response.json();
-    } catch {
-      if (version === refreshVersion) setRefreshStatus(missionRefreshStatus, 'Live mission updates are unavailable. Retrying…');
-      return false;
+    if (reuseLookup && link && missionLookup?.link === link && missionLookup.archived === archived) {
+      const lookup = missionLookup;
+      return readMissionList(archived).then(result => {
+        if (!lookup.isCurrentView() || showingArchived !== archived) return;
+        if (!linkedMission && renderVisibleMissionList(result, archived)) return;
+        if (linkedMission === link && link.provisional && articles.has(link.id) && !articles.get(link.id).details.open) {
+          link.dismissed = true;
+        }
+        if (linkedMission && result) renderMissionList(result, archived);
+        if (linkedMission === link && result && articles.has(link.id)) {
+          if (archived) finishMissionLink(link);
+          else if (!link.provisional) {
+            showMissionLinkCard(articles.get(link.id));
+            link.provisional = true;
+          }
+        }
+        updateMissionRefreshStatus();
+      });
     }
-    if (version !== refreshVersion) return;
-    setRefreshStatus(missionRefreshStatus, '');
+    const version = ++refreshVersion;
+    const isCurrentView = () => version === refreshVersion && (!link || location.hash === link.hash);
+    const isCurrent = () => isCurrentView() && linkedMission === link;
+    const lookup = { link, archived, isCurrent, isCurrentView, first: readMissionList(archived) };
+    const task = refreshMissionList(lookup);
+    if (!link) return task;
+    missionLookup = lookup;
+    const completion = task.finally(() => {
+      if (missionLookup === lookup) missionLookup = undefined;
+    });
+    if (!reuseLookup && !visibleOnly) return completion;
+    void completion.catch(error => {
+      console.error('Could not resolve the mission link:', error);
+      if (isCurrent()) setRefreshStatus(missionRefreshStatus, missionRefreshUnavailable);
+    });
+    return lookup.first;
+  }
+  function renderMissionList(result, archived) {
+    setArchiveView(archived);
     const state = result.filter(mission => (mission.archived === true) === archived);
     const visible = new Set(state.map(mission => mission.id));
     for (const [id, view] of articles) {
@@ -1119,6 +1182,106 @@
     }
     state.reverse().forEach(mission => render(mission));
     applyMissionFilters();
+  }
+  function readMissionList(archived) {
+    const version = ++missionListReadVersion;
+    const task = fetchMissions(archived).catch(() => undefined).then(result => {
+      if (!(missionListReads.get(archived)?.version > version)) missionListReads.set(archived, { version, result });
+      return missionListReads.get(archived).result;
+    }).finally(() => {
+      if (missionListRequests.get(archived) === task) missionListRequests.delete(archived);
+    });
+    missionListRequests.set(archived, task);
+    return task;
+  }
+  function updateMissionRefreshStatus() {
+    const failed = archived => missionListReads.has(archived) && !missionListReads.get(archived).result;
+    const unavailable = failed(showingArchived) || (linkedMission && failed(!showingArchived));
+    setRefreshStatus(missionRefreshStatus, unavailable ? missionRefreshUnavailable : '');
+  }
+  function finishMissionLink(link) {
+    linkedMission = undefined;
+    const view = articles.get(link.id);
+    if (view) {
+      setRefreshStatus(missionLinkStatus, '');
+      if (!link.dismissed && (!link.provisional || showingArchived || view.details.open)) {
+        openedMissionLink = link;
+        if (!link.provisional || showingArchived) showMissionLinkCard(view);
+      }
+    } else setRefreshStatus(missionLinkStatus, 'This mission could not be found.');
+  }
+  function showMissionLinkCard(view) {
+    revealMission(view.article);
+    view.details.open = true;
+    view.article.scrollIntoView({ block: 'start' });
+  }
+  function renderVisibleMissionList(result, archived) {
+    if (!result) return false;
+    if (openedMissionLink && !articles.get(openedMissionLink.id)?.details.open) openedMissionLink = undefined;
+    renderMissionList(result, archived);
+    if (!openedMissionLink || openedMissionLink.hash !== location.hash || articles.has(openedMissionLink.id)) return false;
+    linkedMission = openedMissionLink;
+    openedMissionLink = undefined;
+    setRefreshStatus(missionLinkStatus, 'Looking up this mission…');
+    void refresh({ reuseLookup: true });
+    return true;
+  }
+  async function refreshMissionList({ archived, link, first: initial, isCurrent }) {
+    const containsLink = result => result?.some(mission => mission.id === link.id);
+    const first = await initial;
+    if (!isCurrent()) return;
+    if (link && first) renderMissionList(first, archived);
+    if (!link && renderVisibleMissionList(first, archived)) return;
+    updateMissionRefreshStatus();
+    let incomplete = !first;
+    if (link && !containsLink(first)) {
+      const other = await readMissionList(!archived);
+      if (!isCurrent()) return;
+      incomplete ||= !other;
+      if (containsLink(other)) {
+        if (archived) {
+          // A mission can move while the active response is in flight.
+          let confirmedArchive = await (missionListRequests.get(true) ?? missionListReads.get(true)?.result);
+          if (!isCurrent()) return;
+          if (confirmedArchive && !containsLink(confirmedArchive)) confirmedArchive = await readMissionList(true);
+          if (!isCurrent()) return;
+          if (containsLink(confirmedArchive)) {
+            renderMissionList(confirmedArchive, true);
+            incomplete = false;
+          } else {
+            const confirmedActive = confirmedArchive ? missionListReads.get(false)?.result : await readMissionList(false);
+            if (!isCurrent()) return;
+            if (!confirmedArchive && !confirmedActive) {
+              renderMissionList(other, false);
+              finishMissionLink(link);
+              updateMissionRefreshStatus();
+              return;
+            }
+            incomplete = !containsLink(confirmedActive);
+            if (!incomplete) renderMissionList(confirmedActive, false);
+          }
+        } else {
+          if (link.dismissed || link.provisional && articles.has(link.id) && !articles.get(link.id).details.open) {
+            linkedMission = undefined;
+            setRefreshStatus(missionLinkStatus, '');
+            updateMissionRefreshStatus();
+            return;
+          }
+          renderMissionList(other, true);
+          incomplete = false;
+        }
+      } else if (first && other && archived) {
+        // The mission may have moved from active to archived between reads.
+        const refreshed = await readMissionList(true);
+        if (!isCurrent()) return;
+        if (refreshed) renderMissionList(refreshed, true);
+        else incomplete = true;
+      }
+    }
+    incomplete ||= !missionListReads.get(showingArchived)?.result;
+    if (link && !incomplete) finishMissionLink(link);
+    updateMissionRefreshStatus();
+    if (incomplete && !first) return false;
   }
   function pollVisibleWorkspace(workspace, refreshWorkspace, status, failureMessage) {
     const visible = () => !document.hidden && !workspace.hidden;
