@@ -476,9 +476,15 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
       if (lookupIssue || lookupPull) {
         const references = messages.filter(message => message.role === 'Human').reverse()
           .map(message => repositoryReferences(message.text, repository));
-        const explicitIssueRequest = /\b(?:work on|implement|address|fix|take on)\s+(?:the\s+)?issue\b/i.test(messages.at(-1).text);
+        const latestMessage = messages.at(-1).text;
+        const explicitIssueRequest = /\b(?:work on|implement|address|fix|take on)\s+(?:the\s+)?issue\b/i.test(latestMessage);
+        const issueUrlOnly = /^(?:https?:\/\/)?github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+\/?(?:[?#].*)?$/i.test(latestMessage.trim());
+        if (issueUrlOnly && !references[0]?.issues.length) {
+          const urlIssue = /\/issues\/(\d+)/i.exec(latestMessage)?.[1];
+          if (urlIssue) references[0] = { ...references[0], issues: [Number(urlIssue)] };
+        }
         if (explicitIssueRequest && !references[0]?.issues.length) {
-          const number = /\bissue\s+#?(\d+)\b/i.exec(messages.at(-1).text)?.[1];
+          const number = /\bissue\s+#?(\d+)\b/i.exec(latestMessage)?.[1];
           if (number) references[0] = { ...references[0], issues: [Number(number)] };
         }
         async function collect(key, lookup, limit) {
