@@ -1594,6 +1594,28 @@ test('a rate-limited Product Owner reply resumes across restart without duplicat
   assert.ok(log.some(event => event.message === 'Product Owner reply waiting for the provider rate limit'));
 });
 
+test('a rate limit received during shutdown stays parked across restart', async t => {
+  let calls = 0;
+  const entered = Promise.withResolvers();
+  const f = await fixture(t, async (_role, _instructions, _input, { signal, beforeModel }) => {
+    beforeModel();
+    if (++calls === 1) {
+      entered.resolve();
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      throw replyRateLimit(400);
+    }
+    return { action: 'reply', text: 'The reply is ready.' };
+  });
+  const { id } = await f.create();
+  await f.send(id, 'Check the report.');
+  await entered.promise;
+  const reopened = await f.restart();
+  assert.equal(reopened.conversation.get(id).status, 'waiting-provider');
+  assert.equal(calls, 1);
+  await until(() => reopened.conversation.get(id), item => item.status === 'ready');
+  assert.equal(calls, 2);
+});
+
 test('conversation cooldowns preserve both active time and the model-call budget', async t => {
   let sent = 0;
   const f = await fixture(t, async (_role, _instructions, _input, { beforeModel }) => {

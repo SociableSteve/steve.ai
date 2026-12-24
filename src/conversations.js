@@ -412,7 +412,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       const retryAt = providerRetryTime(error.failure);
       const remainingMs = Math.floor(deadline - performance.now());
       const cooldownCount = conversation.providerRetryBudget?.cooldowns ?? 0;
-      if (!closed && !reply && !cancelled && !requiresReview && !signal.aborted &&
+      if (!reply && !cancelled && !requiresReview && (!signal.aborted || closed) &&
           retryAt !== undefined && remainingMs > 0 && cooldownCount < providerCooldownLimit &&
           (maxModelCalls === undefined || calls < maxModelCalls)) {
         conversation.status = providerWait;
