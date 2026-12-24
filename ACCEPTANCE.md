@@ -27,6 +27,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Engineering or runtime interruption | Useful work, mission identity and history survive; responsible agents investigate and resume or explain why recovery cannot continue. |
 | Resume from the Product Owner | The operator can ask the PO to continue a recoverable linked mission. The original mission, checkout and brief are preserved, the direction is recorded, and a provider rejection requiring review remains blocked. |
 | PR, review or CI failure | The factory evaluates feedback, remediates where needed, re-verifies and resumes delivery without the human advancing the workflow. |
+| Lost PR creation response | When GitHub opens a PR but the publication response is lost, the factory can find and verify the open same-repository PR on the exact candidate and continue through the required checks. |
 | Required check completed without success | A configured required check that finishes as skipped or neutral without a successful run is surfaced as a CI blocker. Optional checks can still finish with those results. |
 | Required GitHub review | The mission displays an awaiting-review state after CI passes. The factory observes review completion across a restart and continues delivery on an unchanged verified candidate. The operator can cancel during the wait. |
 | Pending GitHub checks | While CI is running, the mission card names the checks that still need to report success and counts any additional checks. The full run log records progress changes. |
