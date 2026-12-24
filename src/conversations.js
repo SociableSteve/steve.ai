@@ -138,8 +138,8 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
       return true;
     }
   }
-  function read(id) {
-    if (uncertainReplies.has(id) && !resolveReplyCommit(id) && !unsaved.has(id)) {
+  function read(id, { acceptanceOnly = false } = {}) {
+    if (!acceptanceOnly && uncertainReplies.has(id) && !resolveReplyCommit(id) && !unsaved.has(id)) {
       const outcome = uncertainReplies.get(id);
       const message = outcome?.event?.replyAttemptId ?
         'The factory is checking whether the previous Product Owner reply was saved.' :
@@ -166,7 +166,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
         unconfirmedReply :
         conversation.cancelRequested ? stoppedReply : 'The factory restarted before the Product Owner replied.',
         ...(requestUnconfirmed?.evidence && { failure: diagnostics({
-          kind: 'model-transport', ...requestUnconfirmed.evidence
+          ...requestUnconfirmed.evidence, kind: 'model-transport'
         }, requestUnconfirmed.at) }) };
       delete conversation.cancelRequested;
     }
@@ -193,7 +193,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const at = new Date().toISOString();
     if (closed) throw new Error('The factory is stopping');
     if (!uuid(id)) throw new Error('Enter a valid conversation ID');
-    const saved = read(id);
+    const saved = read(id, { acceptanceOnly: true }) ?? read(id);
     if (saved) {
       if (!matchesTarget(saved)) throw new Error('This conversation belongs to a different repository or base branch');
       return publicThread(saved);
@@ -448,17 +448,18 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         productQuestions.some(item => !uuid(item?.missionId) || !uuid(item?.questionId)))) {
       throw new Error('Enter valid displayed product question IDs');
     }
-    const conversation = read(id);
-    if (!conversation) throw new Error('Conversation not found');
-    if (!matchesTarget(conversation)) throw new Error('This conversation belongs to a different repository or base branch');
+    const saved = read(id, { acceptanceOnly: true });
+    if (!saved) throw new Error('Conversation not found');
+    if (!matchesTarget(saved)) throw new Error('This conversation belongs to a different repository or base branch');
     const content = request.trim();
-    const accepted = conversation.messages.find(message => message.id === requestId);
+    const accepted = saved.messages.find(message => message.id === requestId);
     if (accepted) {
       if (accepted.role !== 'Human' || accepted.text !== content) {
         throw Object.assign(new Error('This message request ID has already been accepted with different content'), { status: 409 });
       }
-      return conversation.id;
+      return saved.id;
     }
+    const conversation = uncertainReplies.has(id) ? read(id) : saved;
     if (pending.has(id) || conversation.safeReplyRecovery) throw new Error('The Product Owner is still replying in this conversation');
     if (conversation.status === 'blocked') throw new Error(reviewMessage(conversation.error?.failure));
     flushReplyEvent(conversation);

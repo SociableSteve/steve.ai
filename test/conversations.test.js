@@ -719,7 +719,7 @@ test('an incomplete outcome journal leaves the active attempt intact and the tra
   const store = missionStore(data);
   const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
   const activeReplyAttemptId = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54e';
-  const message = { id: 'source', role: 'Human', text: 'Check the report.' };
+  const message = { id: '202bdc52-bd77-4ca3-8b54-620d3f641563', role: 'Human', text: 'Check the report.' };
   const saved = { id, activeReplyAttemptId, status: 'working', messages: [message] };
   store.saveConversation(saved);
   const journalPath = join(data, `conversation-outcome-${id}.json`);
@@ -732,6 +732,10 @@ test('an incomplete outcome journal leaves the active attempt intact and the tra
     recoverOnStartup: true, listMissions: () => [] });
   t.after(() => { store.close(); });
   assert.throws(() => owner.get(id), /conversation-outcome.*restart/);
+  assert.equal(owner.create(id).id, id);
+  assert.equal(owner.submit(id, message.text, message.id), id);
+  assert.throws(() => owner.submit(id, 'Different request', message.id), { status: 409 });
+  assert.throws(() => owner.submit(id, 'New request'), { status: 503 });
   const log = owner.log(id);
   assert.equal(log.thread.outcomeUnresolved, true);
   assert.deepEqual(log.thread.messages, [message]);
@@ -1463,6 +1467,12 @@ test('startup holds a legacy or started reply and preserves its request ID in di
   store.saveConversation({ id: legacy, status: 'working', messages });
   store.appendConversationEvent(id, { at: new Date().toISOString(), role: 'Product Owner',
     message: 'Model request started', replyAttemptId, evidence: { clientRequestId } });
+  store.appendConversationEvent(id, { at: new Date().toISOString(), role: 'Product Owner',
+    message: 'Model transport failed', replyAttemptId, evidence: {
+      clientRequestId, requestId: 'provider-original', code: 'UND_ERR_SOCKET', stage: 'response-body'
+    } });
+  store.appendConversationEvent(id, { at: new Date().toISOString(), role: 'Product Owner',
+    message: 'Model request interrupted', replyAttemptId, evidence: { clientRequestId: 'unrelated-client' } });
   let calls = 0;
   const owner = conversations({ store, repository: 'example/workspace', base: 'main', recoverOnStartup: true,
     listMissions: () => [], agent() { calls++; throw new Error('Unexpected replay'); } });
@@ -1471,8 +1481,57 @@ test('startup holds a legacy or started reply and preserves its request ID in di
   assert.equal(owner.get(legacy).status, 'blocked');
   assert.equal(owner.get(id).status, 'blocked');
   assert.equal(owner.get(id).error.failure.clientRequestId, clientRequestId);
+  assert.equal(owner.get(id).error.failure.requestId, 'provider-original');
+  assert.equal(owner.get(id).error.failure.code, 'UND_ERR_SOCKET');
   assert.equal([...owner.log(id).events][0].evidence.clientRequestId, clientRequestId);
   await owner.close();
+});
+
+test('a running inspection shell command and its result are both available in the conversation export', { timeout: 8000 }, async t => {
+  let calls = 0;
+  const replies = [
+    { finish_reason: 'stop', message: { content: '{"action":"inspect"}' } },
+    { finish_reason: 'tool_calls', message: { tool_calls: [
+      { id: 'shell-readme', type: 'function', function: { name: 'shell', arguments: '{"command":"cat README.md"}' } }
+    ] } },
+    { finish_reason: 'stop', message: { content: '{"action":"reply","text":"The report is ready."}' } }
+  ];
+  const provider = createServer((request, response) => {
+    request.resume();
+    response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ choices: [replies[calls++]] }));
+  }).listen(0, '127.0.0.1');
+  t.after(() => { provider.closeAllConnections(); return new Promise(resolve => provider.close(resolve)); });
+  await once(provider, 'listening');
+  const active = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const output = 'Filters are preserved on reopen.';
+  const f = await fixture(t, createAgents({ apiKey: 'fixture', endpoint: `http://127.0.0.1:${provider.address().port}`,
+    async executeShell(_directory, command, { readOnly }) {
+      assert.equal(command, 'cat README.md');
+      assert.equal(readOnly, true);
+      active.resolve();
+      await finish.promise;
+      return output;
+    } }));
+  const { id } = await f.create();
+  await f.send(id, 'Inspect the report documentation.');
+  let start;
+  try {
+    await Promise.race([active.promise, delay(3000, undefined, { ref: false }).then(() => assert.fail('Inspection did not start'))]);
+    const download = await fetch(`${f.origin}/api/conversations/${id}/log`, { headers: logHeaders });
+    assert.equal(download.status, 200);
+    const log = await download.json();
+    start = log.events.find(event => event.message === 'Shell command started');
+    assert.equal(start?.evidence.toolCallId, 'shell-readme');
+    assert.ok(!log.events.some(event => event.message === 'Shell command'));
+  } finally { finish.resolve(); }
+  await until(() => f.detail(id), thread => thread.status === 'ready');
+  const reopened = await f.restart();
+  const result = [...reopened.conversation.log(id).events].find(event => event.message === 'Shell command');
+  assert.equal(result.evidence.output, output);
+  assert.equal(result.evidence.toolCallId, start.evidence.toolCallId);
+  assert.equal(result.sourceMessageId, start.sourceMessageId);
+  assert.equal(result.replyAttemptId, start.replyAttemptId);
 });
 
 test('an abrupt process exit holds the real provider request and exports its client request ID', { timeout: 8000 }, async t => {

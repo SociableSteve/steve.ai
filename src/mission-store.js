@@ -265,10 +265,14 @@ export function missionStore(data, prices = modelPrices()) {
       return row && parse(row);
     },
     providerReplyPending(id, attemptId) {
+      const diagnostics = new Map();
       for (const row of replyAttemptEvents.iterate(id, attemptId)) {
         const event = parse(row);
         const pending = providerRequestPending(event);
-        if (pending !== undefined) return pending ? event : false;
+        const requestId = event.evidence?.clientRequestId;
+        if (pending !== undefined) return pending ? diagnostics.get(requestId) ?? event : false;
+        if (requestId && !diagnostics.has(requestId) &&
+            ['Model transport failed', 'Model request interrupted'].includes(event.message)) diagnostics.set(requestId, event);
       }
       return false;
     },
