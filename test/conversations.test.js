@@ -12,7 +12,7 @@ import { createAgents } from '../src/agents.js';
 import { createFactory } from '../src/factory.js';
 import { conversations } from '../src/conversations.js';
 import { missionStore } from '../src/mission-store.js';
-import { modelPrices } from '../src/models.js';
+import { missionReplyEvidenceMessages, modelPrices } from '../src/models.js';
 import { run } from '../src/process.js';
 import { web } from '../src/server.js';
 
@@ -2366,7 +2366,8 @@ test('prior reply evidence uses all chain lookup keys and keeps saved sequence o
   let plan;
   t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
     if (sql.includes('INDEXED BY conversation_event_chain')) {
-      plan = prepare.call(this, `EXPLAIN QUERY PLAN ${sql}`).all('thread', 'source', 'chain', 'latest');
+      plan = prepare.call(this, `EXPLAIN QUERY PLAN ${sql}`)
+        .all('thread', 'source', 'chain', 'latest', ...missionReplyEvidenceMessages);
     }
     return prepare.call(this, sql);
   });
@@ -2384,6 +2385,7 @@ test('prior reply evidence uses all chain lookup keys and keeps saved sequence o
   store.appendConversationEvents('thread', [
     { ...turn, eventId: 'first' }, { ...turn, eventId: 'different-source', sourceMessageId: 'other' },
     { ...turn, eventId: 'different-chain', replyChainId: 'other' },
+    { ...turn, eventId: 'earlier-shell', message: 'Shell command', evidence: { command: 'ls', output: 'private file' } },
     { ...turn, eventId: 'saved-second' }, { ...turn, eventId: 'latest', replyAttemptId: 'latest' }
   ]);
   assert.deepEqual(store.previousReplyEvents('thread', 'source', 'chain', 'latest').map(event => event.eventId),
@@ -2437,6 +2439,7 @@ test('a commissioned mission inherits automatic attempts from its own reply only
       beforeModel();
       calls++;
       record('Model response', { requestId: `attempt-${calls}`, usage: { prompt_tokens: 10, completion_tokens: 1 } });
+      record('Shell command', { command: 'ls', output: `private inspection ${calls}` });
       if (calls === 1) throw new Error('The first reply failed');
       if (calls === 2) throw replyRateLimit(300);
       return { action: 'commission', text: 'Commissioned the work.', brief };
@@ -2458,6 +2461,7 @@ test('a commissioned mission inherits automatic attempts from its own reply only
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(owner.get(id).status, 'ready');
   assert.deepEqual(deliveredEvents.map(event => event.evidence.requestId), ['attempt-2', 'attempt-3']);
+  assert.equal([...owner.log(id).events].filter(event => event.message === 'Shell command').length, 3);
 });
 
 test('conversation exports show a journaled cooldown while reconciliation waits on SQLite', async t => {

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { marked } from 'marked';
-import { providerRequestPending } from './models.js';
+import { missionReplyEvidenceMessages, providerRequestPending } from './models.js';
 import { repositoryGuidanceInstructions } from './repository-guidance.js';
 import { matchesSavedProviderWait, providerCooldownLimit, providerRetryTime, providerWaitEvent } from './provider-retry.js';
 
@@ -506,9 +506,10 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       delete complete.inspectionSelection;
       delete complete.inlineProviderCooldown;
       function deliveryEvents() {
-        if (!hasPriorAttempts) return turnEvents;
+        const modelEvents = turnEvents.filter(event => missionReplyEvidenceMessages.includes(event.message));
+        if (!hasPriorAttempts) return modelEvents;
         const prior = store.previousReplyEvents?.(conversation.id, sourceMessageId, replyChainId, replyAttemptId) ?? [];
-        return [...prior, ...turnEvents];
+        return [...prior, ...modelEvents];
       }
       if (decision.action === 'commission') commission(complete, reply, decision.brief, deliveryEvents());
       else if (decision.action === 'resume') resumeMission(complete, reply, decision.missionId, deliveryEvents());
