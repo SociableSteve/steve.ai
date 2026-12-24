@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -260,6 +260,38 @@ test('a conversation can be renamed and retains its transcript', async t => {
   await page.getByRole('heading', { name: 'Release planning', exact: true }).waitFor();
   assert.equal(await page.getByRole('link', { name: 'Release planning', exact: true }).count(), 1);
   assert.equal(await page.getByText('Keep this conversation', { exact: true }).count(), 1);
+});
+
+test('a long reply can be stopped from the conversation composer', async t => {
+  const thread = {
+    id: 'waiting', status: 'working', title: 'Release investigation',
+    messages: [{ role: 'Human', text: 'Check the release evidence' }]
+  };
+  const server = web({
+    conversation: {
+      list: () => [thread],
+      get: (_id, after) => ({ ...thread, messages: thread.messages.slice(after) }),
+      cancel(id) {
+        assert.equal(id, thread.id);
+        thread.status = 'interrupted';
+        thread.error = { message: 'The Product Owner reply was stopped.' };
+        return id;
+      }
+    }
+  }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await page.goto(`http://127.0.0.1:${server.address().port}/#conversation/waiting`);
+  const stop = page.getByRole('button', { name: 'Stop reply', exact: true });
+  await stop.press('Enter');
+  await page.getByText('The Product Owner reply was stopped.', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Retry reply', exact: true }).waitFor();
+  assert.equal(await page.getByText('Check the release evidence', { exact: true }).count(), 1);
+  assert.equal(await stop.count(), 0);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 });
 
 test('an authenticated browser can download the full conversation evidence', async t => {

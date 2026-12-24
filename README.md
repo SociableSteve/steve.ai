@@ -44,6 +44,8 @@ Independent conversations and delivery pods can run concurrently. A slow check o
 
 Use **Resume mission** to continue recoverable work from the preserved checkout, brief and history. Use **Retry reply** to retry a recoverable Product Owner response within its conversation. A provider policy rejection remains blocked for review.
 
+Use **Stop reply** to stop a Product Owner response in progress. The conversation keeps the original message so you can retry it explicitly or send a follow-up.
+
 You can also ask the Product Owner to continue a recoverable mission linked in the conversation. It forwards your request to the existing delivery pod, which uses the preserved checkout and original brief.
 
 ## Repository guidance and engineering defaults

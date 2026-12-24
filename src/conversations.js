@@ -4,6 +4,7 @@ import { repositoryGuidanceInstructions } from './repository-guidance.js';
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const publicThread = ({ activeReplyAttemptId, deferredReplyEvent, ...thread }) => thread;
+const stoppedReply = 'The Product Owner reply was stopped.';
 const pendingQuestion = mission => mission.status === 'clarification' && !mission.archived && mission.productQuestion;
 const uuid = value => typeof value === 'string' &&
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
@@ -123,18 +124,20 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     }
     const blocked = reviewRequired(conversation.error?.failure);
     const source = conversation.messages.at(-1);
-    const shouldRecover = !blocked && matchesTarget(conversation) && recoverOnStartup && !conversation.recoveredOnStartup &&
+    const shouldRecover = !blocked && !conversation.cancelRequested && matchesTarget(conversation) && recoverOnStartup && !conversation.recoveredOnStartup &&
       source?.role === 'Human';
     if (!shouldRecover) {
       conversation.status = blocked ? 'blocked' : 'interrupted';
-      conversation.error ??= { message: 'The factory restarted before the Product Owner replied.' };
+      conversation.error ??= { message: conversation.cancelRequested ? stoppedReply :
+        'The factory restarted before the Product Owner replied.' };
+      delete conversation.cancelRequested;
     }
     const replyAttemptId = conversation.activeReplyAttemptId;
     delete conversation.activeReplyAttemptId;
     if (replyAttemptId) {
       const saved = saveReplyEvent(conversation, {
         at: new Date().toISOString(), role: 'Runtime', message: 'Product Owner reply interrupted',
-        evidence: { message: 'The factory restarted before this reply attempt completed.' },
+        evidence: { message: conversation.error?.message ?? 'The factory restarted before this reply attempt completed.' },
         replyAttemptId, sourceMessageId: source?.id
       });
       if (!saved) continue;
@@ -313,11 +316,12 @@ Inspect relevant files before you respond, and cite their paths and relevant che
       const failure = reviewRequired(error.failure) || (!storedFailure && error.failure)
         ? diagnostics(error.failure, observed?.at ?? storedFailure?.receivedAt) : storedFailure;
       const requiresReview = reviewRequired(failure);
+      const cancelled = conversation.cancelRequested === true;
       // A failure starting a commissioned mission can occur after the reply and
       // queued mission committed together. Leave that pair for runtime recovery.
       if (reply && store.readConversation(conversation.id)?.messages.at(-1)?.id === reply.id) return;
       delete conversation.activeReplyAttemptId;
-      if (closed && !requiresReview) {
+      if (closed && !requiresReview && !cancelled) {
         saveReplyEvent(conversation, {
           at: new Date().toISOString(), role: 'Runtime', message: 'Product Owner reply interrupted',
           evidence: { message: error.name === 'AbortError' && signal.aborted ? signal.reason.message : error.message, failure },
@@ -325,12 +329,13 @@ Inspect relevant files before you respond, and cite their paths and relevant che
         });
         return;
       }
-      conversation.status = requiresReview ? 'blocked' : 'failed';
+      conversation.status = requiresReview ? 'blocked' : cancelled ? 'interrupted' : 'failed';
+      delete conversation.cancelRequested;
       conversation.updatedAt = new Date().toISOString();
       conversation.error = { message: requiresReview ? (conversation.error?.message ?? error.message) :
-        signal.aborted ? signal.reason.message : error.message, failure };
+        cancelled ? stoppedReply : signal.aborted ? signal.reason.message : error.message, failure };
       saveReplyEvent(conversation, {
-        at: conversation.updatedAt, role: 'Runtime', message: 'Product Owner reply failed',
+        at: conversation.updatedAt, role: 'Runtime', message: cancelled && !requiresReview ? 'Product Owner reply interrupted' : 'Product Owner reply failed',
         evidence: conversation.error, replyAttemptId, sourceMessageId
       });
     }
@@ -438,6 +443,18 @@ Inspect relevant files before you respond, and cite their paths and relevant che
     return start(conversation);
   }
 
+  function cancel(id) {
+    if (closed) throw new Error('The factory is stopping');
+    const running = pending.get(id);
+    if (!running) throw new Error('This conversation has no active reply to stop');
+    if (!running.conversation.cancelRequested) {
+      running.conversation.cancelRequested = true;
+      store.saveConversation(running.conversation);
+      running.controller.abort(new Error(stoppedReply));
+    }
+    return id;
+  }
+
   if (interrupted.length) queueMicrotask(() => {
     if (closed) return;
     for (const conversation of interrupted) {
@@ -448,7 +465,7 @@ Inspect relevant files before you respond, and cite their paths and relevant che
   });
 
   return {
-    create, get, list, log, rename, submit, retry,
+    create, get, list, log, rename, submit, retry, cancel,
     async close() {
       closed = true;
       const running = [...pending.values()];

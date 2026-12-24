@@ -97,7 +97,7 @@ export function web(factory, { conversationLogToken, exportDrainMs = 5000, expor
         return json(201, factory.conversation.create(id));
       } catch (error) { return json(error.status ?? 400, { error: error.message }); }
     }
-    const conversationMatch = /^\/api\/conversations\/([^/]+)(?:\/(messages|retry|title|log))?$/.exec(url.pathname);
+    const conversationMatch = /^\/api\/conversations\/([^/]+)(?:\/(messages|retry|title|cancel|log))?$/.exec(url.pathname);
     if (conversationMatch) {
       const action = conversationMatch[2];
       const posting = action && action !== 'log';
@@ -135,6 +135,7 @@ export function web(factory, { conversationLogToken, exportDrainMs = 5000, expor
         if (posting) {
           const { text, title, requestId, productQuestions } = await readJson(request);
           if (action === 'title') return json(200, factory.conversation.rename(id, title));
+          if (action === 'cancel') return json(202, { id: factory.conversation.cancel(id) });
           const idResult = action === 'retry'
             ? factory.conversation.retry(id) : factory.conversation.submit(id, text, requestId, productQuestions);
           return json(202, { id: idResult });
