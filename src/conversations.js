@@ -144,7 +144,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   function read(id, { acceptanceOnly = false } = {}) {
     if (!acceptanceOnly && uncertainReplies.has(id) && !resolveReplyCommit(id) && !unsaved.has(id)) {
       const outcome = uncertainReplies.get(id);
-      const message = outcome?.event?.replyAttemptId ?
+      const message = outcome?.event?.replyAttemptId || outcome?.stageValidationPending ?
         'The factory is checking whether the previous Product Owner reply was saved.' :
         `Check FACTORY_DATA for files beginning with conversation-outcome-${id}.json and restart the factory. The previous reply outcome could not be read.`;
       throw Object.assign(new Error(message), { status: 503 });
@@ -297,7 +297,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     return { id, title: name };
   }
 
-  async function respond(conversation, controller) {
+  async function respond(conversation, controller, timer) {
     const signal = controller.signal;
     const replyAttemptId = conversation.activeReplyAttemptId;
     const sourceMessageId = conversation.messages.at(-1)?.id;
@@ -428,46 +428,53 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         }
       } else store.saveConversation(complete);
     } catch (error) {
-      const observed = turnEvents.findLast(event => event.evidence?.kind === error.failure?.kind &&
-        event.evidence?.requestId === error.failure?.requestId);
-      const storedFailure = conversation.error?.failure;
-      const interruption = requestPending && (conversation.deferredTurnEvents?.findLast(event =>
-        event.message === 'Model transport failed') ?? turnEvents.findLast(event => event.message === 'Model request interrupted'));
-      const failure = reviewRequired(error.failure) || (!storedFailure && error.failure)
-        ? diagnostics(error.failure, observed?.at ?? storedFailure?.receivedAt) : storedFailure ??
-          (interruption && diagnostics({ ...interruption.evidence, kind: 'model-transport' }, interruption.at) || undefined);
-      const requiresReview = reviewRequired(failure);
-      const cancelled = conversation.cancelRequested === true;
-      const requestUnconfirmed = !cancelled && !requiresReview && requestPending;
-      const blocked = requiresReview || requestUnconfirmed;
-      delete conversation.activeReplyAttemptId;
-      if (closed && !blocked && !cancelled) conversation.safeReplyRecovery = true;
-      const interrupted = !blocked && (closed || cancelled);
-      const at = new Date().toISOString();
-      const evidence = { message: requiresReview ? (conversation.error?.message ?? error.message) :
-        requestUnconfirmed ? unconfirmedReply : cancelled ? stoppedReply : signal.aborted ? signal.reason.message : error.message, failure };
-      if (!closed || blocked || cancelled) {
-        conversation.status = blocked ? 'blocked' : cancelled ? 'interrupted' : 'failed';
-        delete conversation.cancelRequested;
-        conversation.updatedAt = at;
-        conversation.error = evidence;
-      }
-      const event = {
-        eventId: randomUUID(), at, role: 'Runtime', message: interrupted ? 'Product Owner reply interrupted' : 'Product Owner reply failed',
-        evidence, replyAttemptId, sourceMessageId
-      };
-      if (reply) {
-        // The reply and a queued mission can commit before starting the mission
-        // fails. Keep the original failure pending until the attempt can be read.
-        const outcome = {
-          event, status: conversation.status === 'working' ? 'interrupted' : conversation.status,
-          deferredTurnEvents: conversation.deferredTurnEvents
+      try {
+        const observed = turnEvents.findLast(event => event.evidence?.kind === error.failure?.kind &&
+          event.evidence?.requestId === error.failure?.requestId);
+        const storedFailure = conversation.error?.failure;
+        const interruption = requestPending && (conversation.deferredTurnEvents?.findLast(event =>
+          event.message === 'Model transport failed') ?? turnEvents.findLast(event => event.message === 'Model request interrupted'));
+        const failure = reviewRequired(error.failure) || (!storedFailure && error.failure)
+          ? diagnostics(error.failure, observed?.at ?? storedFailure?.receivedAt) : storedFailure ??
+            (interruption && diagnostics({ ...interruption.evidence, kind: 'model-transport' }, interruption.at) || undefined);
+        const requiresReview = reviewRequired(failure);
+        const cancelled = conversation.cancelRequested === true;
+        const requestUnconfirmed = !cancelled && !requiresReview && requestPending;
+        const blocked = requiresReview || requestUnconfirmed;
+        delete conversation.activeReplyAttemptId;
+        if (closed && !blocked && !cancelled) conversation.safeReplyRecovery = true;
+        const interrupted = !blocked && (closed || cancelled);
+        const at = new Date().toISOString();
+        const evidence = { message: requiresReview ? (conversation.error?.message ?? error.message) :
+          requestUnconfirmed ? unconfirmedReply : cancelled ? stoppedReply : signal.aborted ? signal.reason.message : error.message, failure };
+        if (!closed || blocked || cancelled) {
+          conversation.status = blocked ? 'blocked' : cancelled ? 'interrupted' : 'failed';
+          delete conversation.cancelRequested;
+          conversation.updatedAt = at;
+          conversation.error = evidence;
+        }
+        const event = {
+          eventId: randomUUID(), at, role: 'Runtime', message: interrupted ? 'Product Owner reply interrupted' : 'Product Owner reply failed',
+          evidence, replyAttemptId, sourceMessageId
         };
-        uncertainReplies.set(conversation.id, outcome);
-        if (!resolveReplyCommit(conversation.id)) journalReplyOutcome(conversation.id, outcome);
-      } else {
-        saveReplyEvent(conversation, event);
+        if (reply) {
+          // The reply and a queued mission can commit before starting the mission
+          // fails. Keep the original failure pending until the attempt can be read.
+          const outcome = {
+            event, status: conversation.status === 'working' ? 'interrupted' : conversation.status,
+            deferredTurnEvents: conversation.deferredTurnEvents
+          };
+          uncertainReplies.set(conversation.id, outcome);
+          if (!resolveReplyCommit(conversation.id)) journalReplyOutcome(conversation.id, outcome);
+        } else {
+          saveReplyEvent(conversation, event);
+        }
+      } catch (persistenceError) {
+        reportPersistenceFailure(conversation, persistenceError);
       }
+    } finally {
+      clearTimeout(timer);
+      pending.delete(conversation.id);
     }
   }
 
@@ -518,12 +525,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error('The Product Owner response reached the time limit.')), maxRunMs);
     timer.unref();
-    const task = Promise.resolve().then(() => respond(conversation, controller))
-      .catch(error => reportPersistenceFailure(conversation, error))
-      .finally(() => {
-        clearTimeout(timer);
-        pending.delete(conversation.id);
-      });
+    const task = Promise.resolve().then(() => respond(conversation, controller, timer));
     pending.set(conversation.id, { controller, task, conversation });
     return conversation.id;
   }
@@ -554,7 +556,8 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
 
   function schedulePersistence() {
     if (closed || persistenceTimer ||
-        (!unsaved.size && !evidenceRetries.size && ![...uncertainReplies.values()].some(outcome => outcome?.event?.replyAttemptId))) return;
+        (!unsaved.size && !evidenceRetries.size && ![...uncertainReplies.values()].some(outcome =>
+          outcome?.event?.replyAttemptId || outcome?.stageValidationPending))) return;
     persistenceTimer = setTimeout(() => {
       persistenceTimer = undefined;
       for (const [id, outcome] of uncertainReplies) {
@@ -595,13 +598,33 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
   }
 
   function resolveReplyCommit(id, force = false) {
-    const outcome = uncertainReplies.get(id);
-    if (!outcome?.event?.replyAttemptId || (!force && Date.now() < reconcileAfter.get(id))) return false;
+    let outcome = uncertainReplies.get(id);
+    if (!force && Date.now() < reconcileAfter.get(id)) return false;
     const postpone = () => {
       reconcileAfter.set(id, Date.now() + persistenceBackoffMs);
       schedulePersistence();
       return false;
     };
+    if (outcome?.stageValidationPending) {
+      let staged;
+      try { staged = store.unresolvedReplies(id).find(([key]) => key === id); }
+      catch { return postpone(); }
+      outcome = staged?.[1];
+      if (outcome?.stageValidationPending) return postpone();
+      if (!staged) {
+        let saved;
+        try { saved = store.readConversation(id); }
+        catch { return postpone(); }
+        uncertainReplies.delete(id);
+        reconcileAfter.delete(id);
+        clearReplyJournal(id);
+        if (!initializing && !closed && saved && !pending.has(id) && !saved.deferredReplyEvent &&
+            (saved.status === 'working' || saved.providerEvidencePending)) recoverInterrupted(saved);
+        return true;
+      }
+      uncertainReplies.set(id, outcome);
+    }
+    if (!outcome?.event?.replyAttemptId) return false;
     const { event, status, deferredTurnEvents, safeReplyRecovery } = outcome;
     let saved;
     try { saved = store.readConversation(id); }

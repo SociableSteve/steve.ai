@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { dirname, join, parse as parsePath, resolve } from 'node:path';
+import { basename, dirname, join, parse as parsePath, resolve } from 'node:path';
 import { accumulateAgentTotals, accumulateModelTotals, estimateModelCost, modelPrices, providerRequestPending } from './models.js';
 
 const outcomeName = /^conversation-outcome-([0-9a-f-]{36})\.json$/i;
@@ -196,18 +196,27 @@ export function missionStore(data, prices = modelPrices()) {
     return join(location, name);
   }
   const stagedOutcomeFiles = new Map();
+  function syncOutcomeDirectory() {
+    const directory = openSync(location, 'r');
+    try { fsyncSync(directory); }
+    finally { closeSync(directory); }
+  }
 
   function saveUnresolvedReply(id, outcome) {
     const path = outcomePath(id);
     const temporary = path + '.' + randomUUID();
+    let flushed = false;
     try {
       writeFileSync(temporary, JSON.stringify(outcome), { mode: 0o600, flag: 'wx', flush: true });
+      flushed = true;
+      const staged = stagedOutcomeFiles.get(id) ?? [];
+      stagedOutcomeFiles.set(id, [...staged, basename(temporary)]);
+      syncOutcomeDirectory();
       renameSync(temporary, path);
-      const directory = openSync(location, 'r');
-      try { fsyncSync(directory); }
-      finally { closeSync(directory); }
+      stagedOutcomeFiles.set(id, staged);
+      syncOutcomeDirectory();
     } finally {
-      rmSync(temporary, { force: true });
+      if (!flushed) rmSync(temporary, { force: true });
     }
   }
 
@@ -234,12 +243,13 @@ export function missionStore(data, prices = modelPrices()) {
     return outcome;
   }
 
-  function unresolvedReplies() {
+  function unresolvedReplies(conversationId) {
     const files = new Map();
     for (const name of readdirSync(location)) {
       const match = outcomeName.exec(name) ?? stagedOutcomeName.exec(name);
       if (!match) continue;
       const id = match[1];
+      if (conversationId !== undefined && id !== conversationId) continue;
       if (!files.has(id)) files.set(id, []);
       files.get(id).push(name);
     }
@@ -249,10 +259,17 @@ export function missionStore(data, prices = modelPrices()) {
         const staged = names.filter(name => stagedOutcomeName.test(name));
         if (!staged.length) return [id, readOutcome(canonical)];
         stagedOutcomeFiles.set(id, staged);
-        const row = getConversation.get(id);
-        const active = row && parse(row).activeReplyAttemptId;
         const records = names.map(name => ({ name, outcome: readOutcome(join(location, name)) }));
-        if (records.every(({ outcome }) => outcome.event.eventId && hasConversationEvent.get(id, outcome.event.eventId))) {
+        let active, deferred, committed;
+        try {
+          const row = getConversation.get(id);
+          const conversation = row && parse(row);
+          active = conversation?.activeReplyAttemptId;
+          deferred = conversation?.deferredReplyEvent?.eventId;
+          committed = records.every(({ outcome }) => outcome.event.eventId &&
+            (outcome.event.eventId === deferred || hasConversationEvent.get(id, outcome.event.eventId)));
+        } catch { return [id, { stageValidationPending: true }]; }
+        if (committed) {
           removeUnresolvedReply(id);
           return;
         }
