@@ -575,6 +575,9 @@ test('a poll already in flight follows a linked mission archived after the link 
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage();
+  const testTime = new Date('2026-01-01T12:00:00Z');
+  await page.clock.install({ time: testTime });
+  await page.clock.pauseAt(new Date(testTime.getTime() + 1000));
   const firstSeen = Promise.withResolvers();
   const pollSeen = Promise.withResolvers();
   const releaseFirst = Promise.withResolvers();
