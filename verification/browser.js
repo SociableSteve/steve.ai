@@ -524,6 +524,15 @@ test('an open linked mission follows its card when a later refresh finds it was 
   await page.getByRole('button', { name: 'View active missions' }).waitFor();
   await page.locator('#mission-moving > details[open]').waitFor();
   assert.equal(new URL(page.url()).hash, '#mission-moving');
+  mission.archived = false;
+  const closedPage = await browser.newPage();
+  await closedPage.goto(`http://127.0.0.1:${server.address().port}/#mission-moving`);
+  const details = closedPage.locator('#mission-moving > details');
+  await details.and(closedPage.locator('[open]')).waitFor();
+  await details.locator('summary').first().click();
+  mission.archived = true;
+  await details.waitFor({ state: 'detached' });
+  assert.equal(await closedPage.getByRole('button', { name: 'View archived missions' }).getAttribute('aria-pressed'), 'false');
 });
 
 test('temporary workspace refresh failures keep the transcript, diagnostics and mission cards visible', async t => {
