@@ -1112,7 +1112,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         continue;
       }
       if (signal.aborted) return;
-      const mission = waitingMission(snapshot);
+      let mission = waitingMission(snapshot);
       if (!mission) continue;
       const wait = mission.reviewWait ?? mission.checkWait;
       const matches = pull.headRefOid === wait.candidate && pull.headRefName === mission.branch &&
@@ -1162,6 +1162,18 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         }
       } else if (pull.state === 'MERGED' || wait.assurancePublicationPending || pull.reviewDecision !== 'REVIEW_REQUIRED' ||
           remote.hasFailedChecks?.(pull, { assuranceKey: wait.assuranceKey })) {
+        if (wait.assurancePublicationPending && pull.state === 'OPEN' && pull.reviewDecision !== 'CHANGES_REQUESTED') {
+          try { await remote.checkAssuranceStatus(wait.candidate, wait.assuranceKey, { signal: lookupSignal }); }
+          catch {
+            if (signal.aborted) return;
+            const current = waitingMission(snapshot);
+            if (current) expireCheckWait(current);
+            continue;
+          }
+          if (signal.aborted) return;
+          mission = waitingMission(snapshot);
+          if (!mission || expireCheckWait(mission)) continue;
+        }
         if (pull.state === 'MERGED') mission.mergePending = true;
         mission.resumeRequested = true;
         delete mission.recoveredOnStartup;

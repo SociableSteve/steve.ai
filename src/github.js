@@ -103,7 +103,10 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
 
   return {
     remote: `https://github.com/${repository}.git`,
-    ...(assuranceWorkflow && { publishAssurance }),
+    ...(assuranceWorkflow && {
+      publishAssurance,
+      checkAssuranceStatus: (candidate, key, { signal } = {}) => assuranceRun(candidate, key, signal)
+    }),
     lookup: view,
     async issue(number, { signal } = {}) {
       if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid issue number');

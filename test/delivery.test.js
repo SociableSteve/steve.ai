@@ -35,7 +35,8 @@ async function fixture(t, {
   recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [],
   qaFollowUpModel, maxModelCalls, maxRunMs, maxConcurrentMissions, slowBriefing = false, lostMergeResponse = false,
   loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
-  repositoryGuidance, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false, checkProgressUpdates, needsTargetProtection = false, ciWaitMs = 3000
+  repositoryGuidance, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false, checkProgressUpdates, needsTargetProtection = false, ciWaitMs = 3000,
+  assurancePreflightOutage = false
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
@@ -281,6 +282,20 @@ async function fixture(t, {
         };
       },
       hasFailedChecks: current => current.failingReviewChecks,
+      ...(assurancePreflightOutage && {
+        async publishAssurance() {
+          calls.push('Assurance preflight');
+          if (!checksReleased) throw Object.assign(new Error('GitHub check status unavailable'), { failure: {
+            kind: 'github-ci-unavailable', reason: 'HTTP 502: Gateway unavailable',
+            until: new Date(Date.now() + ciWaitMs).toISOString()
+          } });
+          return true;
+        },
+        async checkAssuranceStatus() {
+          calls.push('Observe assurance preflight');
+          if (!checksReleased) throw new Error('HTTP 502: Gateway unavailable');
+        }
+      }),
       async publish({ branch, candidate, assurance }) {
         calls.push('Publish');
         assert.equal(assurance.candidate, candidate);
@@ -818,6 +833,24 @@ test('an outage on the first status read releases the slot and resumes the verif
   assert.equal(delivered.candidate, waiting.candidate);
   assert.equal(f.calls.filter(role => role === 'Engineering').length, 1);
   assert.equal(f.calls.filter(role => role === 'QA').length, 1);
+});
+
+test('the observer retries assurance status without reoccupying the delivery slot during an outage', async t => {
+  const f = await fixture(t, { assurancePreflightOutage: true, maxConcurrentMissions: 1 });
+  const id = await submit(f.url);
+  const waiting = await waitFor(f.factory, id, ['awaiting-checks']);
+  const reopened = await f.restartAfterShutdown();
+  await waitFor(reopened, id, ['awaiting-checks'], () =>
+    f.calls.filter(role => role === 'Observe assurance preflight').length >= 2);
+  assert.deepEqual(reopened.detail(id).checkWait, waiting.checkWait);
+  assert.equal(f.calls.filter(role => role === 'Assurance preflight').length, 1);
+  const other = await submit(f.url, 'What does this repo do?');
+  await waitFor(reopened, other, ['answered']);
+  f.passChecks();
+  const delivered = await waitFor(reopened, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', delivered.blocker?.reason);
+  assert.equal(delivered.candidate, waiting.candidate);
+  assert.equal(f.calls.filter(role => role === 'Assurance preflight').length, 2);
 });
 
 test('a check wait expires once and leaves its published head ready for manual resume', async t => {
