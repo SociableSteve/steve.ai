@@ -70,9 +70,9 @@ function reviewRequired(failure) {
 }
 
 function diagnostics(failure, at) {
-  const { kind, httpStatus, code, requestId, model, turn, bodyBytes, policySignal, receivedAt, rejectionUnclassified,
+  const { kind, httpStatus, code, requestId, clientRequestId, model, turn, bodyBytes, policySignal, receivedAt, rejectionUnclassified,
     parameter, stage } = failure;
-  return { kind, httpStatus, code, requestId, model, role: 'Product Owner', parameter, stage,
+  return { kind, httpStatus, code, requestId, clientRequestId, model, role: 'Product Owner', parameter, stage,
     turn: turn ?? failure.request?.turn, bodyBytes: bodyBytes ?? failure.request?.bodyBytes,
     policySignal, receivedAt: receivedAt ?? at, rejectionUnclassified };
 }
@@ -406,7 +406,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         ? diagnostics(error.failure, observed?.at ?? storedFailure?.receivedAt) : storedFailure;
       const requiresReview = reviewRequired(failure);
       const cancelled = conversation.cancelRequested === true;
-      const requestUnconfirmed = closed && !cancelled && !requiresReview && requestPending;
+      const requestUnconfirmed = !cancelled && !requiresReview && requestPending;
       const blocked = requiresReview || requestUnconfirmed;
       delete conversation.activeReplyAttemptId;
       const retryAt = providerRetryTime(error.failure);
@@ -713,8 +713,8 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       return id;
     }
     if (!running.conversation.cancelRequested) {
+      store.saveConversation({ ...running.conversation, cancelRequested: true });
       running.conversation.cancelRequested = true;
-      store.saveConversation(running.conversation);
       running.controller.abort(new Error(stoppedReply));
     }
     return id;

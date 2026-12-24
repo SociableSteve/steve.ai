@@ -44,13 +44,15 @@ test('a rejected model request records actionable details without the API key', 
     { message: 'Model API returned HTTP 400: Unsupported setting for key [redacted]' }
   );
   assert.equal(events.length, 1);
-  const [{ message, evidence: { request, ...failure } }] = events;
+  const [{ message, evidence: { request, clientRequestId, ...failure } }] = events;
   assert.equal(message, 'Model request rejected');
   assert.deepEqual(failure, {
     kind: 'provider-request', model: 'gpt-6-luna', httpStatus: 400, requestId: 'req_test',
     code: 'unsupported_value', parameter: 'reasoning_effort'
   });
-  const actualBody = globalThis.fetch.mock.calls[0].arguments[1].body;
+  const { body: actualBody, headers } = globalThis.fetch.mock.calls[0].arguments[1];
+  assert.match(clientRequestId, /^[0-9a-f-]{36}$/);
+  assert.equal(new Headers(headers).get('x-client-request-id'), clientRequestId);
   assert.equal(request.bodyBytes, Buffer.byteLength(actualBody));
   assert.equal(request.turn, 1);
   assert.equal(request.reasoningEffort, 'none');
@@ -80,10 +82,11 @@ test('interrupted Product Owner shell work remains visible in the execution reco
   assert.ok(!events.some(event => event.message === 'Shell command'));
 });
 
-test('an opted-in request start contains only the model and turn and precedes fetch', async t => {
+test('an opted-in request start records the model, turn and client identifier before fetch', async t => {
   const started = [];
-  t.mock.method(globalThis, 'fetch', async () => {
-    assert.deepEqual(started, [{ model: 'gpt-6-luna', turn: 1 }]);
+  t.mock.method(globalThis, 'fetch', async (_url, { headers }) => {
+    assert.deepEqual(started, [{ model: 'gpt-6-luna', turn: 1, clientRequestId: new Headers(headers).get('x-client-request-id') }]);
+    assert.match(started[0].clientRequestId, /^[0-9a-f-]{36}$/);
     return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
   });
   const agent = createAgents({ apiKey: 'test-key', model: 'gpt-6-luna' });
@@ -308,6 +311,11 @@ test('a failed connection is retried with preserved context and counted as an at
   assert.equal(run.modelCalls(), 2);
   assert.equal(run.events[0].evidence.kind, 'model-transport');
   assert.equal(run.events[0].evidence.recoveryScheduled, true);
+  const [first, second] = globalThis.fetch.mock.calls.map(call =>
+    new Headers(call.arguments[1].headers).get('x-client-request-id'));
+  assert.equal(run.events[0].evidence.clientRequestId, first);
+  assert.equal(run.events[1].evidence.clientRequestId, second);
+  assert.notEqual(first, second);
 });
 
 test('a body read failure and an invalid HTTP success envelope are distinct', async t => {
