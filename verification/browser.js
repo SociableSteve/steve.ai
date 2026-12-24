@@ -326,6 +326,13 @@ test('long run logs render a recent window and search or download the full histo
   const link = page.getByRole('link', { name: 'Download full run log' });
   const download = await page.request.get(new URL(await link.getAttribute('href'), page.url()).href);
   assert.deepEqual((await download.json()).events, events);
+  await page.getByLabel('Search log').fill('marker in unread tail');
+  await page.getByText('No matching events').waitFor();
+  events.push(...Array.from({ length: 150 }, (_, index) => ({ at: '2026-12-23T20:02:00Z',
+    role: 'Runtime', message: index === 149 ? 'Marker in unread tail' : `Appended turn ${index}` })));
+  await entries.getByText(/Marker in unread tail/).waitFor();
+  assert.ok(requests.includes('?after=205&limit=100'));
+  assert.equal(requests.filter(suffix => suffix === '').length, 2);
 });
 
 test('an open mission history retries a temporary read failure on background refresh', async t => {

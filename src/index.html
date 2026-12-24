@@ -445,6 +445,10 @@
       void loadDetails(id, view);
     }
   }
+  function hasCompleteHistory(view) {
+    return view.detailLoaded && !view.detail.after &&
+      view.detail.events.length >= (view.detail.total ?? view.detail.events.length);
+  }
   async function loadDetails(id, view, scope = 'latest') {
     if (view.detailPromise) {
       if (scope === 'latest') return view.detailPromise;
@@ -458,7 +462,7 @@
     const end = start + previous.length;
     const latest = scope === 'latest';
     if (latest ? view.detailLoaded && view.detailRevision === revision :
-        scope === 'older' ? !start : view.detailLoaded && !start) return;
+        scope === 'older' ? !start : hasCompleteHistory(view)) return;
     view.detailPromise = (async () => {
       try {
         const bounded = scope === 'older' || (latest && savedResourceTotals(view.mission));
@@ -508,7 +512,7 @@
         if (view.details.open && articles.get(id) === view) render(view.mission, true);
       } finally {
         view.detailPromise = null;
-        if (latest && !view.detailError && view.detail?.after && view.details.open &&
+        if (latest && !view.detailError && !hasCompleteHistory(view) && view.details.open &&
             articles.get(id) === view && (view.logQuery.value.trim() || view.logRole.value)) {
           void loadDetails(id, view, 'full');
         }
@@ -940,12 +944,12 @@
     }
     const count = view.matchedEvents.length;
     const searching = Boolean(text || role);
-    const olderAvailable = Boolean(view.detail?.after);
+    const needsFullSearch = searching && !hasCompleteHistory(view);
     const total = view.detail?.total ?? events.length;
     const matchingCount = searching ? count : total;
-    view.logMore.hidden = searching && olderAvailable || visible.length === matchingCount;
+    view.logMore.hidden = needsFullSearch || visible.length === matchingCount;
     const label = !view.detailLoaded && !events.length ? (view.detailError ? 'Log unavailable' : 'Loading log…') :
-      searching && olderAvailable ? (view.detailError ? 'The full history could not be searched' : 'Searching full history…') :
+      needsFullSearch ? (view.detailError ? 'The full history could not be searched' : 'Searching full history…') :
       !count && searching ? 'No matching events' :
       visible.length < matchingCount ? `Showing ${visible.length} of ${matchingCount} ${searching ? 'matching ' : ''}events` :
       searching ? `${count} of ${total} events` :
