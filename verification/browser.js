@@ -564,6 +564,60 @@ test('returning to missions refreshes the visible list while the first link read
   } finally { released.resolve(); }
 });
 
+test('a poll already in flight follows a linked mission archived after the link opens', async t => {
+  const mission = { id: 'moving', status: 'delivered', brief: { objective: 'Moving delivery' } };
+  const server = web({
+    listSummaries: archived => (mission.archived === true) === archived ? [mission] : [],
+    history: id => ({ id, events: [] })
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const firstSeen = Promise.withResolvers();
+  const pollSeen = Promise.withResolvers();
+  const releaseFirst = Promise.withResolvers();
+  const releasePoll = Promise.withResolvers();
+  let reads = 0;
+  const waitForRead = (read, message) => Promise.race([
+    read.promise, delay(3000, undefined, { ref: false }).then(() => assert.fail(message))
+  ]);
+  await page.route('**/api/missions', async route => {
+    if (++reads === 1) {
+      const response = await route.fetch();
+      firstSeen.resolve();
+      await releaseFirst.promise;
+      return route.fulfill({ response });
+    }
+    if (reads === 2) {
+      pollSeen.resolve();
+      await releasePoll.promise;
+    }
+    return route.continue();
+  });
+  try {
+    await page.goto(`http://127.0.0.1:${server.address().port}/#mission-moving`);
+    await waitForRead(firstSeen, 'The initial link read did not start');
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await waitForRead(pollSeen, 'The overlapping visible poll did not start');
+    releaseFirst.resolve();
+    const details = page.locator('#mission-moving > details[open]');
+    await details.waitFor({ timeout: 3000 });
+    mission.archived = true;
+    releasePoll.resolve();
+    await page.getByRole('button', { name: 'View active missions' }).waitFor({ timeout: 3000 });
+    await details.waitFor({ timeout: 3000 });
+    assert.equal(new URL(page.url()).hash, '#mission-moving');
+  } finally {
+    releaseFirst.resolve();
+    releasePoll.resolve();
+  }
+});
+
 test('an unavailable archive and failed recheck can use the active mission already found', async t => {
   const active = { id: 'active-delivery', status: 'delivered', brief: { objective: 'Active delivery' } };
   const archived = { id: 'older', archived: true, status: 'delivered', brief: { objective: 'Older delivery' } };
