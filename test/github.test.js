@@ -105,6 +105,20 @@ test('progress retains changes outside the first three pending names', async () 
   ]);
 });
 
+test('a factory can release the worker immediately while exact-candidate checks are pending', async () => {
+  let reads = 0;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'],
+    execute() {
+      reads++;
+      return JSON.stringify({ ...checked, statusCheckRollup: [{ name: 'test', status: 'IN_PROGRESS' }] });
+    }
+  });
+  await assert.rejects(remote.waitForChecks(1, branch, candidate, { deferPending: true }), error =>
+    error.failure.kind === 'github-ci-pending' && error.failure.pending[0] === 'test' && Date.parse(error.failure.until) > Date.now());
+  assert.equal(reads, 1);
+});
+
 test('issue reads are scoped to the configured repo and return bounded context', async () => {
   const issue = { number: 34, title: 'Verification', state: 'CLOSED',
     url: 'https://github.com/example/workspace/issues/34', body: 'a'.repeat(7999) + '🙂 tail' };

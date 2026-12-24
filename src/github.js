@@ -385,7 +385,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       return view(number, { signal });
     },
     async waitForChecks(number, branch, candidate, {
-      signal, onReviewWait, onCheckProgress, deferReview, targetAdvanced, assuranceKey, addressedReviewRevisions
+      signal, onReviewWait, onCheckProgress, deferReview, deferPending, targetAdvanced, assuranceKey, addressedReviewRevisions
     } = {}) {
       if (assuranceWorkflow && !assuranceKey) throw new Error('Missing the required assurance key');
       const requiredChecks = assuranceKey && !checks.includes(assuranceCheck) ? [...checks, assuranceCheck] : checks;
@@ -396,6 +396,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
         const pending = [...new Set([...missing, ...rollup.filter(check => !successful.has(check.state)).map(check => check.name)])].sort();
         onCheckProgress?.({ pendingCount: pending.length, pending });
+        return pending;
       }
       let reviewRequired;
       let reviewAddressed;
@@ -511,7 +512,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
             break;
           }
         }
-        reportCheckProgress();
+        const pending = reportCheckProgress();
         if (!missing.length && rollup.every(check => successful.has(check.state))) {
           if (reviewRecheck && Date.now() >= deadline) {
             throw failure('github-review-recheck-timeout', 'Timed out rechecking a changed GitHub review decision', { number });
@@ -522,6 +523,10 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           });
           if (!reportedReviewWait) onReviewWait?.();
           reportedReviewWait = true;
+        } else if (deferPending) {
+          throw failure('github-ci-pending', 'GitHub checks are still pending', {
+            pending, until: new Date(deadline).toISOString(), ...(reviewAddressed && { addressedReviewRevisions })
+          });
         }
         await delay(Math.min(pollMs, Math.max(0, deadline - Date.now())), undefined, { signal });
       } while (Date.now() < deadline);

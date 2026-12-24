@@ -10,10 +10,10 @@ import { createFactory } from '../src/factory.js';
 import { web } from '../src/server.js';
 import { run } from '../src/process.js';
 
-async function waitFor(factory, id, statuses) {
+async function waitFor(factory, id, statuses, matches = () => true) {
   for (let n = 0; n < 250; n++) {
     const mission = factory.list().find(item => item.id === id);
-    if (mission && statuses.includes(mission.status)) return mission;
+    if (mission && statuses.includes(mission.status) && matches(mission)) return mission;
     await delay(20);
   }
   assert.fail(JSON.stringify(factory.list()));
@@ -35,7 +35,7 @@ async function fixture(t, {
   recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [],
   qaFollowUpModel, maxModelCalls, maxRunMs, maxConcurrentMissions, slowBriefing = false, lostMergeResponse = false,
   loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
-  repositoryGuidance, requestedChanges, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false, checkProgressUpdates, needsTargetProtection = false
+  repositoryGuidance, requestedChanges, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false, checkProgressUpdates, needsTargetProtection = false, ciWaitMs = 3000
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
@@ -84,7 +84,9 @@ async function fixture(t, {
     return feedback;
   };
   let failingReviewChecks = requestedChanges === 'ci-only-first';
+  let checksReleased = false;
   let lostLookup = false;
+  let checkLookupUnavailable = false;
   let target = initial;
   const options = {
     data, repository, base: 'main', maxModelCalls, maxRunMs, maxConcurrentMissions, escalationModels, reviewPollMs: 50,
@@ -338,6 +340,7 @@ async function fixture(t, {
         return remote;
       },
       async lookup() {
+        if (checkLookupUnavailable) throw new Error('GitHub lookup temporarily unavailable');
         if (loseInitialMergeLookup && !lostLookup) {
           lostLookup = true;
           throw new Error('GitHub lookup temporarily unavailable');
@@ -367,7 +370,7 @@ async function fixture(t, {
         publishedCandidate = { branch, candidate };
         return { number: 1, url: 'https://github.com/owner/test/pull/1', branch };
       },
-      async waitForChecks(number, branch, candidate, { signal, deferReview, onCheckProgress, addressedReviewRevisions }) {
+      async waitForChecks(number, branch, candidate, { signal, deferReview, deferPending, onCheckProgress, addressedReviewRevisions }) {
         calls.push('CI');
         for (const pending of checkProgressUpdates ?? []) {
           onCheckProgress({ pendingCount: pending.length, pending });
@@ -383,6 +386,15 @@ async function fixture(t, {
         if (reviewDecision === 'CHANGES_REQUESTED') {
           if (addressedReviewRevisions) {
             if (activeFeedback().revisions.every(revision => addressedReviewRevisions.includes(revision))) {
+              if (pendingChecks === 'park' && !checksReleased) {
+                assert.equal(deferPending, true);
+                const pending = ['test'];
+                onCheckProgress({ pendingCount: pending.length, pending });
+                throw Object.assign(new Error('Repaired candidate still has pending checks'), { failure: {
+                  kind: 'github-ci-pending', pending, until: new Date(Date.now() + ciWaitMs).toISOString(),
+                  addressedReviewRevisions: activeFeedback().revisions
+                } });
+              }
               while (!repairedChecksReady) await delay(10, undefined, { signal });
               throw Object.assign(new Error('Review required'), { failure: { kind: 'github-review-required', number, reviewAddressed: true } });
             }
@@ -392,6 +404,14 @@ async function fixture(t, {
         if (reviewDecision === 'REVIEW_REQUIRED') {
           assert.equal(deferReview, true);
           throw Object.assign(new Error('Review required'), { failure: { kind: 'github-review-required', number } });
+        }
+        if (pendingChecks === 'park' && !checksReleased) {
+          assert.equal(deferPending, true);
+          const pending = ['test'];
+          onCheckProgress({ pendingCount: pending.length, pending });
+          throw Object.assign(new Error('GitHub check is pending'), { failure: {
+            kind: 'github-ci-pending', pending, until: new Date(Date.now() + ciWaitMs).toISOString()
+          } });
         }
         if (pendingChecks === true || (pendingChecks === 'first' && calls.filter(role => role === 'CI').length === 1)) await delay(10_000, undefined, { signal });
         const content = await git(remote, 'show', `${branch}:answer.txt`);
@@ -440,8 +460,9 @@ async function fixture(t, {
     factory = createFactory(options);
     return factory;
   }
-  async function restartAfterShutdown() {
+  async function restartAfterShutdown({ downtimeMs = 0 } = {}) {
     await factory.shutdown();
+    if (downtimeMs) await delay(downtimeMs);
     factory = createFactory(options);
     return factory;
   }
@@ -459,6 +480,8 @@ async function fixture(t, {
     passRepairedChecks() { repairedChecksReady = true; },
     denyNextRead() { denyNextTargetRead = true; },
     protectTarget() { targetProtected = true; },
+    passChecks() { checksReleased = true; },
+    setCheckLookupUnavailable(unavailable) { checkLookupUnavailable = unavailable; },
     resolveThread(resolved) { oneThreadResolved = resolved; },
     failReviewChecks() {
       failingReviewChecks = true;
@@ -858,6 +881,105 @@ test('a configured concurrency limit retains queued missions in order across a r
   await waitFor(restarted, third, ['cancelled']);
 });
 
+test('pending GitHub checks release the delivery slot and resume the same verified candidate after restart', async t => {
+  const f = await fixture(t, { pendingChecks: 'park', maxConcurrentMissions: 1 });
+  const waitingId = await submit(f.url);
+  const waiting = await waitFor(f.factory, waitingId, ['awaiting-checks']);
+  assert.equal(waiting.checkWait.candidate, waiting.candidate);
+  const [summary] = await (await fetch(`${f.url}/api/missions`)).json();
+  assert.deepEqual(summary.checkProgress, { pendingCount: 1, pending: ['test'] });
+  const other = await submit(f.url, 'What does this repo do?');
+  const answered = await waitFor(f.factory, other, ['answered', 'blocked']);
+  assert.equal(answered.status, 'answered');
+  const reopened = await f.restartAfterShutdown();
+  assert.equal(reopened.detail(waitingId).status, 'awaiting-checks');
+  f.passChecks();
+  const delivered = await waitFor(reopened, waitingId, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(delivered.candidate, waiting.candidate);
+  assert.equal(f.calls.filter(role => role === 'Engineering').length, 1);
+  assert.equal(f.calls.filter(role => role === 'QA').length, 1);
+});
+
+test('a check wait expires once and leaves its published head ready for manual resume', async t => {
+  const f = await fixture(t, { pendingChecks: 'park', ciWaitMs: 100 });
+  const id = await submit(f.url);
+  const blocked = await waitFor(f.factory, id, ['blocked']);
+  assert.equal(blocked.blocker.failure.kind, 'github-ci-timeout');
+  assert.deepEqual(blocked.blocker.failure.pending, ['test']);
+  assert.equal(f.calls.filter(role => role === 'Engineering').length, 1);
+  f.passChecks();
+  f.factory.resume(id);
+  const delivered = await waitFor(f.factory, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(delivered.candidate, blocked.candidate);
+  assert.equal(f.calls.filter(role => role === 'Engineering').length, 1);
+  assert.equal(f.calls.filter(role => role === 'QA').length, 1);
+});
+
+test('a parked check wait records an outage and expires with its last known checks', async t => {
+  const f = await fixture(t, { pendingChecks: 'park', ciWaitMs: 800 });
+  const id = await submit(f.url);
+  const waiting = await waitFor(f.factory, id, ['awaiting-checks']);
+  f.setCheckLookupUnavailable(true);
+  const blocked = await waitFor(f.factory, id, ['blocked']);
+  assert.ok(blocked.events.some(event => event.message === 'GitHub check status unavailable'));
+  assert.deepEqual(blocked.blocker.failure, {
+    kind: 'github-ci-timeout', pending: ['test'], candidate: waiting.candidate, number: waiting.pr.number
+  });
+  assert.equal(blocked.checkWait.budget, undefined);
+  assert.equal(blocked.checkWait.until, undefined);
+});
+
+test('successful checks discovered after an expired wait require an explicit resume', async t => {
+  const f = await fixture(t, { pendingChecks: 'park', ciWaitMs: 100 });
+  const id = await submit(f.url);
+  const waiting = await waitFor(f.factory, id, ['awaiting-checks']);
+  const restart = f.restartAfterShutdown({ downtimeMs: 150 });
+  f.passChecks();
+  const reopened = await restart;
+  const blocked = await waitFor(reopened, id, ['blocked']);
+  assert.equal(blocked.blocker.failure.kind, 'github-ci-timeout');
+  assert.equal(f.calls.includes('Merge'), false);
+  reopened.resume(id);
+  const delivered = await waitFor(reopened, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(delivered.candidate, waiting.candidate);
+});
+
+test('a resumed check wait consumes its saved budget before a reconciliation failure', async t => {
+  const f = await fixture(t, { pendingChecks: 'park' });
+  const id = await submit(f.url);
+  const waiting = await waitFor(f.factory, id, ['awaiting-checks']);
+  assert.ok(waiting.checkWait.budget.remainingMs > 0);
+  f.denyNextRead();
+  f.passChecks();
+  const blocked = await waitFor(f.factory, id, ['blocked']);
+  assert.equal(blocked.blocker.failure.kind, 'github-git-authentication');
+  assert.equal(blocked.checkWait.budget, undefined);
+  f.factory.resume(id);
+  const delivered = await waitFor(f.factory, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(delivered.candidate, waiting.candidate);
+});
+
+test('cancelling after a check lookup outage stops the parked mission before it can merge', async t => {
+  const f = await fixture(t, { pendingChecks: 'park' });
+  const id = await submit(f.url);
+  await waitFor(f.factory, id, ['awaiting-checks']);
+  f.setCheckLookupUnavailable(true);
+  const outage = await waitFor(f.factory, id, ['awaiting-checks'], mission => mission.checkWait.lookupUnavailable);
+  assert.equal(outage.currentActivity, 'GitHub check status unavailable');
+  f.setCheckLookupUnavailable(false);
+  const recovered = await waitFor(f.factory, id, ['awaiting-checks'], mission => !mission.checkWait.lookupUnavailable);
+  assert.equal(recovered.currentActivity, 'Waiting for GitHub checks');
+  f.factory.cancel(id);
+  f.passChecks();
+  await delay(150);
+  assert.equal(f.factory.detail(id).status, 'cancelled');
+  assert.equal(f.calls.includes('Merge'), false);
+});
+
 test('startup continues CI on the exact published candidate without repeating Engineering or QA', async t => {
   const { factory, calls, url, restartAfterShutdown } = await fixture(t, { pendingChecks: 'first' });
   const id = await submit(url);
@@ -1078,6 +1200,24 @@ test('a reopened review thread wakes a mission parked on previously addressed fe
   assert.ok(blocked.events.some(event => event.message === 'Rechecking GitHub status after waiting for review'));
   assert.equal(blocked.blocker.failure.kind, 'github-review-remediation-no-progress');
   assert.ok(!calls.includes('Merge'));
+});
+
+test('parked CI retains a narrower addressed review set before moving on to approval', async t => {
+  const f = await fixture(t, { requestedChanges: 'fix', pendingChecks: 'park' });
+  const id = await submit(f.url);
+  const parked = await waitFor(f.factory, id, ['awaiting-checks']);
+  assert.deepEqual(parked.addressedReview.revisions, ['review:', 'comment:']);
+  f.resolveThread(true);
+  const narrowed = await waitFor(f.factory, id, ['awaiting-checks'], mission => mission.addressedReview?.revisions.length === 1);
+  assert.deepEqual(narrowed.addressedReview.revisions, ['review:']);
+  f.passRepairedChecks();
+  f.passChecks();
+  const awaiting = await waitFor(f.factory, id, ['awaiting-review', 'blocked']);
+  assert.equal(awaiting.status, 'awaiting-review', JSON.stringify(awaiting.blocker));
+  assert.equal(awaiting.candidate, parked.candidate);
+  assert.equal(f.calls.includes('Merge'), false);
+  f.approveReview();
+  assert.equal((await waitFor(f.factory, id, ['delivered', 'blocked'])).status, 'delivered');
 });
 
 test('explicit CI-only recovery can preserve a fix even when review evidence prevents publication', async t => {

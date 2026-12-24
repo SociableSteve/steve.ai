@@ -94,7 +94,7 @@ An API policy or unclassified rejection always requires review and is never a re
   const stopping = Object.assign(new Error('The factory stopped before this mission finished.'), { code: 'FACTORY_STOPPING' });
   let closing = false;
   const { list, read, save } = store;
-  const idleStatuses = new Set(['clarification', 'awaiting-review', 'blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled']);
+  const idleStatuses = new Set(['clarification', 'awaiting-review', 'awaiting-checks', 'blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled']);
   const terminalStatuses = new Set(['blocked', 'delivered', 'satisfied', 'answered', 'interrupted', 'cancelled']);
   const listVisible = (archived = false) => list().filter(mission => archived ? mission.archived === true : mission.archived !== true);
   // Explicit projection keeps future mission fields from accidentally exposing execution payloads.
@@ -116,7 +116,7 @@ An API policy or unclassified rejection always requires review and is never a re
     };
     projected.deploymentState = mission.deployment?.state;
     projected.targetCheckBlocked = mission.targetCheckBlocked;
-    if (mission.status === 'ci' && mission.checkProgress?.candidate === mission.candidate) {
+    if (['ci', 'awaiting-checks'].includes(mission.status) && mission.checkProgress?.candidate === mission.candidate) {
       projected.checkProgress = mission.checkProgress;
     }
     projected.merged = Boolean(mission.mergeCommit);
@@ -174,9 +174,17 @@ An API policy or unclassified rejection always requires review and is never a re
     if (recoverOnStartup && !mission.recoveredOnStartup && sameTarget) interrupted.push(mission);
   }
 
+  function recordCheckProgress(mission, progress) {
+    const checkProgress = { ...progress, candidate: mission.candidate };
+    if (mission.checkProgress && digest(mission.checkProgress) === digest(checkProgress)) return;
+    mission.checkProgress = checkProgress;
+    record(mission, 'Runtime', 'GitHub check progress changed', checkProgress);
+  }
+
   async function execute(mission, controller, runState) {
     const resumed = mission.resumeRequested === true;
-    const parkedReview = mission.reviewWait;
+    const parkedChecks = mission.checkWait;
+    const parkedReview = mission.reviewWait ?? parkedChecks;
     const savedReviewIdentity = mission.recovery?.reviewIdentity;
     const recheckSavedReview = Boolean(savedReviewIdentity && !runState?.currentReview);
     const autonomousRecovery = Boolean(mission.recovery) && !recheckSavedReview;
@@ -187,8 +195,9 @@ An API policy or unclassified rejection always requires review and is never a re
     const productDecisions = recordedProductDecisions(mission);
     delete mission.resumeRequested;
     if (resumed) delete mission.blocker;
-    const previousBudget = mission.providerRetryBudget;
+    const previousBudget = mission.providerRetryBudget ?? parkedChecks?.budget;
     delete mission.providerRetryBudget;
+    if (parkedChecks) delete parkedChecks.budget;
     const runMs = Math.min(maxRunMs, previousBudget?.remainingMs ?? maxRunMs);
     const deadline = runState?.deadline ?? performance.now() + runMs;
     const deadlineTimer = runState ? null :
@@ -1117,9 +1126,11 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         if (reusePublishedCandidate) {
           delete mission.recovery;
           delete mission.reviewWait;
+          delete mission.checkWait;
           phase(mission, 'ci', 'Runtime', 'Rechecking GitHub CI for the verified PR', { url: mission.pr.url });
         } else {
           delete mission.reviewWait;
+          delete mission.checkWait;
           releasePublication = await acquirePublication(signal);
           if (!await requireCurrentBase() && !await reconcileCandidateForPublication()) {
             return await continueWithAssurance('Verify the reconciled candidate. Engineering must resolve any unfinished integration first.');
@@ -1206,15 +1217,10 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         let checks;
         try {
           checks = await remote.waitForChecks(mission.pr.number, mission.branch, mission.candidate, {
-            signal, assuranceKey, deferReview: Boolean(remote.lookup),
+            signal, assuranceKey, deferReview: Boolean(remote.lookup), deferPending: Boolean(remote.lookup),
             addressedReviewRevisions: mission.addressedReview?.candidate === mission.candidate
               ? mission.addressedReview.revisions : undefined,
-            onCheckProgress(progress) {
-              const checkProgress = { ...progress, candidate: mission.candidate };
-              if (mission.checkProgress && digest(mission.checkProgress) === digest(checkProgress)) return;
-              mission.checkProgress = checkProgress;
-              record(mission, 'Runtime', 'GitHub check progress changed', checkProgress);
-            },
+            onCheckProgress: progress => recordCheckProgress(mission, progress),
             targetAdvanced: () => mission.targetAdvance?.state === 'pending',
             onReviewWait: () => record(mission, 'Runtime', 'Waiting for a required GitHub review', { url: mission.pr.url })
           });
@@ -1223,11 +1229,21 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             mission.pendingReview ??= { candidate: mission.candidate, number: mission.pr.number };
             return await continueWithAssurance(error.message);
           }
+          if (error.failure?.kind === 'github-ci-pending' && remote.lookup) {
+            const remainingMs = Math.floor(deadline - performance.now());
+            if (remainingMs <= 0) throw error;
+            retainAddressedReview(mission, mission.candidate, error.failure.addressedReviewRevisions);
+            const until = parkedChecks?.candidate === mission.candidate
+              ? parkedChecks.until ?? error.failure.until : error.failure.until;
+            mission.checkWait = { candidate: mission.candidate, number: mission.pr.number, assuranceKey, until,
+              budget: { remainingMs, modelCalls: resources.modelCalls, failedAssessments: [...resources.failedAssessments] } };
+            phase(mission, 'awaiting-checks', 'Runtime', 'Waiting for GitHub checks', { url: mission.pr.url, until });
+            scheduleReviewPoll();
+            return;
+          }
           if (error.failure?.kind === 'github-review-required' && remote.lookup) {
             const addressed = error.failure.reviewAddressed === true;
-            if (addressed && error.failure.addressedReviewRevisions && mission.addressedReview?.candidate === mission.candidate) {
-              mission.addressedReview.revisions = error.failure.addressedReviewRevisions;
-            }
+            if (addressed) retainAddressedReview(mission, mission.candidate, error.failure.addressedReviewRevisions);
             mission.reviewWait = { candidate: mission.candidate, number: mission.pr.number, assuranceKey, addressed };
             phase(mission, 'awaiting-review', 'Runtime', addressed ? 'Waiting for review of the repaired candidate' :
               'Waiting for a required GitHub review', { url: mission.pr.url });
@@ -1407,20 +1423,42 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
   let reviewTask;
   let reviewObserver;
   function pendingReviews() {
-    return store.pendingReviews().filter(mission => mission.reviewWait &&
+    return store.pendingGitHubWaits().filter(mission => (mission.reviewWait ?? mission.checkWait) &&
       mission.target?.repository === repository && mission.target?.base === base);
   }
   function waitingMission(snapshot) {
     const mission = read(snapshot.id);
-    if (mission?.status === 'awaiting-review' && mission.reviewWait?.candidate === snapshot.reviewWait.candidate &&
-        mission.reviewWait.number === snapshot.reviewWait.number) return mission;
+    const wait = mission?.reviewWait ?? mission?.checkWait;
+    const expected = snapshot.reviewWait ?? snapshot.checkWait;
+    if (mission?.status === snapshot.status && wait?.candidate === expected.candidate && wait.number === expected.number) return mission;
   }
+  function expireCheckWait(mission, pending = mission.checkProgress?.pending ?? []) {
+    const wait = mission.checkWait;
+    if (!wait?.until || Date.parse(wait.until) > Date.now()) return false;
+    delete wait.until;
+    delete wait.budget;
+    delete wait.lookupUnavailable;
+    const reason = 'GitHub checks did not finish within the configured wait.';
+    mission.blocker = { during: 'ci', reason, failure: {
+      kind: 'github-ci-timeout', pending, candidate: wait.candidate, number: wait.number
+    } };
+    phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
+    return true;
+  }
+  function retainAddressedReview(mission, candidate, revisions) {
+    if (!revisions || mission.addressedReview?.candidate !== candidate ||
+        digest(mission.addressedReview.revisions) === digest(revisions)) return;
+    mission.addressedReview.revisions = revisions;
+    record(mission, 'Runtime', 'Confirmed the smaller active GitHub review set', { candidate });
+  }
+
   function flagReviewLookup(snapshot, reason) {
     const mission = waitingMission(snapshot);
-    if (mission && !mission.reviewWait.lookupUnavailable) {
-      mission.reviewWait.lookupUnavailable = true;
-      record(mission, 'Runtime', 'GitHub review status unavailable', { reason });
-    }
+    if (!mission || expireCheckWait(mission)) return;
+    const wait = mission.reviewWait ?? mission.checkWait;
+    if (wait.lookupUnavailable) return;
+    wait.lookupUnavailable = true;
+    record(mission, 'Runtime', mission.checkWait ? 'GitHub check status unavailable' : 'GitHub review status unavailable', { reason });
   }
   async function reconcileReviews(signal) {
     const snapshots = pendingReviews();
@@ -1428,42 +1466,94 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       const results = await Promise.allSettled(snapshots.slice(index, index + 3).map(snapshot => reconcileReview(snapshot, signal)));
       for (const result of results) {
         if (!signal.aborted && result.status === 'rejected') {
-          console.error(`Could not reconcile a GitHub review: ${result.reason.message}`);
+          console.error(`Could not reconcile a GitHub wait: ${result.reason.message}`);
         }
       }
     }
   }
+  function wakeGitHubWait(mission, pull) {
+    if (pull.state === 'MERGED') mission.mergePending = true;
+    mission.resumeRequested = true;
+    delete mission.recoveredOnStartup;
+    phase(mission, 'queued', 'Runtime', mission.checkWait ? 'Rechecking GitHub status after waiting for checks' :
+      'Rechecking GitHub status after waiting for review', { url: mission.pr.url, decision: pull.reviewDecision });
+    start(mission);
+  }
   async function reconcileReview(snapshot, signal) {
+    const snapshotWait = snapshot.reviewWait ?? snapshot.checkWait;
     let pull;
-    const lookupSignal = AbortSignal.any([signal, AbortSignal.timeout(4000)]);
-    try { pull = await remote.lookup(snapshot.reviewWait.number, { signal: lookupSignal }); }
-    catch (error) {
-      if (signal.aborted) return;
-      flagReviewLookup(snapshot, error.message);
+    try {
+      pull = await remote.lookup(snapshotWait.number, { signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) });
+    } catch (error) {
+      if (!signal.aborted) flagReviewLookup(snapshot, error.message);
       return;
     }
     if (signal.aborted) return;
     let mission = waitingMission(snapshot);
     if (!mission) return;
-    const matches = pull.headRefOid === mission.reviewWait.candidate && pull.headRefName === mission.branch &&
+    const wait = mission.reviewWait ?? mission.checkWait;
+    const matches = pull.headRefOid === wait.candidate && pull.headRefName === mission.branch &&
       pull.baseRefName === base && !pull.isCrossRepository;
     if (!matches || !['OPEN', 'MERGED'].includes(pull.state)) {
       delete mission.reviewWait;
-      const reason = 'The pull request changed or closed while waiting for review';
+      delete mission.checkWait;
+      const reason = 'The pull request changed or closed while waiting for GitHub';
       mission.blocker = { during: 'ci', reason, failure: { kind: 'github-pr-changed', url: mission.pr.url } };
       phase(mission, 'blocked', 'Runtime', reason, mission.blocker);
       return;
     }
-    const failed = remote.hasFailedChecks?.(pull, { assuranceKey: mission.reviewWait.assuranceKey });
-    let stillWaiting = pull.reviewDecision === 'REVIEW_REQUIRED';
-    if (!failed && pull.state === 'OPEN' && pull.reviewDecision === 'CHANGES_REQUESTED' && mission.reviewWait.addressed) {
-      let feedback;
+    if (pull.state === 'MERGED') {
+      wakeGitHubWait(mission, pull);
+      return;
+    }
+    if (mission.checkWait) {
+      if (expireCheckWait(mission)) return;
+      const addressedReviewRevisions = mission.addressedReview?.candidate === wait.candidate
+        ? mission.addressedReview.revisions : undefined;
+      if (pull.reviewDecision === 'CHANGES_REQUESTED' && !addressedReviewRevisions) {
+        wakeGitHubWait(mission, pull);
+        return;
+      }
       try {
-        feedback = await remote.refreshReviewFeedback(snapshot.reviewWait.number,
-          mission.branch, pull.headRefOid, { signal, timeoutMs: 20_000, metadataOnly: true });
+        await remote.waitForChecks(wait.number, mission.branch, wait.candidate, {
+          signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]), assuranceKey: wait.assuranceKey,
+          deferReview: true, deferPending: true, addressedReviewRevisions,
+          onCheckProgress(progress) {
+            const current = waitingMission(snapshot);
+            if (current) recordCheckProgress(current, progress);
+          }
+        });
       } catch (error) {
         if (signal.aborted) return;
-        flagReviewLookup(snapshot, error.message);
+        const current = waitingMission(snapshot);
+        if (!current) return;
+        const failure = error.failure;
+        retainAddressedReview(current, wait.candidate, failure?.addressedReviewRevisions);
+        if (failure?.kind === 'github-ci-pending') {
+          if (!expireCheckWait(current, failure.pending) && current.checkWait.lookupUnavailable) {
+            delete current.checkWait.lookupUnavailable;
+            record(current, 'Runtime', 'Waiting for GitHub checks', { url: current.pr.url, until: current.checkWait.until });
+          }
+          return;
+        }
+        if (!['github-ci-failed', 'github-review-required', 'github-review-changes'].includes(failure?.kind)) {
+          flagReviewLookup(snapshot, error.message);
+          return;
+        }
+      }
+      const current = waitingMission(snapshot);
+      if (current && !expireCheckWait(current)) wakeGitHubWait(current, pull);
+      return;
+    }
+    const failed = remote.hasFailedChecks?.(pull, { assuranceKey: wait.assuranceKey });
+    let stillWaiting = pull.reviewDecision === 'REVIEW_REQUIRED';
+    if (!failed && pull.reviewDecision === 'CHANGES_REQUESTED' && wait.addressed) {
+      let feedback;
+      try {
+        feedback = await remote.refreshReviewFeedback(wait.number, mission.branch, pull.headRefOid,
+          { signal, timeoutMs: 20_000, metadataOnly: true });
+      } catch (error) {
+        if (!signal.aborted) flagReviewLookup(snapshot, error.message);
         return;
       }
       if (signal.aborted) return;
@@ -1479,19 +1569,10 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         return;
       }
       stillWaiting = matchesReviewRevisions(known, feedback);
-      if (stillWaiting && digest(known) !== digest(feedback.revisions)) {
-        mission.addressedReview.revisions = feedback.revisions;
-        record(mission, 'Runtime', 'Confirmed the smaller active GitHub review set', { candidate: pull.headRefOid });
-      }
+      if (stillWaiting) retainAddressedReview(mission, pull.headRefOid, feedback.revisions);
     }
-    if (pull.state === 'MERGED' || failed || !stillWaiting) {
-      if (pull.state === 'MERGED') mission.mergePending = true;
-      mission.resumeRequested = true;
-      delete mission.recoveredOnStartup;
-      phase(mission, 'queued', 'Runtime', 'Rechecking GitHub status after waiting for review', {
-        url: mission.pr.url, decision: pull.reviewDecision
-      });
-      start(mission);
+    if (failed || !stillWaiting) {
+      wakeGitHubWait(mission, pull);
     } else if (mission.reviewWait.lookupUnavailable) {
       delete mission.reviewWait.lookupUnavailable;
       record(mission, 'Runtime', 'Waiting for a required GitHub review', { url: mission.pr.url });
@@ -1710,7 +1791,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     const waiting = waitingMissions.get(id);
     const running = activeMissions.get(id);
     const mission = waiting ?? running ?? read(id);
-    const parked = mission?.status === 'awaiting-review';
+    const parked = ['awaiting-review', 'awaiting-checks'].includes(mission?.status);
     if (!mission || (!parked && ((!waiting && !running) || idleStatuses.has(mission.status)))) {
       throw new Error('Only queued or active missions can be cancelled');
     }
@@ -1719,6 +1800,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
       waitingMissions.delete(id);
       delete mission.queueOrder;
       delete mission.reviewWait;
+      delete mission.checkWait;
       delete mission.providerRetryAt;
       delete mission.providerRetryBudget;
       phase(mission, 'cancelled', 'Runtime', 'Mission cancelled by request');
