@@ -390,6 +390,8 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
         return agent('Product Owner', prompt, { ...input, inspection: inspection && evidence, repositoryGuidance }, {
           directory, readOnly: true, signal, providerRetryMode: directory ? 'inspection' : 'durable',
           async waitForInspectionRetry(wait) {
+            const cooldown = conversation.inlineProviderCooldown?.state;
+            if (cooldown?.status === 'failed') throw new Error(cooldown.error.message);
             const remaining = deadline - performance.now();
             const timeout = () => controller.abort(new Error('The Product Owner response reached the time limit.'));
             clearTimeout(timer);
@@ -953,6 +955,13 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       const conversation = unsaved.get(id) ?? store.readConversation(id);
       if (!conversation || !matchesTarget(conversation)) throw new Error('This conversation has no active reply to stop');
       const cooling = conversation.status === providerWait;
+      if (cooling && uncertainReplies.has(id)) {
+        store.saveConversation({ ...conversation, cancelRequested: true });
+        clearTimeout(cooldowns.get(id));
+        cooldowns.delete(id);
+        resolveReplyCommit(id, true);
+        return id;
+      }
       if (!cooling && !conversation.safeReplyRecovery) {
         const outcome = uncertainReplies.get(id);
         if (!outcome?.safeReplyRecovery || outcome.event.replyAttemptId !== conversation.activeReplyAttemptId) {

@@ -2240,6 +2240,38 @@ test('an inline inspection wait does not consume the reply active-time budget', 
   assert.equal(reply.providerRetryAt, undefined);
 });
 
+test('an inline inspection fails immediately when the provider wait has exhausted the call budget', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-inline-call-budget-'));
+  const store = missionStore(data);
+  const owner = conversations({
+    repository: 'example/workspace', base: 'main', maxRunMs: 1000, maxModelCalls: 2,
+    store, listMissions: () => [], canResumeMission: () => false,
+    inspect(_signal, _mission, read) { return read('/fixture', { commit: 'repository-head' }); },
+    async agent(_role, _instructions, _input, { beforeModel, directory, requestStarted, record, waitForInspectionRetry }) {
+      beforeModel();
+      requestStarted({ model: 'fixture' });
+      if (!directory) {
+        record('Model response', { model: 'fixture' });
+        return { action: 'inspect' };
+      }
+      record('Model request rejected', { ...replyRateLimit(29_000).failure, retryInMs: 29_000 });
+      await waitForInspectionRetry(29_000);
+      assert.fail('The exhausted reply must not retry');
+    }
+  });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  const { id } = owner.create();
+  owner.submit(id, 'Check the report.');
+  await new Promise(resolve => setImmediate(resolve));
+  const reply = owner.get(id);
+  assert.equal(reply.status, 'failed');
+  assert.match(reply.error.message, /exhausted the reply retry budget/);
+});
+
 test('startup honors the saved deadline of a short inspection retry', async t => {
   const data = await mkdtemp(join(tmpdir(), 'steve-conversation-inline-cooldown-'));
   const store = missionStore(data);
@@ -2440,7 +2472,10 @@ test('conversation exports show a journaled cooldown while reconciliation waits 
     at: failure.receivedAt, message: 'Product Owner reply waiting for the provider rate limit', evidence: { retryAt, failure } };
   store.saveConversation({ id, status: 'waiting-provider', providerRetryAt: retryAt, providerRetryBudget: budget,
     messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }] });
-  store.saveUnresolvedReply(id, { status: 'waiting-provider', providerRetryAt: retryAt, providerRetryBudget: budget, event });
+  const rejection = { eventId: 'rejected-request', replyAttemptId: attempt, sourceMessageId: 'source', role: 'Product Owner',
+    at: failure.receivedAt, message: 'Model request rejected', evidence: failure };
+  store.saveUnresolvedReply(id, { status: 'waiting-provider', providerRetryAt: retryAt, providerRetryBudget: budget,
+    event, deferredTurnEvents: [rejection] });
   let failRead = true;
   const owner = conversations({
     repository: 'example/workspace', base: 'main', recoverOnStartup: true, listMissions: () => [],
@@ -2462,7 +2497,14 @@ test('conversation exports show a journaled cooldown while reconciliation waits 
   assert.equal(log.thread.status, 'waiting-provider');
   assert.equal(log.thread.providerRetryAt, retryAt);
   assert.equal(log.thread.error, undefined);
-  assert.deepEqual([...log.events], [event]);
+  assert.deepEqual([...log.events], [rejection, event]);
+  owner.cancel(id);
+  assert.equal(owner.get(id).status, 'interrupted');
+  const events = [...owner.log(id).events];
+  assert.deepEqual(events.slice(0, 2), [rejection, event]);
+  assert.equal(events[2].message, 'Product Owner reply interrupted');
+  assert.equal(events[2].replyAttemptId, attempt);
+  assert.deepEqual(store.unresolvedReplies(), []);
 });
 
 test('a rate-limited Product Owner reply resumes across restart without duplicating the message', async t => {
