@@ -217,6 +217,29 @@ test('a factory with a durable review monitor can release CI immediately while a
   assert.equal(reads, 1);
 });
 
+test('an unavailable status read defers CI without turning a transport error into a failed check', async () => {
+  for (const [message, expectedReads] of [
+    ['HTTP 502: Bad Gateway', 3],
+    ['HTTP 429: Too Many Requests', 1],
+    ['You have exceeded a secondary rate limit (HTTP 403)', 1],
+    ['Resource not accessible by integration (HTTP 403)', 1]
+  ]) {
+    let reads = 0;
+    const remote = github({
+      repository: 'example/workspace', base: 'main', checks: ['test'], pollMs: 1, waitMs: 500,
+      async execute() { reads++; throw new Error(message); }
+    });
+    await assert.rejects(remote.waitForChecks(1, branch, candidate, { deferPending: true }), error => {
+      if (message.startsWith('Resource not accessible')) return error.failure === undefined && error.message === message;
+      assert.equal(error.failure.kind, 'github-ci-unavailable');
+      assert.equal(error.failure.reason, message);
+      assert.ok(Date.parse(error.failure.until) > Date.now());
+      return true;
+    });
+    assert.equal(reads, expectedReads);
+  }
+});
+
 test('failed checks report the exact check that requires investigation', async () => {
   const broken = { name: 'browser', conclusion: 'FAILURE', detailsUrl: 'https://github.com/example/workspace/actions/runs/1' };
   const remote = github({

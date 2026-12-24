@@ -304,12 +304,18 @@ async function fixture(t, {
           assert.equal(deferReview, true);
           throw Object.assign(new Error('Review required'), { failure: { kind: 'github-review-required', number } });
         }
-        if (pendingChecks === 'park' && !checksReleased) {
+        if (['park', 'park-unavailable'].includes(pendingChecks) && !checksReleased) {
           assert.equal(deferPending, true);
+          const until = new Date(Date.now() + ciWaitMs).toISOString();
+          if (pendingChecks === 'park-unavailable') {
+            throw Object.assign(new Error('GitHub check status unavailable'), { failure: {
+              kind: 'github-ci-unavailable', reason: 'HTTP 502: Gateway unavailable', until
+            } });
+          }
           const pending = ['test'];
           onCheckProgress({ pendingCount: pending.length, pending });
           throw Object.assign(new Error('GitHub check is pending'), { failure: {
-            kind: 'github-ci-pending', pending, until: new Date(Date.now() + ciWaitMs).toISOString()
+            kind: 'github-ci-pending', pending, until
           } });
         }
         if (pendingChecks === true || (pendingChecks === 'first' && calls.filter(role => role === 'CI').length === 1)) await delay(10_000, undefined, { signal });
@@ -788,6 +794,26 @@ test('pending GitHub checks release the delivery slot and resume the same verifi
   assert.equal(reopened.detail(waitingId).status, 'awaiting-checks');
   f.passChecks();
   const delivered = await waitFor(reopened, waitingId, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(delivered.candidate, waiting.candidate);
+  assert.equal(f.calls.filter(role => role === 'Engineering').length, 1);
+  assert.equal(f.calls.filter(role => role === 'QA').length, 1);
+});
+
+test('an outage on the first status read releases the slot and resumes the verified head after restart', async t => {
+  const f = await fixture(t, { pendingChecks: 'park-unavailable', maxConcurrentMissions: 1 });
+  const id = await submit(f.url);
+  const waiting = await waitFor(f.factory, id, ['awaiting-checks', 'blocked']);
+  assert.equal(waiting.status, 'awaiting-checks');
+  assert.equal(waiting.checkWait.candidate, waiting.candidate);
+  assert.equal(waiting.currentActivity, 'GitHub check status unavailable');
+  assert.equal(waiting.events.at(-1).evidence.reason, 'HTTP 502: Gateway unavailable');
+  const other = await submit(f.url, 'What does this repo do?');
+  await waitFor(f.factory, other, ['answered']);
+  const reopened = await f.restartAfterShutdown();
+  assert.equal(reopened.detail(id).checkWait.until, waiting.checkWait.until);
+  f.passChecks();
+  const delivered = await waitFor(reopened, id, ['delivered', 'blocked']);
   assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
   assert.equal(delivered.candidate, waiting.candidate);
   assert.equal(f.calls.filter(role => role === 'Engineering').length, 1);

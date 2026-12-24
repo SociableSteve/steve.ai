@@ -918,14 +918,18 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           });
         } catch (error) {
           if (error.failure?.kind === 'stale-base-during-ci') return await recoverTarget(error.message);
-          if (error.failure?.kind === 'github-ci-pending' && remote.lookup) {
+          if (['github-ci-pending', 'github-ci-unavailable'].includes(error.failure?.kind) && remote.lookup) {
             const remainingMs = Math.floor(deadline - performance.now());
             if (remainingMs <= 0) throw error;
             const until = parkedChecks?.candidate === mission.candidate
               ? parkedChecks.until ?? error.failure.until : error.failure.until;
+            const unavailable = error.failure.kind === 'github-ci-unavailable';
             mission.checkWait = { candidate: mission.candidate, number: mission.pr.number, assuranceKey, until,
+              ...(unavailable && { lookupUnavailable: true }),
               budget: { remainingMs, modelCalls: resources.modelCalls, failedAssessments: [...resources.failedAssessments] } };
-            phase(mission, 'awaiting-checks', 'Runtime', 'Waiting for GitHub checks', { url: mission.pr.url, until });
+            phase(mission, 'awaiting-checks', 'Runtime', unavailable ? 'GitHub check status unavailable' : 'Waiting for GitHub checks', {
+              url: mission.pr.url, until, ...(unavailable && { reason: error.failure.reason })
+            });
             scheduleReviewPoll();
             return;
           }
