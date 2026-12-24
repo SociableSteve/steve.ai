@@ -667,7 +667,10 @@
       view.failedChecks.setAttribute('aria-label', 'Failed GitHub checks');
       view.events.className = 'execution-history';
       articles.set(mission.id, view);
-      details.addEventListener('toggle', () => { if (details.open) loadDetails(mission.id, view); });
+      details.addEventListener('toggle', () => {
+        if (details.open) loadDetails(mission.id, view);
+        else if (linkedMission?.id === mission.id && linkedMission.provisional) linkedMission.dismissed = true;
+      });
     }
     view.mission = mission;
     view.summaryKey = summaryKey;
@@ -1029,6 +1032,9 @@
       if (lookup.firstPending) return lookup.first;
       return readMissionList(archived).then(result => {
         if (!lookup.isCurrentView() || showingArchived !== archived) return;
+        if (linkedMission === link && link.provisional && articles.has(link.id) && !articles.get(link.id).details.open) {
+          link.dismissed = true;
+        }
         if (result) renderMissionList(result, archived);
         if (linkedMission === link && result && articles.has(link.id)) {
           if (archived) finishMissionLink(link);
@@ -1092,9 +1098,9 @@
     const view = articles.get(link.id);
     if (view) {
       setRefreshStatus(missionLinkStatus, '');
-      if (!link.provisional || showingArchived || view.details.open) {
+      if (!link.dismissed && (!link.provisional || showingArchived || view.details.open)) {
         openedMissionLink = link;
-        showMissionLinkCard(view);
+        if (!link.provisional || showingArchived) showMissionLinkCard(view);
       }
     } else setRefreshStatus(missionLinkStatus, 'This mission could not be found.');
   }
@@ -1139,7 +1145,7 @@
             if (!incomplete) renderMissionList(confirmedActive, false);
           }
         } else {
-          if (link.provisional && articles.has(link.id) && !articles.get(link.id).details.open) {
+          if (link.dismissed || link.provisional && articles.has(link.id) && !articles.get(link.id).details.open) {
             linkedMission = undefined;
             setRefreshStatus(missionLinkStatus, '');
             updateMissionRefreshStatus();
