@@ -368,9 +368,16 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       do {
         if (targetAdvanced?.()) throw failure('stale-base-during-ci', 'The target advanced during CI. Integrate and verify again.');
         const reviewRecheck = reviewDrifts > 0 || reviewWasAddressed;
-        const current = reviewRecheck
-          ? await withReviewBudget(number, deadline, signal, reviewSignal => view(number, { signal: reviewSignal }))
-          : await view(number, { signal });
+        let current;
+        try {
+          current = reviewRecheck
+            ? await withReviewBudget(number, deadline, signal, reviewSignal => view(number, { signal: reviewSignal }))
+            : await view(number, { signal });
+        } catch (error) {
+          if (!recheckingReview && reviewWasAddressed && error.failure?.kind === 'github-review-recheck-timeout' &&
+              (missing.length || rollup.some(check => !successful.has(check.state)))) break;
+          throw error;
+        }
         recheckingReview = false;
         if (!matchesCandidate(current, branch, candidate)) {
           throw new Error('PR no longer targets the approved candidate and base');
@@ -386,26 +393,26 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         if (current.reviewDecision === 'CHANGES_REQUESTED') {
           try {
             feedback = await withReviewBudget(number, deadline, signal, async reviewSignal => {
-              let feedback;
-              let hasExcerpts = false;
-              if (addressedReviewRevisions && !failed.length) {
-                const metadata = await reviewFeedback(number, branch, candidate, reviewSignal, true);
-                if (metadata.changed) return metadata;
-                if (matchesReviewRevisions(addressedReviewRevisions, metadata)) feedback = metadata;
+              async function refreshChecks() {
+                const latest = await view(number, { signal: reviewSignal });
+                if (!matchesCandidate(latest, branch, candidate)) return false;
+                rollup = describeChecks(latest.statusCheckRollup).filter(check => !assuranceKey || check.name !== assuranceCheck);
+                missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
+                failed = failedChecks(rollup);
+                return latest.reviewDecision === 'CHANGES_REQUESTED';
               }
-              if (!feedback) {
+              const metadata = addressedReviewRevisions && !failed.length
+                ? await reviewFeedback(number, branch, candidate, reviewSignal, true) : undefined;
+              const addressed = metadata && matchesReviewRevisions(addressedReviewRevisions, metadata);
+              let feedback = addressed || metadata?.changed ? metadata :
+                await reviewFeedback(number, branch, candidate, reviewSignal);
+              let reviewStillActive = await refreshChecks();
+              if (reviewStillActive && addressed && failed.length) {
                 feedback = await reviewFeedback(number, branch, candidate, reviewSignal);
-                hasExcerpts = true;
+                reviewStillActive = await refreshChecks();
               }
-              if (feedback.changed) return feedback;
-              const refreshed = await view(number, { signal: reviewSignal });
-              if (!matchesCandidate(refreshed, branch, candidate) || refreshed.reviewDecision !== 'CHANGES_REQUESTED') {
-                return { changed: true };
-              }
-              rollup = describeChecks(refreshed.statusCheckRollup).filter(check => !assuranceKey || check.name !== assuranceCheck);
-              missing = requiredChecks.filter(name => !rollup.some(check => check.name === name && check.state === 'SUCCESS'));
-              failed = failedChecks(rollup);
-              if (failed.length && !hasExcerpts) return reviewFeedback(number, branch, candidate, reviewSignal);
+              if (!reviewStillActive) return { changed: true };
+              if (feedback.changed && failed.length) return { feedbackUnavailable: true };
               return feedback;
             });
           } catch (error) {

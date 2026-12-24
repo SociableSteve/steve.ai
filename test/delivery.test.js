@@ -63,7 +63,7 @@ async function fixture(t, {
   let reviewDecision = requestedChanges ? 'CHANGES_REQUESTED' : requiredReview ? 'REVIEW_REQUIRED' : undefined;
   let oneThreadResolved = false;
   let newThreadAdded = false;
-  let reviewReadUnavailable = false;
+  let reviewReadUnavailable = requestedChanges === 'ci-only-first';
   let repairedChecksReady = false;
   const feedback = {
     reviews: [{ reviewer: 'reviewer', body: 'Add evidence for the edge case.' }],
@@ -77,7 +77,7 @@ async function fixture(t, {
     if (oneThreadResolved) return { ...feedback, comments: [], revisions: ['review:'] };
     return feedback;
   };
-  let failingReviewChecks = false;
+  let failingReviewChecks = requestedChanges === 'ci-only-first';
   let lostLookup = false;
   let target = initial;
   const options = {
@@ -125,7 +125,7 @@ async function fixture(t, {
       if (role === 'Mission Owner' && instructions.includes('Decide if the current blocking review')) {
         return { sufficient: false, reason: 'The new excerpt omits a consequential part of the request.' };
       }
-      if (role === 'Mission Owner' && requestedChanges === 'ci-only' && input.blocker?.failure?.kind === 'github-ci-failed') {
+      if (role === 'Mission Owner' && ['ci-only', 'ci-only-first'].includes(requestedChanges) && input.blocker?.failure?.kind === 'github-ci-failed') {
         assert.equal(input.blocker.failure.review.feedbackUnavailable, true);
         return { action: 'engineering', focus: 'ci', summary: 'Repair the independently diagnosed workflow error.' };
       }
@@ -200,7 +200,7 @@ async function fixture(t, {
             await writeFile(join(directory, 'rounding.txt'), 'Documented rounding boundary and verification.\n');
           }
         }
-        if (requestedChanges === 'ci-only' && failingReviewChecks && !input.reviewFeedback) {
+        if (['ci-only', 'ci-only-first'].includes(requestedChanges) && engineeringInputs.length > 1 && failingReviewChecks && !input.reviewFeedback) {
           await writeFile(join(directory, 'checks.txt'), 'The workflow repair is independently testable.\n');
           failingReviewChecks = false;
         }
@@ -356,7 +356,7 @@ async function fixture(t, {
         }
         if (failingReviewChecks) {
           throw Object.assign(new Error('CI failed while review was pending'), { failure: {
-            kind: 'github-ci-failed', ...(requestedChanges === 'ci-only' && {
+            kind: 'github-ci-failed', ...(['ci-only', 'ci-only-first'].includes(requestedChanges) && {
               checks: [{ name: 'test', state: 'FAILURE' }],
               review: { feedbackUnavailable: true }
             })
@@ -1037,6 +1037,17 @@ test('explicit CI-only recovery can preserve a fix even when review evidence pre
   assert.equal(engineeringInputs.length, 3);
   assert.equal(engineeringInputs[2].input.reviewFeedback, undefined);
   assert.equal(calls.filter(role => role === 'Publish').length, 2);
+});
+
+test('CI-only recovery on the first check keeps the unverified review attached before publication', async t => {
+  const { factory, url, calls, engineeringInputs } = await fixture(t, { requestedChanges: 'ci-only-first' });
+  const id = await submit(url);
+  const blocked = await waitFor(factory, id, ['blocked']);
+  assert.equal(blocked.blocker.failure.kind, 'github-review-feedback-unavailable');
+  assert.equal(engineeringInputs.length, 2);
+  assert.equal(engineeringInputs[1].input.reviewFeedback, undefined);
+  assert.equal(calls.filter(role => role === 'Publish').length, 1);
+  assert.notEqual(blocked.candidate, blocked.reviewRemediation.originalCandidate);
 });
 
 test('an approval that arrives during a recovery decision skips both obsolete Engineering and stale blockers', async t => {

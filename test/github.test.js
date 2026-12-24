@@ -209,7 +209,7 @@ test('review feedback read after approval does not trigger remediation', async (
     }
   });
   await remote.waitForChecks(1, branch, candidate);
-  assert.equal(views, 2);
+  assert.equal(views, 3);
 });
 
 test('replacement blocking reviewers are reread even while GitHub still requests changes', async () => {
