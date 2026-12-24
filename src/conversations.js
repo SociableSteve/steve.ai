@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { marked } from 'marked';
 import { providerRequestPending } from './models.js';
 import { repositoryGuidanceInstructions } from './repository-guidance.js';
+import { providerCooldownLimit, providerRetryTime } from './provider-retry.js';
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const publicThread = ({ activeReplyAttemptId, deferredReplyEvent, deferredTurnEvents, providerRetryBudget, ...thread }) => thread;
-const cooldownLimit = 2;
 const providerWait = 'waiting-provider';
 const stoppedReply = 'The Product Owner reply was stopped.';
 const pendingQuestion = mission => mission.status === 'clarification' && !mission.archived && mission.productQuestion;
@@ -403,15 +403,12 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       const requestUnconfirmed = closed && !cancelled && !requiresReview && requestPending;
       const blocked = requiresReview || requestUnconfirmed;
       delete conversation.activeReplyAttemptId;
-      const retryAt = Date.parse(error.failure?.rateLimitRetryAt);
-      const retryDelay = retryAt - Date.now();
+      const retryAt = providerRetryTime(error.failure);
       const remainingMs = Math.floor(deadline - performance.now());
       const cooldownCount = conversation.providerRetryBudget?.cooldowns ?? 0;
       if (!closed && !reply && !cancelled && !requiresReview && !signal.aborted &&
-          error.failure?.kind === 'transient' && error.failure.httpStatus === 429 &&
-          error.failure.code === 'rate_limit_exceeded' && error.failure.retryDeferred &&
-          retryDelay > 0 && retryDelay <= 60 * 60_000 && remainingMs > 0 &&
-          cooldownCount < cooldownLimit && (maxModelCalls === undefined || calls < maxModelCalls)) {
+          retryAt !== undefined && remainingMs > 0 && cooldownCount < providerCooldownLimit &&
+          (maxModelCalls === undefined || calls < maxModelCalls)) {
         conversation.status = providerWait;
         conversation.updatedAt = new Date().toISOString();
         conversation.providerRetryAt = new Date(retryAt).toISOString();

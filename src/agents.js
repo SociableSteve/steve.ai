@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { run } from './process.js';
 import { defaultModel, estimateModelCost, modelPrices } from './models.js';
+import { maxProviderCooldownMs } from './provider-retry.js';
 
 const playwright = fileURLToPath(new URL('../node_modules/playwright-core/', import.meta.url));
 const browserInstructions = `For browser verification, use headless Chromium through Playwright.
@@ -72,7 +73,6 @@ const policyCodes = new Set(['invalid_prompt', 'content_policy_violation', 'cont
 const recentToolResults = 6;
 const toolContextBudget = 96_000;
 const maxInlineRetryMs = 30_000;
-const maxProviderCooldownMs = 60 * 60_000;
 
 function executionError(message, failure) {
   return Object.assign(new Error(message), { failure });

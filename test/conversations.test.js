@@ -1512,9 +1512,10 @@ test('retrying a recoverable reply keeps a single copy of the user message', asy
 });
 
 function replyRateLimit(delayMs) {
+  const receivedAt = Date.now() - (delayMs < 0 ? 1000 : 0);
   return Object.assign(new Error('Model API returned HTTP 429'), { failure: {
     kind: 'transient', httpStatus: 429, code: 'rate_limit_exceeded', retryDeferred: true,
-    rateLimitRetryAt: new Date(Date.now() + delayMs).toISOString()
+    receivedAt: new Date(receivedAt).toISOString(), rateLimitRetryAt: new Date(receivedAt + Math.abs(delayMs)).toISOString()
   } });
 }
 
@@ -1549,7 +1550,7 @@ test('conversation cooldowns preserve both active time and the model-call budget
   const f = await fixture(t, async (_role, _instructions, _input, { beforeModel }) => {
     beforeModel();
     sent++;
-    throw replyRateLimit(1050);
+    throw replyRateLimit(sent === 1 ? 1050 : -100);
   }, undefined, { maxRunMs: 800, maxModelCalls: 2 });
   const thread = await f.create();
   await f.send(thread.id, 'Check the report.');
