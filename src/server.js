@@ -122,7 +122,7 @@ export function web(factory, { conversationLogToken, exportDrainMs = 5000, expor
       return json(415, { error: 'Expected a same-origin request' });
     }
     if (url.pathname === '/api/conversations') {
-      if (request.method === 'GET') return json(200, (factory.conversation?.list() ?? []).map(thread =>
+      if (request.method === 'GET') return json(200, (factory.conversation?.list(url.searchParams.get('archived') === 'true') ?? []).map(thread =>
         ({ ...thread, logAvailable: Boolean(exportAuthorization) })));
       if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
       try {
@@ -131,7 +131,7 @@ export function web(factory, { conversationLogToken, exportDrainMs = 5000, expor
         return json(201, factory.conversation.create(id));
       } catch (error) { return json(error.status ?? 400, { error: error.message }); }
     }
-    const conversationMatch = /^\/api\/conversations\/([^/]+)(?:\/(messages|retry|title|cancel|log))?$/.exec(url.pathname);
+    const conversationMatch = /^\/api\/conversations\/([^/]+)(?:\/(messages|retry|title|cancel|log|archive|unarchive))?$/.exec(url.pathname);
     if (conversationMatch) {
       const action = conversationMatch[2];
       const posting = action && action !== 'log';
@@ -156,6 +156,7 @@ export function web(factory, { conversationLogToken, exportDrainMs = 5000, expor
         if (posting) {
           const { text, title, requestId, productQuestions } = await readJson(request);
           if (action === 'title') return json(200, factory.conversation.rename(id, title));
+          if (action === 'archive' || action === 'unarchive') return json(200, factory.conversation.archive(id, action === 'archive'));
           if (action === 'cancel') return json(202, { id: factory.conversation.cancel(id) });
           const idResult = action === 'retry'
             ? factory.conversation.retry(id) : factory.conversation.submit(id, text, requestId, productQuestions);

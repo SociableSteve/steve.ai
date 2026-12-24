@@ -10,6 +10,9 @@ class Element {
   constructor(tag) { this.tagName = tag; this.children = []; this.dataset = {}; this.attributes = {}; this.listeners = {}; this.textContent = ''; this.parentNode = null; this.className = ''; }
   append(n) { if (typeof n === 'string') { this.textContent += n; n = Object.assign(node('#text'), { textContent: n }); } n.parentNode = this; this.children.push(n); }
   prepend(n) { n.parentNode = this; this.children.unshift(n); }
+  contains() { return false; }
+  getAttribute(k) { return this.attributes[k]; }
+  focus() {}
   replaceChildren() { this.children.forEach(c => c.parentNode = null); this.children = []; this.textContent = ''; }
   remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(c => c !== this); }
   setAttribute(k, v) { this.attributes[k] = v; }
@@ -65,4 +68,68 @@ test('view switching keeps cards separated, opens archived evidence, and does no
   await ui.elements.get('#archive-toggle').listeners.click(); await wait();
   assert.equal(ui.elements.get('#missions').children.length, 1);
   assert.equal(ui.elements.get('#missions').children[0].children[0].children[0].textContent, 'active');
+});
+
+test('conversation archive actions switch list views and clear stale selection while preserving thread history', async () => {
+  const source = await readFile(new URL('../src/conversation-ui.js', import.meta.url), 'utf8');
+  const ids = [...source.matchAll(/byId\('([^']+)'\)/g)].map(match => match[1]);
+  const elements = new Map(ids.map(id => [id, new Element(id === 'conversation-rename' || id === 'conversation-form' ? 'form' : 'div')]));
+  elements.get('conversation-workspace').hidden = false; elements.get('mission-workspace').hidden = true;
+  elements.get('conversation-search').value = ''; elements.get('conversation-rename').hidden = true;
+  elements.get('conversation-form').querySelector = () => node('button');
+  elements.get('conversation-rename').querySelector = () => node('button');
+  const listState = { active: [{ id: 'one', title: 'One', messages: [{ role: 'Human', text: 'Keep history' }], status: 'idle' }], archived: [] };
+  const requests = [];
+  const winListeners = {};
+  const document = { getElementById: id => elements.get(id), createElement: node, activeElement: node('body'), hidden: true, addEventListener() {} };
+  const context = {
+    document, window: { addEventListener: (type, fn) => winListeners[type] = fn },
+    location: { hash: '#conversation/one' }, sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    crypto: { randomUUID: () => 'uuid' }, URL, URLSearchParams, Map, Set, Promise, JSON, Boolean, encodeURIComponent,
+    missionRefreshStatus: node('p'), missionRefreshUnavailable: '',
+    fetch: async (url, options = {}) => {
+      requests.push([url, options]);
+      if (url.endsWith('/archive')) {
+        listState.archived = listState.active.map(thread => ({ ...thread, archived: true })); listState.active = [];
+        return { ok: true, json: async () => ({}) };
+      }
+      if (url.endsWith('/unarchive')) {
+        listState.active = listState.archived.map(thread => ({ ...thread, archived: false })); listState.archived = [];
+        return { ok: true, json: async () => ({}) };
+      }
+      if (url.startsWith('/api/conversations') && !url.includes('/one')) return { ok: true, json: async () => url.includes('archived=true') ? listState.archived : listState.active };
+      if (url.includes('/api/conversations/one')) return { ok: true, json: async () => [...listState.active, ...listState.archived].find(thread => thread.id === 'one') };
+      return { ok: true, json: async () => ({}) };
+    },
+    setTimeout: () => 0, clearTimeout() {}, console, URL, AbortController, globalThis: null
+  };
+  vm.createContext(context);
+  context.document = document; context.add = (parent, tag, text) => { const child = node(tag); if (text !== undefined) child.textContent = text; parent.append(child); return child; }; context.requestSignal = () => undefined; context.missionRefreshStatus = node('p'); context.setMissionLink = () => {}; context.renderMissionList = () => {}; context.refresh = async () => {}; context.setRefreshStatus = () => {}; context.requestSignal = () => undefined; context.pollVisibleWorkspace = () => {}; context.globalThis = context;
+  vm.runInContext(source, context);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(elements.get('thread-title').textContent, 'One');
+  await elements.get('archive-conversation').listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(elements.get('conversation-list').children.length, 0);
+  assert.equal(elements.get('thread-title').textContent, 'Product Owner');
+  assert.equal(elements.get('archive-conversation').hidden, true);
+  assert.equal(elements.get('transcript').children.length, 0);
+  await elements.get('conversation-archive-toggle').listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(elements.get('conversation-list').children.length, 1);
+  assert.match(elements.get('conversation-list').children[0].textContent, /One/);
+  assert.equal(elements.get('thread-title').textContent, 'Product Owner');
+  // Select archived conversation, then unarchive it. Both views must clear the selected thread.
+  context.location.hash = '#conversation/one';
+  winListeners.hashchange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(elements.get('archive-conversation').textContent, 'Unarchive conversation');
+  await elements.get('archive-conversation').listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(elements.get('conversation-list').children.length, 0);
+  assert.equal(elements.get('thread-title').textContent, 'Product Owner');
+  assert.equal(elements.get('archive-conversation').hidden, true);
+  assert.ok(listState.active[0].messages.some(message => message.text === 'Keep history'));
+  assert.ok(requests.some(([url]) => url.endsWith('/archive')));
+  assert.ok(requests.some(([url]) => url.endsWith('/unarchive')));
 });

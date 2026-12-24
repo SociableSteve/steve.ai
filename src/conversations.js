@@ -253,14 +253,26 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     return conversation;
   }
 
-  function list() {
+  function list(archived = false) {
     for (const id of uncertainReplies.keys()) resolveReplyCommit(id);
-    return store.conversationSummaries().map(summary => {
+    return store.conversationSummaries().filter(summary => Boolean(summary.archived) === archived).map(summary => {
       const problem = unsaved.get(summary.id) ?? evidenceRetries.get(summary.id);
       if (problem) return { ...summary, status: problem.status, updatedAt: problem.updatedAt };
       return uncertainReplies.has(summary.id) ? { ...summary, status: 'blocked' } : summary;
     });
   }
+  function archive(id, archived) {
+    if (closed) throw new Error('The factory is stopping');
+    const conversation = pending.get(id)?.conversation ?? read(id);
+    if (!conversation) throw new Error('Conversation not found');
+    if (!matchesTarget(conversation)) throw new Error('This conversation belongs to a different repository or base branch');
+    flushReplyEvent(conversation);
+    const updated = { ...conversation, archived, updatedAt: new Date().toISOString() };
+    store.saveConversation(updated);
+    Object.assign(conversation, updated);
+    return publicThread(updated);
+  }
+
   function get(id, after = 0) {
     const saved = read(id);
     const conversation = saved && publicThread(saved);
@@ -1027,7 +1039,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
   if (interrupted.size) queueMicrotask(() => interrupted.forEach(finishDelayedRecovery));
 
   return {
-    create, get, list, log, rename, submit, retry, cancel,
+    create, get, list, log, rename, archive, submit, retry, cancel,
     async close() {
       closed = true;
       clearTimeout(persistenceTimer);
