@@ -114,7 +114,7 @@ test('conversation archive actions switch list views and clear stale selection w
   assert.equal(elements.get('thread-title').textContent, 'Product Owner');
   assert.equal(elements.get('archive-conversation').hidden, true);
   assert.equal(elements.get('transcript').children.length, 0);
-  await elements.get('conversation-archive-toggle').listeners.click();
+  await elements.get('archived-conversations-tab').listeners.click();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(elements.get('conversation-list').children.length, 1);
   assert.match(elements.get('conversation-list').children[0].textContent, /One/);

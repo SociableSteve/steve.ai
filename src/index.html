@@ -129,13 +129,17 @@
   .topbar-nav a { display: grid; place-items: center; padding: .2rem .75rem; color: #cad4ed; text-decoration: none; font-size: .9rem; border-bottom: 2px solid transparent; }
   .topbar-nav a:hover, .topbar-nav a[aria-current] { color: white; background: #ffffff0c; }
   .topbar-nav a[aria-current] { border-color: #b3bfff; }
-  .conversation-heading { margin-bottom: 1.4rem; }
+  #conversation-workspace { height: calc(100dvh - 8rem); min-height: 0; overflow: hidden; display: flex; flex-direction: column; padding-bottom: 1rem; }
+  #conversation-workspace > .refresh-status { flex: 0 0 auto; }
+  .conversation-heading { flex: 0 0 auto; margin-bottom: 1.1rem; }
   .conversation-heading > p { color: var(--muted); }
-  .conversation-layout { display: grid; grid-template-columns: minmax(13rem, 16rem) minmax(0, 1fr); gap: 1.15rem; align-items: start; }
+  .conversation-layout { display: grid; grid-template-columns: minmax(13rem, 16rem) minmax(0, 1fr); gap: 1.15rem; align-items: stretch; flex: 1 1 auto; min-height: 0; }
   .conversation-sidebar, .thread { min-width: 0; overflow: hidden; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
-  .conversation-sidebar { padding: .9rem; }
+  .conversation-sidebar { padding: .9rem; overflow-y: auto; }
   .conversation-sidebar h2 { margin: .95rem .25rem .45rem; font-size: .83rem; color: var(--muted); letter-spacing: 0; }
   #new-conversation { width: 100%; text-align: left; }
+  .conversation-tabs { display: flex; gap: .35rem; margin-top: .7rem; }
+  .conversation-tabs [aria-selected="true"] { background: var(--accent-soft); border-color: #a0ade4; color: var(--accent); }
   #conversation-search { width: 100%; margin-bottom: .4rem; padding: .42rem .6rem; font: inherit;
     color: inherit; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
   #conversation-list { display: grid; gap: .25rem; max-height: 52vh; overflow-y: auto; }
@@ -143,7 +147,7 @@
   #conversation-list a:hover { background: var(--canvas); }
   #conversation-list a[aria-current] { background: var(--accent-soft); color: var(--accent); font-weight: 650; }
   #conversation-list small { display: block; color: var(--muted); font-weight: 500; }
-  .thread { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-height: 32rem; }
+  .thread { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-height: 0; max-height: 100%; }
   .thread-header { border-bottom: 1px solid var(--line); padding: .95rem 1.2rem; display: grid; gap: .1rem; }
   .thread-header h2 { overflow-wrap: anywhere; }
   .thread-title-row { display: flex; align-items: start; justify-content: space-between; gap: .6rem; }
@@ -154,7 +158,7 @@
   .thread-rename p:empty { display: none; }
   .thread-header p { color: var(--muted); font-size: .84rem; }
   .thread-header a { width: fit-content; font-size: .82rem; }
-  .thread-content { min-width: 0; max-height: max(28rem, calc(100dvh - 24rem)); overflow-y: auto; padding: 1.2rem; }
+  .thread-content { min-width: 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 1.2rem; }
   .thread-empty { min-height: 14rem; display: grid; place-content: center; text-align: center; color: var(--muted); }
   .thread-empty h3 { color: var(--ink); margin-bottom: .35rem; }
   .transcript { display: grid; gap: .9rem; margin: 0; padding: 0; list-style: none; }
@@ -179,7 +183,10 @@
   #conversation-error:empty { display: none; }
   .conversation-sidebar .empty { padding: .6rem; font-size: .85rem; margin-top: .35rem; }
   @media (max-width: 48rem) {
-    .conversation-layout { grid-template-columns: minmax(0, 1fr); }
+    #conversation-workspace { height: calc(100dvh - 7.5rem); }
+    .conversation-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+    .conversation-sidebar { max-height: 35vh; }
+    .thread { min-height: 0; }
     #conversation-list { display: flex; max-height: none; overflow: auto; }
     #conversation-list a { flex: 0 0 auto; max-width: 12rem; }
     .topbar-nav { margin-left: auto; }
@@ -211,7 +218,10 @@
   <div class="conversation-layout">
     <aside class="conversation-sidebar" aria-labelledby="recent-conversations">
       <button id="new-conversation" class="primary" type="button">+ New conversation</button>
-      <button id="conversation-archive-toggle" type="button" aria-pressed="false">Show archived conversations</button>
+      <nav class="conversation-tabs" aria-label="Conversation folders" role="tablist">
+        <button id="active-conversations-tab" type="button" role="tab" aria-selected="true">Active</button>
+        <button id="archived-conversations-tab" type="button" role="tab" aria-selected="false">Archived</button>
+      </nav>
       <h2 id="recent-conversations">Recent conversations</h2>
       <input id="conversation-search" type="search" aria-label="Search conversations" aria-controls="conversation-list"
         placeholder="Search conversations">
