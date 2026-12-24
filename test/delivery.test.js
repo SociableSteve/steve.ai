@@ -32,7 +32,7 @@ async function fixture(t, {
   recoveryInvestigationFails = false, recoveryFailureType = 'engineering', extraAssessments = 0, escalationModels = [],
   qaFollowUpModel, maxModelCalls, maxRunMs, maxConcurrentMissions, slowBriefing = false, lostMergeResponse = false,
   loseInitialMergeLookup = false, pendingChecks = false, requiredReview = false, expectConflict = false, advanceDuringQa = false,
-  repositoryGuidance, requestedChanges, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false
+  repositoryGuidance, requestedChanges, throttledBriefings = 0, cooldownMs = 2000, observeAgent, deniedPublication = false, needsTargetProtection = false
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'factory-v2-test-'));
   const seed = join(root, 'seed');
@@ -56,6 +56,7 @@ async function fixture(t, {
   let publishedCandidate;
   let cooldownAttempts = 0;
   let denyNextTargetRead = false;
+  let targetProtected = !needsTargetProtection;
   let reviewDecision = requestedChanges ? 'CHANGES_REQUESTED' : requiredReview ? 'REVIEW_REQUIRED' : undefined;
   let oneThreadResolved = false;
   let newThreadAdded = false;
@@ -360,6 +361,12 @@ async function fixture(t, {
         assert.equal(expectedBase, target);
         if (requiredReview && target !== initial) assert.equal(reconciledActiveTarget, true);
         if (stale) throw new Error('Candidate SHA no longer matches PR head');
+        if (!targetProtected) {
+          assert.equal(reconciledActiveTarget, true);
+          throw Object.assign(new Error('The verified PR is open'), { failure: {
+            kind: 'github-target-protection-required', number, base: 'main'
+          } });
+        }
         await git(remote, 'update-ref', 'refs/heads/main', candidate, target);
         if (lostMergeResponse) {
           const branch = await git(remote, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/factory');
@@ -407,6 +414,7 @@ async function fixture(t, {
     approveReview() { reviewDecision = 'APPROVED'; },
     passRepairedChecks() { repairedChecksReady = true; },
     denyNextRead() { denyNextTargetRead = true; },
+    protectTarget() { targetProtected = true; },
     failReviewChecks() { failingReviewChecks = true; } };
 }
 
@@ -1334,6 +1342,24 @@ test('a provider cooldown during failure investigation preserves the original bl
   assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
   assert.ok(delivered.events.some(event => event.message === 'Execution failure detected' &&
     event.evidence.reason === 'Engineering interrupted'));
+});
+
+test('a branch protection blocker preserves the published candidate and resumes from CI', async t => {
+  const { factory, calls, url, protectTarget } = await fixture(t, { advanceDuringQa: true, needsTargetProtection: true });
+  const id = await submit(url);
+  const waiting = await waitFor(factory, id, ['blocked']);
+  assert.equal(waiting.blocker.failure.kind, 'github-target-protection-required');
+  assert.equal(waiting.pr.number, 1);
+  assert.equal(waiting.mergePending, undefined);
+  assert.equal(waiting.events.some(event => event.message === 'Investigated execution failure'), false);
+  const verification = calls.filter(role => ['QA', 'Engineering', 'Product Owner', 'Publish'].includes(role));
+  protectTarget();
+  factory.resume(id);
+  const delivered = await waitFor(factory, id, ['delivered', 'blocked']);
+  assert.equal(delivered.status, 'delivered', JSON.stringify(delivered.blocker));
+  assert.equal(delivered.candidate, waiting.candidate);
+  assert.deepEqual(calls.filter(role => ['QA', 'Engineering', 'Product Owner', 'Publish'].includes(role)), verification);
+  assert.equal(calls.filter(role => role === 'CI').length, 2);
 });
 
 test('active target reconciliation integrates the newest tip and obtains fresh QA', async t => {

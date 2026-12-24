@@ -24,13 +24,13 @@ const reviewNotes = ({ reviews, comments, feedbackTruncated, feedbackOmitted, re
   ({ reviews, comments, feedbackTruncated, feedbackOmitted, revisions, metadataIncomplete });
 const stopRecovery = failure => requiresReview(failure) || failure?.retryDeferred ||
   ['provider-request', 'provider-quota', 'github-review-required', 'github-review-recheck-timeout',
-    'github-git-authentication', 'github-review-feedback-unavailable', 'github-review-remediation-no-progress', 'assurance-no-progress'].includes(failure?.kind);
+    'github-git-authentication', 'github-target-protection-required', 'github-review-feedback-unavailable', 'github-review-remediation-no-progress', 'assurance-no-progress'].includes(failure?.kind);
 function historicalFailure(failure) {
   if (failure?.review) {
     const { review, ...details } = failure;
     return { ...details, review: { url: review.url } };
   }
-  if (!['github-review-changes', 'github-review-remediation-no-progress', 'github-git-authentication', 'github-review-feedback-unavailable'].includes(failure?.kind)) {
+  if (!['github-review-changes', 'github-review-remediation-no-progress', 'github-git-authentication', 'github-target-protection-required', 'github-review-feedback-unavailable'].includes(failure?.kind)) {
     return failure;
   }
   return { kind: failure.kind, during: failure.during, url: failure.url };
@@ -663,7 +663,8 @@ For an engineering or assurance action, you may optionally include {model, model
           const sameParkedReview = parkedReview?.candidate === candidate && parkedReview?.number === mission.pr?.number;
           reusePublishedCandidate = exactVerifiedCandidate && Boolean(mission.pr?.number) &&
             (sameReview || sameParkedReview || (previousBlocker?.during === 'ci' &&
-              (mission.recoveredOnStartup === true || previousBlocker.failure?.kind === 'github-review-changes')));
+              (mission.recoveredOnStartup === true || previousBlocker.failure?.kind === 'github-review-changes')) ||
+              previousBlocker?.failure?.kind === 'github-target-protection-required');
           reuseVerifiedCandidate = exactVerifiedCandidate && !mission.pr?.number &&
             ['queued', 'evaluation', 'publication'].includes(previousBlocker?.during) &&
             previousBlocker?.failure?.kind === 'github-git-authentication';
@@ -1088,6 +1089,10 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           if (error.failure?.kind === 'stale-base-before-merge') {
             delete mission.mergePending;
             return await continueWithAssurance(error.message);
+          }
+          if (error.failure?.kind === 'github-target-protection-required') {
+            delete mission.mergePending;
+            throw error;
           }
           record(mission, 'Runtime', 'Merge response could not confirm delivery', { reason: error.message });
           let merged;

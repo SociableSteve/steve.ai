@@ -482,6 +482,30 @@ test('a moved base is detected before the GitHub merge mutation', async () => {
   assert.equal(reads, 1);
 });
 
+test('a reconciled candidate requires a strict current-base rule before merge', async () => {
+  const mutations = [];
+  let strict = false;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'],
+    execute(_file, args) {
+      if (args.includes('PUT')) {
+        mutations.push(args);
+        return JSON.stringify({ merged: true, sha: candidate });
+      }
+      if (args.some(value => value.includes('rules/branches/main'))) return JSON.stringify(strict ?
+        [{ type: 'required_status_checks', parameters: { strict_required_status_checks_policy: true } }] : []);
+      return JSON.stringify({ object: { sha: target } });
+    }
+  });
+  await assert.rejects(remote.merge(1, candidate, target, { reconciledActiveTarget: true }),
+    error => error.failure.kind === 'github-target-protection-required' && error.failure.base === 'main');
+  assert.equal(mutations.length, 0);
+  strict = true;
+  assert.equal(await remote.merge(1, candidate, target, { reconciledActiveTarget: true }), candidate);
+  assert.equal(mutations.length, 1);
+  assert.ok(mutations[0].includes('sha=' + candidate));
+});
+
 test('the configured assurance workflow dispatches against a matching PR and reuses a completed matching check', async () => {
   const calls = [];
   const proof = {
