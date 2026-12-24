@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmod, link, mkdtemp, readFile, rm, mkdir, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdtemp, readFile, readdir, rm, mkdir, symlink, writeFile } from 'node:fs/promises';
 import { createServer, get } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -172,6 +172,34 @@ test('SQLite rejects linked database and journal files before opening the store'
     }
   }
   assert.equal(await readFile(outside, 'utf8'), 'existing file');
+});
+
+test('a rename immediately after the completed reply cannot overwrite the saved transcript', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-reply-completion-race-'));
+  const store = missionStore(data);
+  const rename = Promise.withResolvers();
+  const owner = conversations({ store: { ...store, saveConversation(thread) {
+    store.saveConversation(thread);
+    if (thread.status === 'ready' && thread.messages.length === 2 && !thread.customTitle) {
+      queueMicrotask(() => {
+        try { rename.resolve(owner.rename(thread.id, 'Saved report')); }
+        catch (error) { rename.reject(error); }
+      });
+    }
+  } }, repository: 'example/workspace', base: 'main', maxRunMs: 1000, listMissions: () => [], canResumeMission: () => false,
+  async agent() { return { action: 'reply', text: 'The report is ready.' }; } });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { recursive: true, force: true });
+  });
+  const { id } = owner.create();
+  owner.submit(id, 'Check the report.');
+  await Promise.race([rename.promise, delay(1000, undefined, { ref: false }).then(() => assert.fail('The reply did not settle'))]);
+  const thread = owner.get(id);
+  assert.equal(thread.status, 'ready');
+  assert.equal(thread.title, 'Saved report');
+  assert.equal(thread.messages.at(-1).text, 'The report is ready.');
 });
 
 test('a persistent log write failure isolates the reply and exposes a recoverable error', async t => {
@@ -773,6 +801,61 @@ test('startup reconciles a complete staged outcome and keeps an incomplete journ
   assert.throws(() => owner.get(ambiguous), { status: 503 });
   assert.equal(owner.log(ambiguous).thread.outcomeUnresolved, true);
   assert.equal(await readFile(stage(ambiguous), 'utf8'), partial);
+});
+
+test('a staged journal survives a failed rename and defers validation until SQLite is readable', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-staged-rename-'));
+  const store = missionStore(data);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  const replyAttemptId = 'active-attempt';
+  const event = { eventId: 'stage-id', replyAttemptId, role: 'Runtime', at: new Date().toISOString(),
+    message: 'Product Owner reply failed', evidence: { message: 'Provider diagnostic retained' } };
+  store.saveConversation({ id, status: 'working', activeReplyAttemptId: replyAttemptId,
+    messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }] });
+  const canonical = join(data, `conversation-outcome-${id}.json`);
+  await mkdir(canonical);
+  assert.throws(() => store.saveUnresolvedReply(id, { event, status: 'failed' }));
+  await rm(canonical, { recursive: true });
+  assert.ok((await readdir(data)).some(name => name.startsWith(`conversation-outcome-${id}.json.`)));
+  let readable = false;
+  const owner = conversations({ store: { ...store, unresolvedReplies(id) {
+    return readable ? store.unresolvedReplies(id) : [[id ?? 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d', { stageValidationPending: true }]];
+  } }, repository: 'example/workspace', base: 'main', recoverOnStartup: true, listMissions: () => [],
+  agent() { assert.fail('Validation must finish without replaying the provider'); } });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { recursive: true, force: true });
+  });
+  assert.throws(() => owner.get(id), { status: 503 });
+  readable = true;
+  t.mock.timers.tick(5001);
+  assert.equal(owner.get(id).error.message, 'Provider diagnostic retained');
+  assert.deepEqual(store.unresolvedReplies(), []);
+});
+
+test('startup inserts a deferred outcome already handed off from a staged journal', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-staged-handoff-'));
+  const store = missionStore(data);
+  const id = 'b6c0e72c-d57c-4de0-ae3b-ac11246fc54d';
+  const event = { eventId: 'handed-off-outcome', replyAttemptId: 'closed-attempt',
+    role: 'Runtime', at: new Date().toISOString(), message: 'Product Owner reply failed',
+    evidence: { message: 'Provider diagnostic retained' } };
+  store.saveConversation({ id, status: 'failed', deferredReplyEvent: event,
+    messages: [{ id: 'source', role: 'Human', text: 'Check the report.' }] });
+  await writeFile(join(data, `conversation-outcome-${id}.json.b6c0e72c-d57c-4de0-ae3b-ac11246fc54f`),
+    JSON.stringify({ event, status: 'failed' }), { mode: 0o600 });
+  const owner = conversations({ store, repository: 'example/workspace', base: 'main', recoverOnStartup: true, listMissions: () => [],
+    agent() { assert.fail('A settled outcome must never replay the provider'); } });
+  t.after(async () => {
+    await owner.close();
+    store.close();
+    await rm(data, { recursive: true, force: true });
+  });
+  assert.equal(owner.get(id).status, 'failed');
+  assert.equal([...owner.log(id).events][0].eventId, event.eventId);
+  assert.deepEqual(store.unresolvedReplies(), []);
 });
 
 test('a delayed stale journal still protects a newer interrupted provider attempt', async t => {
@@ -1414,6 +1497,26 @@ test('older mission records migrate with all evidence and serve incremental hist
   assert.deepEqual(reopened.history(row.id, 1).events, events.slice(1));
   assert.equal(reopened.listSummaries()[0].eventCount, 3);
   assert.deepEqual(reopened.listSummaries()[0].agentTotals.QA.tokens, { count: 1, amount: 15 });
+  const server = web(reopened).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const summaries = await (await fetch(`${origin}/api/missions`)).json();
+    assert.deepEqual(summaries[0].agentTotals.QA, {
+      requests: 1, executions: 1, input: { count: 1, amount: 12 }, cached: { count: 1, amount: 0 },
+      output: { count: 1, amount: 3 }, tokens: { count: 1, amount: 15 }, usd: null
+    });
+    const details = `${origin}/api/missions/${row.id}/details`;
+    const recent = await (await fetch(`${details}?limit=2`)).json();
+    assert.deepEqual(recent, { id: row.id, events: events.slice(1), originalRequest: 'Previous request', after: 1, total: 3 });
+    const older = await (await fetch(`${details}?before=1&limit=2`)).json();
+    assert.deepEqual(older, { ...recent, events: events.slice(0, 1), after: 0 });
+    const newer = await (await fetch(`${details}?after=1&limit=1`)).json();
+    assert.deepEqual(newer, { ...recent, events: events.slice(1, 2) });
+    for (const invalid of ['?limit=0', '?limit=501', '?before=1', '?after=1&before=2&limit=1']) {
+      assert.equal((await fetch(details + invalid)).status, 400);
+    }
+  } finally { await new Promise(resolve => server.close(resolve)); }
   assert.equal(reopened.listSummaries()[0].requestPreview, 'Previous request');
   assert.equal(reopened.listSummaries()[0].currentActivity, 'GitHub confirmed merge');
 });
@@ -1444,6 +1547,34 @@ test('new model rates reconcile historical details, mission totals, and agent to
     assert.deepEqual(summary.modelTotals.usd, { count: 2, amount: 7 });
     assert.deepEqual(summary.agentTotals.QA.usd, summary.modelTotals.usd);
   } finally { priced.close(); }
+});
+
+test('retrying a rolled-back history append counts each execution and model response once', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-usage-rollback-'));
+  t.after(() => rm(data, { recursive: true, force: true }));
+  const store = missionStore(data);
+  const db = new DatabaseSync(join(data, 'missions.sqlite'));
+  const mission = { id: 'retry', status: 'engineering', events: [] };
+  const response = executionId => ({ role: 'Engineering', message: 'Model response', executionId,
+    evidence: { usage: { prompt_tokens: 9, completion_tokens: 1 } } });
+  try {
+    store.append(mission, [response('first')]);
+    const next = [response('first'), response('second')];
+    db.exec("CREATE TRIGGER fail_write BEFORE INSERT ON mission_event BEGIN SELECT raise(ABORT, 'fixture write failure'); END");
+    assert.throws(() => store.append(mission, next), /fixture write failure/);
+    assert.equal(mission.modelTotals.requests, 1);
+    assert.deepEqual(mission.agentTotals.Engineering.executionIds, ['first']);
+    assert.equal(store.history(mission.id, 0).events.length, 1);
+    db.exec('DROP TRIGGER fail_write');
+    store.append(mission, next);
+    const [summary] = store.listSummaries(false);
+    assert.equal(summary.modelTotals.requests, 3);
+    assert.deepEqual(summary.agentTotals.Engineering.executionIds, ['first', 'second']);
+    assert.deepEqual(summary.agentTotals.Engineering.tokens, { count: 3, amount: 30 });
+  } finally {
+    db.close();
+    store.close();
+  }
 });
 
 test('factory startup resumes a recoverable mission and keeps a recorded policy rejection blocked', async t => {

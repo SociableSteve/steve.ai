@@ -86,7 +86,11 @@ export function accumulateAgentTotals(totals, events) {
   for (const event of events) {
     if (!requestEvents.has(event.message) || !event.evidence ||
         !['Product Owner', 'Mission Owner', 'Engineering', 'QA'].includes(event.role)) continue;
-    result[event.role] = accumulateModelTotals(result[event.role], [event]);
+    const agent = accumulateModelTotals(result[event.role], [event]);
+    const executions = agent.executionIds ??= [];
+    const id = event.executionId ?? event.role;
+    if (!executions.includes(id)) executions.push(id);
+    result[event.role] = agent;
   }
   return result;
 }

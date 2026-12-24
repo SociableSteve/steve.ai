@@ -6,7 +6,7 @@ import vm from 'node:vm';
 const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 
-function render(events) {
+function render(events, mission) {
   const node = tag => ({
     tag, children: [], textContent: '', className: '',
     replaceChildren() { this.children = []; },
@@ -19,9 +19,9 @@ function render(events) {
     return child;
   };
   const code = script.slice(script.indexOf('  const currency ='), script.indexOf('  async function refresh()'));
-  const renderResources = vm.runInNewContext(`${code}; renderResources`, { add });
+  const { renderResources, savedResourceTotals } = vm.runInNewContext(`${code}; ({ renderResources, savedResourceTotals })`, { add });
   const section = node('section');
-  renderResources(section, events);
+  renderResources(section, events, !mission, mission && savedResourceTotals(mission));
   return section;
 }
 
@@ -45,6 +45,15 @@ test('token usage shows mission totals and one row per agent role', () => {
   const content = JSON.stringify(section);
   assert.match(content, /4 model requests/);
   assert.doesNotMatch(content, /Execution 1|Request 1/);
+});
+
+test('the role breakdown uses complete persisted usage when history is unavailable', () => {
+  const usage = {
+    requests: 2, input: { count: 2, amount: 7 }, cached: { count: 2, amount: 2 },
+    output: { count: 2, amount: 5 }, tokens: { count: 2, amount: 12 }, usd: { count: 1, amount: 0.01 }
+  };
+  const mission = { modelTotals: usage, agentTotals: { QA: { ...usage, executions: 1 } } };
+  assert.deepEqual(rows(render([], mission)), [['QA', '1', '7', '2', '5', '12', '$0.01+']]);
 });
 
 test('usage distinguishes a known subtotal from unavailable metrics', () => {
