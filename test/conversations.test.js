@@ -1070,6 +1070,25 @@ test('an issue URL embedded in an explicit work request initiates issue-based co
   assert.match(f.factory.list()[0].brief.constraints.join(' '), /#126/);
 });
 
+test('an explicit implementation request with a bare issue number resolves evidence and preserves provenance', async t => {
+  let observed;
+  const issue = { number: 123, title: 'Improve filter persistence', body: 'Keep selected filters after reopening.', url: 'https://github.com/example/workspace/issues/123' };
+  const f = await fixture(t, async (_role, instructions, input, { beforeModel }) => {
+    beforeModel(); observed = { instructions, input };
+    return { action: 'commission', text: 'I will implement the requested issue.', issueNumber: 123,
+      brief: { ...brief, objective: 'Preserve issue requirements', constraints: ['Originating issue: #123'] } };
+  }, async remote => { remote.issue = async number => number === 123 ? issue : undefined; });
+  const thread = await f.create();
+  await f.send(thread.id, 'Let’s implement #123');
+  const conversation = await until(() => f.detail(thread.id), item => item.status !== 'working');
+  assert.deepEqual(observed.input.issues, [issue]);
+  assert.match(observed.instructions, /explicitly asks.*issue/i);
+  assert.equal(conversation.status, 'ready');
+  const [mission] = f.factory.list();
+  assert.equal(mission.originatingIssue, 123);
+  assert.match(mission.brief.constraints.join(' '), /#123/);
+});
+
 test('an unresolved explicit issue cannot be attached to a commission', async t => {
   const f = await fixture(t, async () => ({ action: 'commission', text: 'I will implement unrelated work.', issueNumber: 999,
     brief: { ...brief, constraints: ['Originating issue: #999'] } }), async remote => { remote.issue = async () => undefined; });
