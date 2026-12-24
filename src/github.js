@@ -123,6 +123,50 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     return true;
   }
 
+  async function* deploymentPages(path, params, signal) {
+    const pageSize = 100;
+    for (let page = 1; ; page++) {
+      const query = new URLSearchParams(params);
+      query.set('per_page', String(pageSize));
+      query.set('page', String(page));
+      const entries = await read(() => api(`${path}?${query}`, signal), signal);
+      yield* entries;
+      if (entries.length < pageSize) return;
+    }
+  }
+
+  const terminalDeployment = status => ['success', 'failure', 'error'].includes(status?.state);
+  const deploymentOutcome = status => {
+    if (!terminalDeployment(status) && status?.state !== 'inactive') return;
+    const state = status.state === 'inactive' ? 'unconfirmed' : status.state === 'success' ? 'success' : 'failed';
+    return { state, githubState: status.state, url: status.log_url || status.environment_url };
+  };
+  async function findDeploymentStatus(path, before, signal) {
+    const cutoff = Date.parse(before);
+    for await (const status of deploymentPages(path, undefined, signal)) {
+      if (terminalDeployment(status) && (!before || Date.parse(status.created_at) <= cutoff)) return status;
+    }
+  }
+  async function lookupDeployment(mergeCommit, { signal = AbortSignal.timeout(2000), before } = {}) {
+    const query = new URLSearchParams({ sha: mergeCommit, environment: deploymentEnvironment });
+    if (before) {
+      const cutoff = Date.parse(before);
+      for await (const deployment of deploymentPages('deployments', query, signal)) {
+        if (!(Date.parse(deployment.created_at) <= cutoff)) continue;
+        const status = await findDeploymentStatus(`deployments/${deployment.id}/statuses`, before, signal);
+        if (status) return deploymentOutcome(status);
+      }
+      return;
+    }
+    const [deployment] = await read(() => api(`deployments?${query}`, signal), signal);
+    if (!deployment) return;
+    const path = `deployments/${deployment.id}/statuses`;
+    const statuses = await read(() => api(path, signal), signal);
+    const [latest] = statuses;
+    if (latest?.state !== 'inactive') return deploymentOutcome(latest);
+    return deploymentOutcome(statuses.find(terminalDeployment) ?? await findDeploymentStatus(path, undefined, signal) ?? latest);
+  }
+
   return {
     remote: `https://github.com/${repository}.git`,
     ...(assuranceWorkflow && {
@@ -130,6 +174,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       checkAssuranceStatus: (candidate, key, { signal } = {}) =>
         readCheckStatus(() => assuranceRun(candidate, key, signal), { signal, deferPending: true, deadline: Date.now() + waitMs })
     }),
+    ...(deploymentEnvironment && { lookupDeployment, deploymentEnvironment, deploymentWaitMs: waitMs }),
     lookup: (number, options = {}) => readCheckStatus(() => view(number, options), {
       ...options, deadline: Date.now() + waitMs
     }),
@@ -330,17 +375,10 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     },
     async deployment(mergeCommit, { signal } = {}) {
       if (!deploymentEnvironment) return { state: 'not-configured' };
-      const query = new URLSearchParams({ sha: mergeCommit, environment: deploymentEnvironment });
       const deadline = Date.now() + waitMs;
       do {
-        const deployments = await read(() => api(`deployments?${query}`, signal), signal);
-        if (deployments.length) {
-          const [status] = await read(() => api(`deployments/${deployments[0].id}/statuses`, signal), signal);
-          if (['success', 'failure', 'error', 'inactive'].includes(status?.state)) {
-            const result = status.state === 'inactive' ? 'unconfirmed' : status.state === 'success' ? 'success' : 'failed';
-            return { state: result, githubState: status.state, url: status.log_url || status.environment_url };
-          }
-        }
+        const result = await lookupDeployment(mergeCommit, { signal });
+        if (result) return result;
         await delay(Math.min(pollMs, Math.max(0, deadline - Date.now())), undefined, { signal });
       } while (Date.now() < deadline);
       return { state: 'unconfirmed' };
