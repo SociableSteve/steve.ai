@@ -429,6 +429,7 @@ test('a verified unchanged base satisfies the mission without a PR', async (t) =
   const mission = await waitFor(factory, await submit(url), ['satisfied']);
   assert.equal(mission.candidate, initial);
   assert.equal(mission.assurance.candidate, initial);
+  assert.equal(mission.outcome.summary, 'Verified that main already satisfies the brief.');
   assert.ok(!calls.includes('Publish'));
 });
 
