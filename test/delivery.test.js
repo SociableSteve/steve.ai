@@ -330,11 +330,11 @@ async function fixture(t, {
         'new-review-during-acceptance', 'publication-scan-timeout'].includes(requestedChanges) ||
         requestedChanges === 'subset-during-qa' && !input.reviewFeedback?.comments.length ||
         requestedChanges === 'repair-follow-up' && engineeringInputs.length === 3;
-      const reviewEvidence = input.reviewFeedback && (!advanceDuringPublication || engineeringInputs.length > 1) &&
+      const reviewEvidence = input.reviewFeedback && reviewed && (!advanceDuringPublication || engineeringInputs.length > 1) &&
         (await readFile(join(directory, 'rounding.txt'), 'utf8')).includes('rounding boundary');
       return { passed: answer === (unchanged ? '42' : '43'), findings: `Saw ${answer}`, verification: 'Read answer.txt',
         gaps: (qaPasses?.[qaDirectories.length - 1] ?? !browserGap) ? [] : ['Could not verify form submission in Chromium'],
-        ...(input.reviewFeedback && { reviewAddressed: reviewed && reviewEvidence })
+        ...(input.reviewFeedback && { reviewAddressed: reviewEvidence })
       };
     },
     remote: {
