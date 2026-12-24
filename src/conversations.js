@@ -119,6 +119,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
   const unsaved = new Map();
   const uncertainReplies = new Map(store.unresolvedReplies?.());
   const savedJournals = new Map([...uncertainReplies].map(([id, outcome]) => [id, outcome?.event?.replyAttemptId]));
+  const stagedJournals = new Set();
   const reconcileAfter = new Map();
   const interrupted = new Map();
   const evidenceRetries = new Map();
@@ -593,6 +594,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
       store.saveUnresolvedReply(id, outcome);
       savedJournals.set(id, attemptId);
     } catch (error) {
+      if (error.journalRetained) stagedJournals.add(id);
       console.error(`Could not retain conversation outcome ${id}: ${error.message}`);
     }
   }
@@ -618,8 +620,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         uncertainReplies.delete(id);
         reconcileAfter.delete(id);
         clearReplyJournal(id);
-        if (!initializing && !closed && saved && !pending.has(id) && !saved.deferredReplyEvent &&
-            (saved.status === 'working' || saved.providerEvidencePending)) recoverInterrupted(saved);
+        finishReconciledReply(saved);
         return true;
       }
       uncertainReplies.set(id, outcome);
@@ -643,17 +644,23 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
     uncertainReplies.delete(id);
     reconcileAfter.delete(id);
     clearReplyJournal(id);
-    if (saved && !closed && !initializing && !pending.has(id) && !saved.deferredReplyEvent && !saved.safeReplyRecovery &&
-        (saved.status === 'working' || saved.providerEvidencePending)) recoverInterrupted(saved);
-    else if (saved) finishDelayedRecovery(saved);
+    finishReconciledReply(saved);
     return true;
   }
 
+  function finishReconciledReply(saved) {
+    if (!saved || initializing || closed || pending.has(saved.id)) return;
+    if (saved.deferredReplyEvent && !saveReplyEvent(saved, saved.deferredReplyEvent)) return;
+    if (saved.safeReplyRecovery) finishDelayedRecovery(saved);
+    else if (saved.status === 'working' || saved.providerEvidencePending) recoverInterrupted(saved);
+  }
+
   function clearReplyJournal(id) {
-    if (!savedJournals.has(id)) return;
+    if (!savedJournals.has(id) && !stagedJournals.has(id)) return;
     try {
       store.removeUnresolvedReply(id);
       savedJournals.delete(id);
+      stagedJournals.delete(id);
     } catch (error) {
       console.error(`Could not remove resolved conversation outcome ${id}: ${error.message}`);
     }
