@@ -251,7 +251,7 @@ test('changes requested expose blocking review summaries and unresolved current 
     assert.equal(error.failure.feedbackTruncated, true);
     return true;
   });
-  assert.equal(pages, 4);
+  assert.equal(pages, 6);
 });
 
 test('review feedback read after approval does not trigger remediation', async () => {
@@ -426,6 +426,33 @@ test('a thread reopening after an observed resolution requires a new review asse
   await assert.rejects(remote.waitForChecks(1, branch, candidate, {
     deferReview: true, addressedReviewRevisions: ['comment:', 'review:']
   }), error => error.failure?.kind === 'github-review-changes' && error.failure.revisions.includes('comment:'));
+});
+
+test('a paginated metadata scan retries if an earlier thread gains a comment between pages', async () => {
+  let firstPageReads = 0;
+  let replyAdded = false;
+  const pull = {
+    ...checked, reviewDecision: 'CHANGES_REQUESTED',
+    latestOpinionatedReviews: { nodes: [{ id: 'review', state: 'CHANGES_REQUESTED', author: { login: 'reviewer' } }] }
+  };
+  const note = id => ({ id, author: { login: 'reviewer' } });
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], pollMs: 1, waitMs: 500,
+    async execute(_file, args) {
+      const after = args.includes('after=next-page');
+      if (after) replyAdded = true;
+      else firstPageReads++;
+      const nodes = after ? [] : [{ id: 'first', comments: { nodes: [
+        note('original'), ...(replyAdded ? [note('new-reply')] : [])
+      ] } }];
+      return JSON.stringify({ data: { repository: { pullRequest: { ...pull, reviewThreads: {
+        nodes, pageInfo: { hasNextPage: !after, endCursor: 'next-page' }
+      } } } } });
+    }
+  });
+  const feedback = await remote.refreshReviewFeedback(1, branch, candidate, { metadataOnly: true });
+  assert.equal(firstPageReads, 4);
+  assert.deepEqual(feedback.revisions, ['new-reply:', 'original:', 'review:']);
 });
 
 test('a failed feedback lookup rechecks the current GitHub decision before remediation', async () => {

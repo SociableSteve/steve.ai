@@ -4,6 +4,7 @@ import { run } from './process.js';
 const assuranceCheck = 'factory/independent-assurance';
 const successful = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 const unsuccessful = new Set(['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STALE', 'STARTUP_FAILURE']);
+const reviewScanAttempts = 3;
 const failure = (kind, message, evidence = {}) => Object.assign(new Error(message), { failure: { kind, ...evidence } });
 const transientRead = error => /HTTP 50[0234]\b|connection reset|TLS handshake timeout|i\/o timeout|temporary failure/i
   .test(error.message);
@@ -71,7 +72,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
   const failedCheckDetails = (rollup, { signal } = {}) => Promise.all(
     failedChecks(describeChecks(rollup), checks).slice(0, 4).map(check => addAnnotations(check, signal))
   );
-  async function reviewFeedback(number, branch, candidate, signal, metadataOnly = false) {
+  async function reviewFeedback(number, branch, candidate, signal, metadataOnly = false, confirmPagination = true) {
     const [owner, name] = repository.split('/');
     const query = `query($owner:String!,$name:String!,$number:Int!,$after:String) {
       repository(owner:$owner,name:$name) {
@@ -123,6 +124,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     let after;
     let metadataIncomplete = false;
     let extraCommentPages = 0;
+    let threadPages = 0;
     async function loadThread(thread, reviewers) {
       const collected = [];
       let connection = thread.comments;
@@ -151,6 +153,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     }
     try {
       for (let page = 0; page < 3; page++) {
+        threadPages++;
         const response = await read(() => gh(['api', 'graphql', '-f', `query=${query}`,
           ...pullArgs,
           ...(after ? ['-f', `after=${after}`] : [])], signal), signal);
@@ -173,7 +176,15 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         if (!after) break;
       }
       metadataIncomplete ||= Boolean(after);
-      if (metadataOnly) return { revisions: [...reviews, ...comments].map(revision).sort(), metadataIncomplete };
+      if (metadataOnly) {
+        const revisions = [...reviews, ...comments].map(revision).sort();
+        if (confirmPagination && !metadataIncomplete && (threadPages > 1 || extraCommentPages > 0)) {
+          const confirmation = await reviewFeedback(number, branch, candidate, signal, true, false);
+          if (confirmation.changed || confirmation.feedbackUnavailable) return confirmation;
+          if (confirmation.metadataIncomplete || JSON.stringify(confirmation.revisions) !== JSON.stringify(revisions)) return unstable;
+        }
+        return { revisions, metadataIncomplete };
+      }
       const feedbackOmitted = reviews.length > 5 || comments.length > 8;
       let truncated = metadataIncomplete || feedbackOmitted;
       const selectedReviews = reviews.slice(0, 5);
@@ -295,11 +306,12 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     failedCheckDetails,
     async refreshReviewFeedback(number, branch, candidate, { signal, timeoutMs = waitMs, metadataOnly = false } = {}) {
       return withReviewBudget(number, Date.now() + timeoutMs, signal, async reviewSignal => {
-        for (;;) {
+        for (let attempt = 0; attempt < reviewScanAttempts; attempt++) {
           const feedback = await reviewFeedback(number, branch, candidate, reviewSignal, metadataOnly);
           if (!feedback.snapshotChanged) return feedback;
-          await delay(Math.min(25, pollMs), undefined, { signal: reviewSignal });
+          if (attempt + 1 < reviewScanAttempts) await delay(Math.min(250 * 2 ** attempt, pollMs), undefined, { signal: reviewSignal });
         }
+        return { feedbackUnavailable: true };
       });
     },
     async reviewDetails({ number, headRefOid }, { signal } = {}) {
@@ -451,8 +463,8 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
                 reviewStillActive = await refreshChecks();
               }
               if (!reviewStillActive) return { changed: true };
-              while (feedback.snapshotChanged && failed.length) {
-                await delay(Math.min(25, pollMs), undefined, { signal: reviewSignal });
+              for (let attempt = 1; feedback.snapshotChanged && failed.length && attempt < reviewScanAttempts; attempt++) {
+                await delay(Math.min(250 * 2 ** (attempt - 1), pollMs), undefined, { signal: reviewSignal });
                 feedback = await reviewFeedback(number, branch, candidate, reviewSignal);
                 if (!await refreshChecks()) return { changed: true };
               }

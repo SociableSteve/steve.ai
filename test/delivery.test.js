@@ -64,6 +64,7 @@ async function fixture(t, {
   let oneThreadResolved = false;
   let newThreadAdded = false;
   let reviewReadUnavailable = requestedChanges === 'ci-only-first';
+  let publicationReviewReads = 0;
   let repairedChecksReady = false;
   const feedback = {
     reviews: [{ reviewer: 'reviewer', body: 'Add evidence for the edge case.' }],
@@ -205,7 +206,7 @@ async function fixture(t, {
         assert.equal(Object.hasOwn(input, 'assessmentFailure'), false);
         assert.ok(!readOnly);
         if (input.reviewFeedback) {
-          assert.ok(['fix', 'no-op', 'withdraw-after-edit', 'blank-after-thread-resolved', 'new-review-during-acceptance',
+          assert.ok(['fix', 'no-op', 'withdraw-after-edit', 'blank-after-thread-resolved', 'new-review-during-acceptance', 'publication-scan-timeout',
             'subset-after-edit', 'subset-during-qa', 'repair-follow-up', 'new-during-qa', 'excerpt-during-qa', 'ci-only'].includes(requestedChanges));
           assert.deepEqual(input.reviewFeedback, feedback);
           if (requestedChanges !== 'no-op') await writeFile(join(directory, 'rounding.txt'), 'Documented rounding boundary.\n');
@@ -320,7 +321,7 @@ async function fixture(t, {
       if (requestedChanges === 'subset-during-qa' && input.reviewFeedback?.comments.length) oneThreadResolved = true;
       if (['new-during-qa', 'excerpt-during-qa'].includes(requestedChanges) && input.reviewFeedback) newThreadAdded = true;
       const reviewed = ['fix', 'subset-after-edit', 'new-during-qa', 'excerpt-during-qa', 'ci-only',
-        'new-review-during-acceptance'].includes(requestedChanges) ||
+        'new-review-during-acceptance', 'publication-scan-timeout'].includes(requestedChanges) ||
         requestedChanges === 'subset-during-qa' && !input.reviewFeedback?.comments.length ||
         requestedChanges === 'repair-follow-up' && engineeringInputs.length === 3;
       return { passed: answer === (unchanged ? '42' : '43'), findings: `Saw ${answer}`, verification: 'Read answer.txt',
@@ -353,9 +354,12 @@ async function fixture(t, {
         };
       },
       hasFailedChecks: current => current.failingReviewChecks,
-      async refreshReviewFeedback(number, branch, candidate) {
+      async refreshReviewFeedback(number, branch, candidate, { timeoutMs } = {}) {
         assert.equal(number, 1);
         assert.deepEqual({ branch, candidate }, publishedCandidate);
+        if (requestedChanges === 'publication-scan-timeout' && timeoutMs === 20_000 && ++publicationReviewReads === 1) {
+          throw Object.assign(new Error('GitHub review read timed out'), { failure: { kind: 'github-review-recheck-timeout' } });
+        }
         if (reviewReadUnavailable) return { feedbackUnavailable: true };
         return reviewDecision === 'CHANGES_REQUESTED' ? activeFeedback() : { changed: true };
       },
@@ -476,6 +480,7 @@ async function fixture(t, {
     return target;
   }
   return { factory, calls, actualModels, git, remote, initial, url, restart, restartAfterShutdown, advanceTarget, qaInputs, engineeringInputs,
+    getPublicationReviewReads: () => publicationReviewReads,
     approveReview() { reviewDecision = 'APPROVED'; },
     passRepairedChecks() { repairedChecksReady = true; },
     denyNextRead() { denyNextTargetRead = true; },
@@ -1126,6 +1131,16 @@ test('new feedback during final acceptance is independently assessed before publ
   assert.equal(calls.includes('Merge'), false);
 });
 
+test('a publication scan timeout retries the scan without repeating independent QA', async t => {
+  const { factory, url, qaInputs, passRepairedChecks, getPublicationReviewReads } =
+    await fixture(t, { requestedChanges: 'publication-scan-timeout' });
+  passRepairedChecks();
+  const waiting = await waitFor(factory, await submit(url), ['awaiting-review', 'blocked']);
+  assert.equal(waiting.status, 'awaiting-review', JSON.stringify(waiting.blocker));
+  assert.ok(getPublicationReviewReads() >= 2);
+  assert.equal(qaInputs.length, 2);
+});
+
 test('resolving one thread does not drop the remaining blocking review from QA', async t => {
   const { factory, url, qaInputs, passRepairedChecks, approveReview } = await fixture(t, { requestedChanges: 'subset-after-edit' });
   const id = await submit(url);
@@ -1364,7 +1379,10 @@ test('factory publication reconciles a real same-target conflict, refreshes QA, 
 
   const factory = createFactory({ data, repository: 'owner/test', base: 'main', agent, remote: {
     remote: remoteDir,
-    async lookup() { return { state: 'OPEN' }; },
+    async lookup(branch) {
+      assert.ok(published.has(branch));
+      return { number: branch, state: 'OPEN', headRefOid: published.get(branch), headRefName: branch, baseRefName: 'main' };
+    },
     async publish({ branch, candidate, assurance }) {
       assert.equal(assurance.candidate, candidate);
       published.set(branch, candidate);
