@@ -328,6 +328,27 @@ test('long run logs render a recent window and search or download the full histo
   assert.deepEqual((await download.json()).events, events);
 });
 
+test('an open mission history retries a temporary read failure on background refresh', async t => {
+  const id = 'retry-history';
+  const server = web({
+    listSummaries: () => [{ id, status: 'delivered', brief: { objective: 'A recoverable history' } }],
+    history: () => ({ id, events: [{ at: '2026-12-23T20:00:00Z', role: 'Engineering', message: 'Recovered log event' }] })
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route('**/api/missions/retry-history/details', route => route.abort(), { times: 1 });
+  await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
+  await page.getByText('Mission details and execution history', { exact: true }).click();
+  const outage = page.getByText(/^Could not load mission history/);
+  await outage.waitFor();
+  await page.getByText(/^View full run log/).click();
+  await page.getByText(/Engineering · Recovered log event/).waitFor({ timeout: 5000 });
+  assert.equal(await outage.isVisible(), false);
+});
+
 test('mission filters narrow the list and direct links reveal a filtered mission', async t => {
   const missions = [
     { id: 'building', status: 'implementation', brief: { objective: 'Build the report' } },

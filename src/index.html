@@ -440,6 +440,11 @@
     const maxLength = 88;
     return concise.length > maxLength ? concise.slice(0, maxLength - 1).trimEnd() + '…' : concise;
   }
+  function refreshOpenDetails(id, view) {
+    if (view.details.open && (view.detailErrorScope !== 'latest' || view.detailRetryAt <= Date.now())) {
+      void loadDetails(id, view);
+    }
+  }
   async function loadDetails(id, view, scope = 'latest') {
     if (view.detailPromise) {
       if (scope === 'latest') return view.detailPromise;
@@ -453,7 +458,6 @@
     const end = start + previous.length;
     const latest = scope === 'latest';
     if (latest ? view.detailLoaded && view.detailRevision === revision : !start) return;
-    view.detailError = null;
     view.detailPromise = (async () => {
       try {
         const bounded = scope === 'older' || (latest && savedResourceTotals(view.mission));
@@ -463,8 +467,11 @@
         if (bounded) query.push('limit=' + logPageSize);
         const suffix = query.length ? '?' + query.join('&') : '';
         const response = await fetch(`/api/missions/${encodeURIComponent(id)}/details${suffix}`, { signal: requestSignal() });
+        if (!response.ok) {
+          const error = await response.json().catch(() => null);
+          throw Object.assign(new Error(error?.error ?? 'Could not load mission details'), { status: response.status });
+        }
         const value = await response.json();
-        if (!response.ok) throw new Error(value.error ?? 'Could not load mission details');
         if (value.id !== id || !Array.isArray(value.events)) throw new Error('Invalid mission details response');
         if (bounded && (!Number.isSafeInteger(value.after) || !Number.isSafeInteger(value.total))) {
           throw new Error('Invalid mission history page');
@@ -481,6 +488,10 @@
           view.matchedEvents = [];
         }
         view.detailLoaded = true;
+        view.detailError = null;
+        view.detailErrorScope = undefined;
+        view.detailRetryAt = undefined;
+        view.detailFailures = 0;
         if (scope !== 'older') {
           const through = (view.detail.after ?? 0) + view.detail.events.length;
           view.detailRevision = through < value.total ? null : revision;
@@ -488,6 +499,11 @@
         if (articles.get(id) === view) render(view.mission, true);
       } catch (failure) {
         view.detailError = failure.message;
+        view.detailErrorScope = scope;
+        if (latest && (failure.status === undefined || failure.status === 408 || failure.status === 429 || failure.status >= 500)) {
+          view.detailFailures = Math.min((view.detailFailures ?? 0) + 1, 5);
+          view.detailRetryAt = Date.now() + Math.min(1000 * 2 ** (view.detailFailures - 1), 15_000);
+        } else view.detailRetryAt = undefined;
         if (view.details.open && articles.get(id) === view) render(view.mission, true);
       } finally { view.detailPromise = null; }
     })();
@@ -571,7 +587,7 @@
     let view = articles.get(mission.id);
     const summaryKey = JSON.stringify(mission);
     if (!force && view?.summaryKey === summaryKey) {
-      if (view.details.open && !view.detailError) loadDetails(mission.id, view);
+      refreshOpenDetails(mission.id, view);
       return;
     }
     if (!view) {
@@ -810,13 +826,18 @@
     }
     view.renderedUsageKey = usageKey;
     view.renderedDetail = view.detail;
-    if (view.detailError && !view.detailErrorNode) {
-      view.detailErrorNode = add(view.details, 'p', 'Could not load mission history: ' + view.detailError);
-    } else if (!view.detailError && view.detailErrorNode) {
+    if (view.detailError) {
+      if (!view.detailErrorNode) {
+        view.detailErrorNode = add(view.details, 'p');
+        view.detailErrorNode.setAttribute('role', 'status');
+      }
+      const retry = view.detailRetryAt ? ' Retrying…' : '';
+      setRefreshStatus(view.detailErrorNode, 'Could not load mission history: ' + view.detailError + retry);
+    } else if (view.detailErrorNode) {
       view.detailErrorNode.remove();
       view.detailErrorNode = null;
     }
-    if (!force && view.details.open && !view.detailError) loadDetails(mission.id, view);
+    if (!force) refreshOpenDetails(mission.id, view);
     if (mission.pr?.url?.startsWith('https://github.com/')) {
       view.link.hidden = false;
       view.link.href = mission.pr.url;
