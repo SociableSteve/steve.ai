@@ -345,13 +345,43 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       return failedChecks(describeChecks(current.statusCheckRollup), checks).some(check => !assuranceKey || check.name !== assuranceCheck);
     },
     async publish({ branch, candidate, brief, id }, { signal } = {}) {
-      const existing = await read(() => pr('list', [
-        '--head', branch, '--base', base, '--state', 'all', '--json', 'number'
-      ], signal), signal);
-      const number = existing[0]?.number ?? Number(new URL(await pr('create', [
-        '--head', branch, '--base', base, '--title', brief.objective.slice(0, 200),
-        '--body', `Factory mission ${id}\n\nVerified candidate: \`${candidate}\`\n\n${brief.requirements.map(item => `- ${item}`).join('\n')}`
-      ], signal)).pathname.split('/').at(-1));
+      const linked = pull => pull.headRefName === branch && pull.baseRefName === base && pull.isCrossRepository === false;
+      const exact = pull => linked(pull) && pull.state === 'OPEN' && pull.headRefOid === candidate;
+      const find = async () => (await read(() => pr('list', [
+        '--head', branch, '--base', base, '--state', 'all',
+        '--json', 'number,headRefOid,headRefName,baseRefName,isCrossRepository,state'
+      ], signal), signal)).filter(linked);
+      const existing = await find();
+      const known = existing.find(pull => pull.state === 'OPEN') ?? existing[0];
+      if (known) return view(known.number, { signal });
+
+      let number;
+      try {
+        const created = await pr('create', [
+          '--head', branch, '--base', base, '--title', brief.objective.slice(0, 200),
+          '--body', `Factory mission ${id}\n\nVerified candidate: \`${candidate}\`\n\n${brief.requirements.map(item => `- ${item}`).join('\n')}`
+        ], signal);
+        number = Number(new URL(created).pathname.split('/').at(-1));
+        if (!Number.isSafeInteger(number) || number < 1) throw new Error('GitHub did not return a pull request number');
+      } catch (publicationError) {
+        // A failed response can arrive after GitHub has opened the PR.
+        signal?.throwIfAborted();
+        try {
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const found = (await find()).find(exact);
+            if (found) {
+              const confirmed = await view(found.number, { signal });
+              signal?.throwIfAborted();
+              if (confirmed.number === found.number && exact(confirmed)) return { ...confirmed, recoveredPublication: true };
+              break;
+            }
+            if (attempt < 2) await delay(Math.min(pollMs, 1000), undefined, { signal });
+          }
+        } catch {
+          signal?.throwIfAborted();
+        }
+        throw publicationError;
+      }
       return view(number, { signal });
     },
     async waitForChecks(number, branch, candidate, {

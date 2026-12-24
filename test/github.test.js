@@ -12,6 +12,49 @@ const checked = {
   statusCheckRollup: [{ name: 'test', conclusion: 'SUCCESS' }]
 };
 
+test('a lost PR creation response is recovered through a fresh read without creating twice', async () => {
+  const calls = [];
+  let lists = 0;
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], pollMs: 1,
+    async execute(_file, args) {
+      const action = args[1];
+      calls.push(action);
+      if (action === 'create') throw new Error('Connection reset after PR creation');
+      if (action === 'list') return JSON.stringify(++lists < 3 ? [] : [
+        { ...checked, number: 8, isCrossRepository: true }, checked
+      ]);
+      assert.equal(action, 'view');
+      assert.equal(args[2], '1');
+      return JSON.stringify(checked);
+    }
+  });
+  const result = await remote.publish({ branch, candidate, brief: { objective: 'Report fix', requirements: ['Update docs'] }, id: 'mission' });
+  assert.deepEqual(result, { ...checked, recoveredPublication: true });
+  assert.deepEqual(calls, ['list', 'create', 'list', 'list', 'view']);
+});
+
+test('an ambiguous PR creation stays unconfirmed when the candidate changes before the fresh read', async () => {
+  let creates = 0;
+  const publicationError = new Error('Connection reset after PR creation');
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'],
+    async execute(_file, args) {
+      if (args[1] === 'create') {
+        creates++;
+        throw publicationError;
+      }
+      if (args[1] === 'list') return JSON.stringify(creates ? [checked] : []);
+      assert.equal(args[1], 'view');
+      return JSON.stringify({ ...checked, headRefOid: target });
+    }
+  });
+  await assert.rejects(remote.publish({
+    branch, candidate, brief: { objective: 'Report fix', requirements: ['Update docs'] }, id: 'mission'
+  }), error => error === publicationError);
+  assert.equal(creates, 1);
+});
+
 test('a temporary GitHub read failure retries without restarting the CI wait or doing a write', async () => {
   const calls = [];
   const remote = github({
