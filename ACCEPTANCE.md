@@ -39,6 +39,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Conversation independence | Independent histories can progress concurrently. A conversation can commission multiple linked missions, and the PO can inspect their pull requests without starting another mission. |
 | Find a conversation | Search filters the conversation list by title, repository or branch while the open transcript remains available. Clearing the search restores all conversations. |
 | Long execution history | Mission Control renders recent events first. Older events can be revealed in batches, search covers the full history, and the complete log remains downloadable. |
+| Model usage by role | The role breakdown uses persisted model and execution totals, including for historical missions. It remains available during a run-log read failure. A rolled-back event write leaves the totals unchanged. |
 | Workspace data read failure | A failed conversation or mission list request reports a temporary error. The factory continues serving other requests and the list can recover on refresh. |
 | Temporary refresh failure | Live updates report the outage separately from conversation reply and send errors. Previously loaded transcripts and mission cards stay visible, and refresh resumes automatically when the service recovers. |
 | Conversation drafts | Unsent messages survive switching conversations and reloading the same browser tab. A failed send keeps the draft and leaves its error visible during background refresh. A successful send clears the submitted text. |

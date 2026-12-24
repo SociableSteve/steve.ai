@@ -10,6 +10,7 @@ export function isActivity(message) { return !quietEvents.has(message); }
 export function missionStore(data, prices = modelPrices()) {
   const pricingSignature = createHash('sha256')
     .update(JSON.stringify([...prices].sort(([a], [b]) => a.localeCompare(b))))
+    .update('agent execution counts v1')
     .digest('hex');
   const db = new DatabaseSync(join(data, 'missions.sqlite'));
   db.exec(`
@@ -92,8 +93,8 @@ export function missionStore(data, prices = modelPrices()) {
         save(mission);
       });
     }
-    // Reprice historical events without rewriting their evidence. A price-card
-    // change must be reflected in both the detailed history and the summaries.
+    // Recompute historical summaries after a rate or aggregation change while
+    // keeping the original evidence available in the run log.
     const staleTotals = db.prepare(`
       SELECT id FROM mission
       WHERE json_extract(body, '$.pricingSignature') IS NOT ?
@@ -141,15 +142,17 @@ export function missionStore(data, prices = modelPrices()) {
     save,
     append(mission, events, conversation) {
       const pricedEvents = events.map(priced);
-      mission.modelTotals = accumulateModelTotals(mission.modelTotals, pricedEvents);
-      mission.agentTotals = accumulateAgentTotals(mission.agentTotals, pricedEvents);
+      const modelTotals = accumulateModelTotals(structuredClone(mission.modelTotals), pricedEvents);
+      const agentTotals = accumulateAgentTotals(structuredClone(mission.agentTotals), pricedEvents);
       transaction(() => {
         if (conversation) saveConversation(conversation);
-        save(mission);
+        save({ ...mission, modelTotals, agentTotals });
         for (const [index, event] of events.entries()) {
           insertEvent.run(mission.id, mission.events.length + index + 1, JSON.stringify(event));
         }
       });
+      mission.modelTotals = modelTotals;
+      mission.agentTotals = agentTotals;
       for (const event of events) mission.events.push(event);
     },
     close: () => db.close()
