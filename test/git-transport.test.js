@@ -57,3 +57,38 @@ test('Git retains the CLI credential helper without an explicit token and redact
     failure: { kind: 'github-git-authentication', operation: 'push' }
   });
 });
+
+test('one credential challenge retries a scoped target read with the same authority', async () => {
+  const calls = [];
+  const git = gitTransport(remote, {
+    environment: { GH_TOKEN: token },
+    execute(_file, args, { env }) {
+      calls.push({ args, auth: env.STEVE_GIT_AUTHORIZATION });
+      if (calls.length === 1) throw new Error("fatal: could not read Username for 'https://github.com': terminal prompts disabled");
+      return 'verified-target';
+    }
+  });
+  assert.equal(await git(['ls-remote', '--exit-code', '--', remote, 'refs/heads/main']), 'verified-target');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].auth, calls[1].auth);
+  assert.deepEqual(calls[0].args.slice(-5), calls[1].args.slice(-5));
+  assert.ok(calls[1].args.includes('http.version=HTTP/1.1'));
+});
+
+test('a definitive auth denial is reported immediately and a failed challenge retries only once', async () => {
+  let calls = 0;
+  let ambiguous = false;
+  const git = gitTransport(remote, {
+    environment: {},
+    execute() {
+      calls++;
+      throw new Error(ambiguous ? 'fatal: could not read Username' : 'Invalid username or token');
+    }
+  });
+  const args = ['fetch', '--no-tags', '--', remote, 'refs/heads/main'];
+  await assert.rejects(git(args), { failure: { kind: 'github-git-authentication', operation: 'fetch' } });
+  assert.equal(calls, 1);
+  ambiguous = true;
+  await assert.rejects(git(args), { failure: { kind: 'github-git-authentication', operation: 'fetch' } });
+  assert.equal(calls, 3);
+});
