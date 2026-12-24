@@ -269,7 +269,8 @@ test('long run logs render a recent window and search or download the full histo
   const events = Array.from({ length: 204 }, (_, index) => ({ at: '2026-12-23T20:00:00Z',
     role: index < 10 ? 'QA' : 'Engineering', message: `Turn ${index}`,
     evidence: { output: index === 0 ? 'hidden earlier evidence' : 'expected output' } }));
-  const mission = { id, status: 'delivered', brief: { objective: 'Exercise a long run log' }, events };
+  const mission = { id, status: 'delivered', brief: { objective: 'Exercise a long run log' }, events,
+    modelTotals: { requests: 0 }, agentTotals: {} };
   const server = web({
     listSummaries: () => [{ ...mission, events: undefined, eventCount: events.length }],
     history: (_id, after) => ({ ...mission, after, events: events.slice(after) }),
@@ -280,6 +281,11 @@ test('long run logs render a recent window and search or download the full histo
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  const requests = [];
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith('/details')) requests.push(url.search);
+  });
   await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
   await page.getByText('Mission details and execution history', { exact: true }).click();
   await page.getByText(/^View full run log/).click();
@@ -289,7 +295,18 @@ test('long run logs render a recent window and search or download the full histo
   assert.equal(await entries.count(), 100);
   assert.match(await entries.first().innerText(), /Turn 203/);
   assert.equal(await history.locator('pre').count(), 0);
+  assert.deepEqual(requests, ['?limit=100']);
+  const older = page.getByRole('button', { name: 'Show older events' });
+  await page.route('**/details?before=104&limit=100', route => route.abort(), { times: 1 });
+  await older.click();
+  await page.getByText(/^Could not load mission history/).waitFor();
+  assert.equal(await entries.count(), 100);
+  await older.click();
+  await page.getByText('Showing 200 of 204 events', { exact: true }).waitFor();
+  assert.equal(await entries.count(), 200);
+  assert.ok(requests.includes('?before=104&limit=100'));
   await page.getByLabel('Search log').fill('hidden earlier evidence');
+  await entries.getByText(/QA · Turn 0/).waitFor();
   assert.equal(await entries.count(), 1);
   assert.match(await entries.first().innerText(), /QA · Turn 0/);
   await entries.first().getByText('Evidence', { exact: true }).click();
@@ -302,9 +319,9 @@ test('long run logs render a recent window and search or download the full histo
   await newest.locator('pre').waitFor();
   events.push({ at: '2026-12-23T20:01:00Z', role: 'Runtime', message: 'New activity while viewing the log' });
   await history.getByText(/New activity while viewing the log/).waitFor();
+  assert.ok(requests.includes('?after=204&limit=100'));
   assert.equal(await entries.count(), 100);
   assert.equal(await newest.locator('pre').isVisible(), true);
-  const older = page.getByRole('button', { name: 'Show older events' });
   await older.click();
   assert.equal(await entries.count(), 200);
   await older.click();
@@ -313,6 +330,36 @@ test('long run logs render a recent window and search or download the full histo
   const link = page.getByRole('link', { name: 'Download full run log' });
   const download = await page.request.get(new URL(await link.getAttribute('href'), page.url()).href);
   assert.deepEqual((await download.json()).events, events);
+  await page.getByLabel('Search log').fill('marker in unread tail');
+  await page.getByText('No matching events').waitFor();
+  await page.route('**/details', route => route.abort(), { times: 1 });
+  events.push(...Array.from({ length: 150 }, (_, index) => ({ at: '2026-12-23T20:02:00Z',
+    role: 'Runtime', message: index === 149 ? 'Marker in unread tail' : `Appended turn ${index}` })));
+  await page.getByText('The full history could not be searched', { exact: true }).waitFor();
+  await entries.getByText(/Marker in unread tail/).waitFor();
+  assert.ok(requests.includes('?after=205&limit=100'));
+  assert.equal(requests.filter(suffix => suffix === '').length, 3);
+});
+
+test('an open mission history retries a temporary read failure on background refresh', async t => {
+  const id = 'retry-history';
+  const server = web({
+    listSummaries: () => [{ id, status: 'delivered', brief: { objective: 'A recoverable history' } }],
+    history: () => ({ id, events: [{ at: '2026-12-23T20:00:00Z', role: 'Engineering', message: 'Recovered log event' }] })
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route('**/api/missions/retry-history/details', route => route.abort(), { times: 1 });
+  await page.goto(`http://127.0.0.1:${server.address().port}/#missions`);
+  await page.getByText('Mission details and execution history', { exact: true }).click();
+  const outage = page.getByText(/^Could not load mission history/);
+  await outage.waitFor();
+  await page.getByText(/^View full run log/).click();
+  await page.getByText(/Engineering · Recovered log event/).waitFor({ timeout: 5000 });
+  assert.equal(await outage.isVisible(), false);
 });
 
 test('mission filters narrow the list and direct links reveal a filtered mission', async t => {
@@ -551,6 +598,40 @@ test('conversation search narrows the list without changing the open transcript'
   assert.equal(await page.evaluate(() => document.activeElement.getAttribute('href')), '#conversation/release');
   assert.equal(await transcript.count(), 1);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+});
+
+test('a new Product Owner reply preserves the reading position and offers a jump to the latest message', async t => {
+  const thread = { id: 'long-thread', title: 'Long conversation', status: 'ready', messages: Array.from({ length: 32 }, (_, i) => ({
+    role: i % 2 ? 'Product Owner' : 'Human', text: `Conversation message ${i}`
+  })) };
+  const server = web({ conversation: {
+    list: () => [thread], get: (_id, after) => ({ ...thread, messages: thread.messages.slice(after) })
+  } }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 590, height: 750 } });
+  await page.goto(`http://127.0.0.1:${server.address().port}/#conversation/long-thread`);
+  await page.getByText('Conversation message 31', { exact: true }).waitFor();
+  const content = page.locator('#thread-content');
+  assert.ok(await content.evaluate(node => node.scrollTop > 0));
+  await content.evaluate(node => { node.scrollTop = 0; });
+  const jump = page.getByRole('button', { name: 'Jump to new reply' });
+  assert.equal(await jump.isVisible(), false);
+
+  thread.messages.push({ role: 'Product Owner', text: 'The new reply arrived' });
+  await jump.waitFor({ timeout: 4000 });
+  assert.equal(await content.evaluate(node => node.scrollTop), 0);
+  await jump.click();
+  await jump.waitFor({ state: 'hidden' });
+  assert.ok(await content.evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight < 5));
+  assert.match(await page.locator(':focus').textContent(), /The new reply arrived/);
+
+  thread.messages.push({ role: 'Product Owner', text: 'A reply while already at the bottom' });
+  await page.getByText('A reply while already at the bottom', { exact: true }).waitFor();
+  assert.equal(await jump.isVisible(), false);
+  assert.ok(await content.evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight < 5));
 });
 
 test('a conversational answer sends the question displayed with the linked mission', async t => {
