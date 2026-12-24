@@ -1034,6 +1034,21 @@ test('a Product Owner inspects a linked pull request with a deleted branch, fail
   assert.equal(reply.messages.at(-1).text, 'The workflow differs on the mission branch.');
 });
 
+test('explicit issue work includes resolved issue evidence and asks when it is unavailable', async t => {
+  let observed;
+  const issue = { number: 123, title: 'Improve filter persistence', body: 'Keep selected filters after reopening.' };
+  const f = await fixture(t, async (_role, instructions, input, { beforeModel }) => {
+    beforeModel(); observed = { instructions, input };
+    return { action: 'reply', text: 'Issue #123 is unavailable; what behavior should be implemented?' };
+  }, async remote => { remote.issue = async number => number === 123 ? issue : (() => { throw new Error('missing'); })(); });
+  const thread = await f.create();
+  await f.send(thread.id, 'Let’s work on issue 123');
+  const reply = await until(() => f.detail(thread.id), item => item.status !== 'working');
+  assert.deepEqual(observed.input.issues, [issue]);
+  assert.match(observed.instructions, /explicitly asks.*issue/i);
+  assert.match(reply.messages.at(-1).text, /unavailable/);
+});
+
 test('the Product Owner reads configured-repo issue references as conversation evidence', async t => {
   const lookups = [];
   const issue = { number: 34, title: 'Update filters', url: 'https://github.com/example/workspace/issues/34' };

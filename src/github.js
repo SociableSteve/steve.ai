@@ -595,7 +595,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
     hasFailedChecks(current, { assuranceKey } = {}) {
       return failedChecks(describeChecks(current.statusCheckRollup), checks).some(check => !assuranceKey || check.name !== assuranceCheck);
     },
-    async publish({ branch, candidate, brief, id }, { signal } = {}) {
+    async publish({ branch, candidate, brief, id, originatingIssue }, { signal } = {}) {
       const exact = pull => belongsToMission(pull, branch) && pull.state === 'OPEN' && pull.headRefOid === candidate;
       const known = selectMissionPull(await missionPulls(branch, signal));
       if (known) return view(known.number, { signal });
@@ -604,7 +604,7 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       try {
         const created = await pr('create', [
           '--head', branch, '--base', base, '--title', brief.objective.slice(0, 200),
-          '--body', `Factory mission ${id}\n\nVerified candidate: \`${candidate}\`\n\n${brief.requirements.map(item => `- ${item}`).join('\n')}`
+          '--body', `Factory mission ${id}${Number.isSafeInteger(originatingIssue) && originatingIssue > 0 ? `\n\nCloses #${originatingIssue}` : ''}\n\nVerified candidate: \`${candidate}\`\n\n${brief.requirements.map(item => `- ${item}`).join('\n')}`
         ], signal);
         number = Number(new URL(created).pathname.split('/').at(-1));
         if (!Number.isSafeInteger(number) || number < 1) throw new Error('GitHub did not return a pull request number');

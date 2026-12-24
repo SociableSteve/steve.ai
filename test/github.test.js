@@ -14,12 +14,14 @@ const checked = {
 
 test('a lost PR creation response is recovered through a fresh read without creating twice', async () => {
   const calls = [];
+  let createArgs;
   let lists = 0;
   const remote = github({
     repository: 'example/workspace', base: 'main', checks: ['test'], pollMs: 1,
     async execute(_file, args) {
       const action = args[1];
       calls.push(action);
+      if (action === 'create') createArgs = args;
       if (action === 'create') throw new Error('Connection reset after PR creation');
       if (action === 'list') return JSON.stringify(++lists < 3 ? [] : [
         { ...checked, number: 8, isCrossRepository: true }, checked
@@ -29,8 +31,9 @@ test('a lost PR creation response is recovered through a fresh read without crea
       return JSON.stringify(checked);
     }
   });
-  const result = await remote.publish({ branch, candidate, brief: { objective: 'Report fix', requirements: ['Update docs'] }, id: 'mission' });
+  const result = await remote.publish({ branch, candidate, brief: { objective: 'Report fix', requirements: ['Update docs'] }, id: 'mission', originatingIssue: 123 });
   assert.deepEqual(result, { ...checked, recoveredPublication: true });
+  assert.match(createArgs[createArgs.indexOf('--body') + 1], /Closes #123/);
   assert.deepEqual(calls, ['list', 'create', 'list', 'list', 'view']);
 });
 
