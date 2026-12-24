@@ -391,11 +391,14 @@ test('an uncertain conversation commit cannot overwrite a reply or commission it
   }
 });
 
-test('a journaled reply outcome survives a database read failure through shutdown', async t => {
+test('a reply outcome is journaled when journal writes recover before SQLite reads', async t => {
+  t.mock.method(console, 'error', () => {});
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
   const data = await mkdtemp(join(tmpdir(), 'steve-conversation-outcome-'));
   t.after(() => rm(data, { force: true, recursive: true }));
   const store = missionStore(data);
   let unreadable = false;
+  let journalWritable = false;
   let replies = 0;
   const options = {
     repository: 'example/workspace', base: 'main', maxRunMs: 1000, recoverOnStartup: true,
@@ -414,11 +417,19 @@ test('a journaled reply outcome survives a database read failure through shutdow
     readConversation(id) {
       if (unreadable) throw new Error('Database could not be read');
       return store.readConversation(id);
+    },
+    saveUnresolvedReply(id, outcome) {
+      if (!journalWritable) throw new Error('The journal is temporarily unavailable');
+      store.saveUnresolvedReply(id, outcome);
     }
   } });
   const thread = beforeExit.create();
   beforeExit.submit(thread.id, 'Implement the dashboard filters.');
   await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(store.unresolvedReplies(), []);
+  journalWritable = true;
+  t.mock.timers.tick(5000);
+  assert.equal(store.unresolvedReplies()[0][1].event.evidence.message, 'The delivery transaction could not be saved');
   await beforeExit.close();
   assert.equal(replies, 1);
   assert.equal(store.readConversation(thread.id).status, 'working');
@@ -1370,6 +1381,50 @@ test('shutdown keeps an unconfirmed provider outcome blocked after restart', asy
   assert.throws(() => reopened.conversation.retry(thread.id), /requires review/);
   assert.deepEqual([...reopened.conversation.log(thread.id).events].map(event => event.message),
     ['Model request started', 'Model request interrupted', 'Product Owner reply failed']);
+});
+
+test('shutdown saves a deferred provider response before allowing startup recovery', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'steve-conversation-response-before-shutdown-'));
+  const store = missionStore(data);
+  const entered = Promise.withResolvers();
+  const options = {
+    repository: 'example/workspace', base: 'main', maxRunMs: 1000, recoverOnStartup: true,
+    listMissions: () => [], canResumeMission: () => false
+  };
+  const beforeExit = conversations({
+    ...options,
+    store: {
+      ...store,
+      appendConversationEvent(id, event, updated) {
+        if (event.message === 'Model response') throw new Error('The response event write was interrupted');
+        store.appendConversationEvent(id, event, updated);
+      }
+    },
+    async agent(_role, _instructions, _input, { requestStarted, record, signal }) {
+      requestStarted({ model: 'fixture', turn: 1 });
+      await new Promise(resolve => {
+        signal.addEventListener('abort', resolve, { once: true });
+        entered.resolve();
+      });
+      record('Model response', { model: 'fixture', turn: 1 });
+    }
+  });
+  const { id } = beforeExit.create();
+  beforeExit.submit(id, 'What should the team do next?');
+  await entered.promise;
+  await beforeExit.close();
+  assert.deepEqual([...store.conversationEvents(id)].map(event => event.message),
+    ['Model request started', 'Model response', 'Product Owner reply interrupted']);
+  const reopened = conversations({
+    ...options, store, async agent() { return { action: 'reply', text: 'Recovered using the confirmed outcome.' }; }
+  });
+  t.after(async () => {
+    await reopened.close();
+    store.close();
+    await rm(data, { force: true, recursive: true });
+  });
+  const recovered = await until(() => reopened.get(id), thread => thread.status === 'ready');
+  assert.equal(recovered.messages.length, 2);
 });
 
 test('a provider evidence read error holds that reply for review without blocking startup', async t => {

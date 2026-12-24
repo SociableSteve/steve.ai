@@ -47,6 +47,13 @@ export function estimateModelCost(prices, requestedModel, reportedModel, usage) 
 const requestEvents = new Set(['Model response', 'Model request rejected',
   'Model transport failed', 'Model response could not be decoded', 'Model request interrupted']);
 
+export function providerRequestPending({ message, evidence }) {
+  if (message === 'Model request started') return true;
+  if (['Model request rejected', 'Model response', 'Model response could not be decoded'].includes(message) ||
+      (message === 'Model transport failed' && evidence?.stage === 'request' &&
+        ['ECONNREFUSED', 'EAI_AGAIN'].includes(evidence.code))) return false;
+}
+
 export function accumulateModelTotals(totals, events) {
   const result = totals ?? { requests: 0, input: null, cached: null, output: null, tokens: null, usd: null };
   for (const event of events) {

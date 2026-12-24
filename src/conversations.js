@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { marked } from 'marked';
+import { providerRequestPending } from './models.js';
 import { repositoryGuidanceInstructions } from './repository-guidance.js';
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
@@ -253,7 +254,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
     const replyAttemptId = conversation.activeReplyAttemptId;
     const sourceMessageId = conversation.messages.at(-1)?.id;
     let reply;
-    let requestRecorded = false;
+    let requestPending = false;
     const turnEvents = [];
     try {
       signal.throwIfAborted();
@@ -300,7 +301,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
           },
           requestStarted(evidence) {
             recordStart('Model request started', evidence);
-            requestRecorded = true;
+            requestPending = true;
           },
           toolStarted(evidence) {
             recordStart('Shell command started', evidence);
@@ -308,6 +309,7 @@ export function conversations({ store, agent, repository, base, maxModelCalls, m
           record(message, evidence) {
             const event = { at: new Date().toISOString(), role: 'Product Owner', message, evidence, executionId,
               replyAttemptId, sourceMessageId };
+            requestPending = providerRequestPending(event) ?? requestPending;
             turnEvents.push(event);
             const blocked = reviewRequired(evidence);
             if (blocked) {
@@ -385,8 +387,7 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         ? diagnostics(error.failure, observed?.at ?? storedFailure?.receivedAt) : storedFailure;
       const requiresReview = reviewRequired(failure);
       const cancelled = conversation.cancelRequested === true;
-      const requestUnconfirmed = closed && !cancelled && !requiresReview && requestRecorded &&
-        (providerOutcomeUnconfirmed(conversation.id, replyAttemptId) ?? true);
+      const requestUnconfirmed = closed && !cancelled && !requiresReview && requestPending;
       const blocked = requiresReview || requestUnconfirmed;
       delete conversation.activeReplyAttemptId;
       const interrupted = !blocked && (closed || cancelled);
@@ -498,7 +499,9 @@ https://github.com/${repository}/blob/${inspection.commit}/ and include relevant
         (!unsaved.size && ![...uncertainReplies.values()].some(outcome => outcome?.event?.replyAttemptId))) return;
     persistenceTimer = setTimeout(() => {
       persistenceTimer = undefined;
-      for (const id of uncertainReplies.keys()) resolveReplyCommit(id);
+      for (const [id, outcome] of uncertainReplies) {
+        if (!resolveReplyCommit(id)) journalReplyOutcome(id, outcome);
+      }
       for (const [id, conversation] of unsaved) {
         if (conversation.deferredReplyEvent) {
           saveReplyEvent(conversation, conversation.deferredReplyEvent);

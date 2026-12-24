@@ -481,6 +481,12 @@ test('an authenticated browser can download the full conversation evidence', asy
     page.getByRole('link', { name: 'Download conversation log', exact: true }).click()
   ]);
   assert.deepEqual(JSON.parse(await readFile(await fallback.path(), 'utf8')), content);
+  detailUnavailable = false;
+  await page.getByText('Check the report.', { exact: true }).waitFor();
+  detailUnavailable = true;
+  await page.getByText('The previous outcome is unavailable', { exact: true }).waitFor();
+  await page.route('**/api/conversations', route => route.fulfill({ json: [{ ...thread, logAvailable: false }] }));
+  await page.getByRole('link', { name: 'Download conversation log', exact: true }).waitFor({ state: 'hidden' });
 });
 
 test('conversation search narrows the list without changing the open transcript', async t => {

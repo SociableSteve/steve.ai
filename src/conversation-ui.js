@@ -305,7 +305,8 @@
       const history = thread?.messages?.length ? [...messages, ...thread.messages] : messages;
       renderConversation(offset ? { ...thread, messages: history } : thread);
     } else {
-      renderLogLink(selected?.logAvailable ? selected : undefined);
+      const summary = summaryResult.status === 'fulfilled' ? threads.find(thread => thread.id === id) : undefined;
+      renderLogLink(summary ?? selected ?? undefined);
       const failure = threadResult.reason;
       message = failure?.status ? failure.message : 'Live conversation updates are unavailable. Retrying…';
     }

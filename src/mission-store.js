@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join, parse as parsePath, resolve } from 'node:path';
-import { accumulateAgentTotals, accumulateModelTotals, estimateModelCost, modelPrices } from './models.js';
+import { accumulateAgentTotals, accumulateModelTotals, estimateModelCost, modelPrices, providerRequestPending } from './models.js';
 
 const outcomeName = /^conversation-outcome-([0-9a-f-]{36})\.json$/i;
 const quietEvents = new Set(['Model response', 'Reported delivery outcome', 'Recorded product guidance', 'GitHub check progress changed']);
@@ -73,19 +73,10 @@ export function missionStore(data, prices = modelPrices()) {
     SELECT sequence, body FROM conversation_event WHERE conversation_id = ? AND sequence > ? AND sequence <= ?
     ORDER BY sequence LIMIT 32
   `);
-  const lastProviderEvent = db.prepare(`
-    SELECT json_extract(body, '$.message') AS message FROM conversation_event
+  const replyAttemptEvents = db.prepare(`
+    SELECT body FROM conversation_event
     WHERE conversation_id = ? AND json_extract(body, '$.replyAttemptId') = ?
-      AND (
-        json_extract(body, '$.message') IN (
-          'Model request started', 'Model request rejected', 'Model response', 'Model response could not be decoded'
-        ) OR (
-          json_extract(body, '$.message') = 'Model transport failed'
-          AND json_extract(body, '$.evidence.stage') = 'request'
-          AND json_extract(body, '$.evidence.code') IN ('ECONNREFUSED', 'EAI_AGAIN')
-        )
-      )
-    ORDER BY sequence DESC LIMIT 1
+    ORDER BY sequence DESC
   `);
   const allConversations = db.prepare(`
     SELECT body FROM conversation WHERE json_extract(body, '$.status') = 'working'
@@ -263,8 +254,13 @@ export function missionStore(data, prices = modelPrices()) {
       const row = getConversation.get(id);
       return row && parse(row);
     },
-    providerReplyPending: (id, attemptId) =>
-      lastProviderEvent.get(id, attemptId)?.message === 'Model request started',
+    providerReplyPending(id, attemptId) {
+      for (const row of replyAttemptEvents.iterate(id, attemptId)) {
+        const pending = providerRequestPending(parse(row));
+        if (pending !== undefined) return pending;
+      }
+      return false;
+    },
     pendingConversations: () => allConversations.all().map(parse),
     conversationSummaries: () => conversationSummaries.all().map(parse),
     conversationMissions: id => conversationMissions.all(id).map(parse),
