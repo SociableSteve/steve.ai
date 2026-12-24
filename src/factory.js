@@ -1143,6 +1143,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
         const current = waitingMission(snapshot);
         if (current && !expireCheckWait(current)) {
           current.resumeRequested = true;
+          delete current.recoveredOnStartup;
           phase(current, 'queued', 'Runtime', 'Rechecking GitHub status after waiting for checks', { url: current.pr.url });
           start(current);
         }
