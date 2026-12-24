@@ -256,10 +256,11 @@ test('the final review read drops resolved threads and tracks comment revisions 
   let bodyReads = 0;
   let editPrior = false;
   let reopen = false;
+  let missingThread = false;
   const remote = github({
     repository: 'example/workspace', base: 'main', checks: ['test'], waitMs: 500,
     async execute(_file, args) {
-      if (args.includes('id=t8')) return JSON.stringify({ data: { node: {
+      if (args.includes('id=t8')) return JSON.stringify({ data: { node: missingThread ? null : {
         comments: { pageInfo: { hasNextPage: false }, nodes: [{
           id: 'next-page', lastEditedAt: '2026-12-23T12:00:00Z', author: { login: 'reviewer' }
         }] }
@@ -299,6 +300,11 @@ test('the final review read drops resolved threads and tracks comment revisions 
   assert.equal(bodyReads, 0);
   assert.ok(metadata.revisions.includes('next-page:2026-12-23T12:00:00Z'));
   assert.equal(metadata.comments, undefined);
+  missingThread = true;
+  const incomplete = await remote.refreshReviewFeedback(1, branch, candidate, { metadataOnly: true });
+  assert.equal(incomplete.metadataIncomplete, true);
+  assert.ok(incomplete.revisions.includes('c8:2026-12-23T12:00:00Z'));
+  missingThread = false;
   editPrior = true;
   await assert.rejects(remote.refreshReviewFeedback(1, branch, candidate, { timeoutMs: 60 }),
     error => error.failure?.kind === 'github-review-recheck-timeout');
@@ -337,6 +343,32 @@ test('addressed review cannot bypass CI and a CI failure carries current review 
     assert.equal(error.failure.review.reviews[0].body, 'Add a regression test.');
     return true;
   });
+});
+
+test('a thread reopening after an observed resolution requires a new review assessment', async () => {
+  let metadataPolls = 0;
+  const pullRequest = {
+    ...checked, reviewDecision: 'CHANGES_REQUESTED',
+    statusCheckRollup: [{ name: 'test', status: 'IN_PROGRESS' }],
+    latestOpinionatedReviews: { nodes: [{ id: 'review', state: 'CHANGES_REQUESTED', author: { login: 'reviewer' } }] }
+  };
+  const thread = { id: 'thread', comments: { nodes: [{ id: 'comment', author: { login: 'reviewer' } }] } };
+  const remote = github({
+    repository: 'example/workspace', base: 'main', checks: ['test'], pollMs: 1, waitMs: 300,
+    async execute(_file, args) {
+      if (args[0] === 'pr') return JSON.stringify(pullRequest);
+      const ids = args.filter(arg => arg.startsWith('ids[]=')).map(arg => arg.slice(6));
+      return JSON.stringify({ data: {
+        repository: { pullRequest: { ...pullRequest, reviewThreads: {
+          nodes: ids.length || ++metadataPolls > 1 ? [thread] : [], pageInfo: { hasNextPage: false }
+        } } },
+        nodes: ids.map(id => ({ id, body: 'Cover the empty case.' }))
+      } });
+    }
+  });
+  await assert.rejects(remote.waitForChecks(1, branch, candidate, {
+    deferReview: true, addressedReviewRevisions: ['comment:', 'review:']
+  }), error => error.failure?.kind === 'github-review-changes' && error.failure.revisions.includes('comment:'));
 });
 
 test('a failed feedback lookup rechecks the current GitHub decision before remediation', async () => {

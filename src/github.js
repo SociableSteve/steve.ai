@@ -139,7 +139,11 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         const response = await read(() => gh(['api', 'graphql', '-f', `query=${threadComments}`,
           '-f', `id=${thread.id}`, '-f', `after=${connection.pageInfo.endCursor}`], signal), signal);
         const current = response.data?.node;
-        if (!current || current.isResolved || current.isOutdated) return [];
+        if (current?.isResolved || current?.isOutdated) return [];
+        if (!current?.comments || response.errors?.length) {
+          metadataIncomplete = true;
+          return collected;
+        }
         connection = current.comments;
       }
     }
@@ -196,7 +200,8 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         const items = new Map((data.nodes ?? []).filter(Boolean).map(item => [item.id, item]));
         for (const id of monitorThreads) {
           const thread = items.get(id);
-          if (!thread || thread.isResolved || thread.isOutdated) inactiveThreads.add(id);
+          if (!thread) return unstable;
+          if (thread.isResolved || thread.isOutdated) inactiveThreads.add(id);
           else if (inactiveThreads.has(id)) return unstable;
         }
         for (const item of batch) {
@@ -434,7 +439,10 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
             if (reviewDrifts++ > 0) await delay(Math.min(pollMs, Math.max(0, deadline - Date.now())), undefined, { signal });
             continue;
           }
-          if (addressedReviewRevisions) reviewAddressed = matchesReviewRevisions(addressedReviewRevisions, feedback);
+          if (addressedReviewRevisions) {
+            reviewAddressed = matchesReviewRevisions(addressedReviewRevisions, feedback);
+            if (reviewAddressed) addressedReviewRevisions = feedback.revisions;
+          }
           reviewWasAddressed ||= reviewAddressed;
           reviewRequired ||= reviewAddressed;
         }
@@ -458,10 +466,16 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         // Verify the keyed assurance run before declaring CI success, after
         // collecting any known blocking review evidence.
         if (assuranceKey) {
-          const run = reviewRecheck || reviewAddressed
-            ? await withReviewBudget(number, deadline, signal, reviewSignal => assuranceRun(candidate, assuranceKey, reviewSignal))
-            : await assuranceRun(candidate, assuranceKey, signal);
-          if (run) rollup.push({ name: assuranceCheck, state: 'SUCCESS', url: run.details_url });
+          try {
+            const run = reviewRecheck || reviewAddressed
+              ? await withReviewBudget(number, deadline, signal, reviewSignal => assuranceRun(candidate, assuranceKey, reviewSignal))
+              : await assuranceRun(candidate, assuranceKey, signal);
+            if (run) rollup.push({ name: assuranceCheck, state: 'SUCCESS', url: run.details_url });
+          } catch (error) {
+            if (!reviewAddressed || error.failure?.kind !== 'github-review-recheck-timeout') throw error;
+            reportCheckProgress();
+            break;
+          }
         }
         reportCheckProgress();
         if (!missing.length && rollup.every(check => successful.has(check.state))) {
@@ -469,7 +483,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
             throw failure('github-review-recheck-timeout', 'Timed out rechecking a changed GitHub review decision', { number });
           }
           if (!reviewRequired) return rollup;
-          if (deferReview) throw failure('github-review-required', 'GitHub still requires a PR review', { number, reviewAddressed });
+          if (deferReview) throw failure('github-review-required', 'GitHub still requires a PR review', {
+            number, reviewAddressed, ...(reviewAddressed && { addressedReviewRevisions })
+          });
           if (!reportedReviewWait) onReviewWait?.();
           reportedReviewWait = true;
         }
@@ -477,7 +493,9 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       } while (Date.now() < deadline);
       if (recheckingReview) throw failure('github-review-recheck-timeout', 'Timed out rechecking a changed GitHub review decision', { number });
       if (reviewRequired && !missing.length && rollup.every(check => successful.has(check.state))) {
-        throw failure('github-review-required', 'GitHub still requires a PR review', { number, reviewAddressed });
+        throw failure('github-review-required', 'GitHub still requires a PR review', {
+          number, reviewAddressed, ...(reviewAddressed && { addressedReviewRevisions })
+        });
       }
       const pending = [...new Set([...missing, ...rollup.filter(check => !successful.has(check.state)).map(check => check.name)])];
       throw failure('github-ci-timeout', `Timed out waiting for CI checks: ${pending.join(', ')}`, { checks: rollup, pending });

@@ -30,7 +30,7 @@ function historicalFailure(failure) {
     const { review, ...details } = failure;
     return { ...details, review: { url: review.url } };
   }
-  if (!['github-review-changes', 'github-review-remediation-no-progress', 'github-git-authentication', 'github-target-protection-required', 'github-review-feedback-unavailable'].includes(failure?.kind)) {
+  if (!['github-review-changes', 'github-review-remediation-no-progress', 'github-review-feedback-unavailable'].includes(failure?.kind)) {
     return failure;
   }
   return { kind: failure.kind, during: failure.during, url: failure.url };
@@ -213,8 +213,16 @@ An API policy or unclassified rejection always requires review and is never a re
       return execute(mission, controller, resources);
     }
     async function refreshReview(candidate, expected) {
-      const feedback = await remote.refreshReviewFeedback(mission.pr.number, mission.branch, candidate, { signal });
+      let feedback;
+      try {
+        feedback = await remote.refreshReviewFeedback(mission.pr.number, mission.branch, candidate, { signal });
+      } catch (error) {
+        if (error.failure?.kind !== 'github-review-recheck-timeout') throw error;
+        feedback = { feedbackUnavailable: true };
+      }
       if (feedback.feedbackUnavailable) {
+        const pull = await lookupMissionPull(mission, signal);
+        if (pull.state === 'OPEN' && pull.headRefOid === candidate && pull.reviewDecision !== 'CHANGES_REQUESTED') return false;
         throw Object.assign(new Error('Could not verify that the GitHub review feedback is still current'), {
           failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
         });
@@ -736,7 +744,10 @@ For an engineering or assurance action, you may optionally include {model, model
               : await decide('resume', recovery);
           }
           if (!sameReview || !reusePublishedCandidate) {
-            if (recheckSavedReview) mission.pendingReview = savedReviewIdentity;
+            if (!reusePublishedCandidate && (recheckSavedReview || parkedReview)) {
+              const { candidate, number } = recheckSavedReview ? savedReviewIdentity : parkedReview;
+              mission.pendingReview ??= { candidate, number };
+            }
             delete mission.recovery;
           }
         }
@@ -747,6 +758,10 @@ For an engineering or assurance action, you may optionally include {model, model
       for (;;) {
         checkTime();
         if (mission.targetAdvance?.state === 'pending') {
+          if (reusePublishedCandidate && parkedReview) {
+            const { candidate, number } = parkedReview;
+            mission.pendingReview ??= { candidate, number };
+          }
           reusePublishedCandidate = false;
           // Fetching and merging is done by this serialized mission runner, never the polling task.
           await git(engineering, 'fetch', '--no-tags', '--', remote.remote, `refs/heads/${base}`);
@@ -796,7 +811,8 @@ For an engineering or assurance action, you may optionally include {model, model
           if (resumed && !assessedThisRun) {
             outcome = { action: 'assurance', summary: 'Independently verify the preserved candidate for renewed delivery.' };
           } else {
-            if (!ciOnlyRecovery && mission.assurance?.passed && mission.reviewRemediation && !mission.assurance.reviewAddressed) {
+            if (!reusePublishedCandidate && !ciOnlyRecovery && mission.assurance?.passed &&
+                mission.reviewRemediation && !mission.assurance.reviewAddressed) {
               await refreshRemediation();
               const outstanding = mission.reviewRemediation;
               if (outstanding) {
@@ -1035,8 +1051,6 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         save(mission);
       }
       let releasePublication;
-      if (!reusePublishedCandidate && !reuseVerifiedCandidate) await obtainAcceptance();
-      requireEvidence();
       if (!reusePublishedCandidate) {
         await refreshRemediation();
         if (!assuranceCoversReview() && (mission.assurance?.reviewAddressed !== false ||
@@ -1060,6 +1074,8 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
         mission.addressedReview = { candidate: mission.candidate, revisions: feedback.revisions };
         save(mission);
       }
+      if (!reusePublishedCandidate && !reuseVerifiedCandidate) await obtainAcceptance();
+      requireEvidence();
       async function requireCurrentBase() {
         const latest = await git(engineering, 'ls-remote', '--exit-code', remote.remote, `refs/heads/${base}`);
         if (mission.targetCheckBlocked) {
@@ -1095,8 +1111,15 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           if (mission.reviewRemediation) {
             const review = mission.reviewRemediation;
             const published = review.publishedCandidate ?? review.originalCandidate;
-            const snapshot = await remote.refreshReviewFeedback(mission.pr.number, mission.branch, published,
-              { signal, timeoutMs: 4000, metadataOnly: true });
+            let snapshot;
+            try {
+              snapshot = await remote.refreshReviewFeedback(mission.pr.number, mission.branch, published,
+                { signal, timeoutMs: 20_000, metadataOnly: true });
+            } catch (error) {
+              checkTime();
+              if (error.failure?.kind !== 'github-review-recheck-timeout') throw error;
+              return await continueWithAssurance('Retry the GitHub review scan after releasing the publication slot.');
+            }
             if (snapshot.changed || snapshot.feedbackUnavailable || snapshot.metadataIncomplete ||
                 digest(snapshot.revisions ?? []) !== digest(review.feedback.revisions)) {
               return await continueWithAssurance('Recheck GitHub review feedback before publishing the verified candidate.');
@@ -1156,9 +1179,15 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             onReviewWait: () => record(mission, 'Runtime', 'Waiting for a required GitHub review', { url: mission.pr.url })
           });
         } catch (error) {
-          if (error.failure?.kind === 'stale-base-during-ci') return await continueWithAssurance(error.message);
+          if (error.failure?.kind === 'stale-base-during-ci') {
+            mission.pendingReview ??= { candidate: mission.candidate, number: mission.pr.number };
+            return await continueWithAssurance(error.message);
+          }
           if (error.failure?.kind === 'github-review-required' && remote.lookup) {
             const addressed = error.failure.reviewAddressed === true;
+            if (addressed && error.failure.addressedReviewRevisions && mission.addressedReview?.candidate === mission.candidate) {
+              mission.addressedReview.revisions = error.failure.addressedReviewRevisions;
+            }
             mission.reviewWait = { candidate: mission.candidate, number: mission.pr.number, assuranceKey, addressed };
             phase(mission, 'awaiting-review', 'Runtime', addressed ? 'Waiting for review of the repaired candidate' :
               'Waiting for a required GitHub review', { url: mission.pr.url });
