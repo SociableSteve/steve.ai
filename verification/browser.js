@@ -534,7 +534,10 @@ test('a lost first-send response can be retried after reload without duplicating
   const input = page.getByRole('textbox', { name: 'Message the Product Owner' });
   await input.fill(sent);
   await input.press('Control+Enter');
-  await page.locator('#conversation-error').getByText('Failed to fetch').waitFor();
+  const error = page.locator('#conversation-error').getByText('Failed to fetch');
+  await error.waitFor();
+  await page.getByRole('navigation', { name: 'Recent conversations' }).getByRole('link', { name: sent }).waitFor();
+  assert.equal(await error.isVisible(), true, 'a background refresh must preserve the failed-send message');
   await page.reload();
   assert.equal(await input.inputValue(), sent);
   await input.press('Control+Enter');
@@ -544,6 +547,33 @@ test('a lost first-send response can be retried after reload without duplicating
   assert.equal(factory.conversation.get(thread.id).messages.length, 2);
   assert.equal(replies, 1);
   assert.equal(await input.inputValue(), '');
+});
+
+test('a new failed send remains visible over an earlier interrupted reply after polling', async t => {
+  const thread = { id: 'earlier', title: 'Earlier conversation', status: 'interrupted',
+    error: { message: 'The earlier reply was stopped.' }, messages: [] };
+  const server = web({ conversation: {
+    list: () => [thread],
+    get: () => thread
+  } }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}/#conversation/earlier`);
+  await page.getByText('The earlier reply was stopped.', { exact: true }).waitFor();
+  await page.route('**/api/conversations/earlier/messages', route => route.abort(), { times: 1 });
+  const input = page.getByRole('textbox', { name: 'Message the Product Owner' });
+  await input.fill('Check the next report.');
+  await input.press('Control+Enter');
+  const error = page.locator('#conversation-error').getByText('Failed to fetch');
+  await error.waitFor();
+  thread.title = 'Earlier conversation refreshed';
+  await page.getByRole('heading', { name: thread.title, exact: true }).waitFor();
+  assert.equal(await error.isVisible(), true);
+  assert.equal(await page.getByRole('button', { name: 'Retry reply', exact: true }).isVisible(), true);
+  assert.equal(await input.inputValue(), 'Check the next report.');
 });
 
 test('Product Owner rejection details are copyable without replaying the prompt', async t => {
