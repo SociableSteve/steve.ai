@@ -130,8 +130,10 @@
   .topbar-nav a:hover, .topbar-nav a[aria-current] { color: white; background: #ffffff0c; }
   .topbar-nav a[aria-current] { border-color: #b3bfff; }
   #conversation-workspace { height: calc(100dvh - 8rem); min-height: 0; overflow: hidden; display: flex; flex-direction: column; padding-bottom: 1rem; }
+  @supports (height: 100dvh) { #conversation-workspace { height: max(0px, calc(100dvh - 8rem)); } }
   #conversation-workspace > .refresh-status { flex: 0 0 auto; }
   .conversation-heading { flex: 0 0 auto; margin-bottom: 1.1rem; }
+  #conversation-workspace > .conversation-heading { flex-shrink: 1; min-height: 0; overflow: auto; }
   .conversation-heading > p { color: var(--muted); }
   .conversation-layout { display: grid; grid-template-columns: minmax(13rem, 16rem) minmax(0, 1fr); gap: 1.15rem; align-items: stretch; flex: 1 1 auto; min-height: 0; }
   .conversation-sidebar, .thread { min-width: 0; overflow: hidden; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
@@ -148,6 +150,7 @@
   #conversation-list a[aria-current] { background: var(--accent-soft); color: var(--accent); font-weight: 650; }
   #conversation-list small { display: block; color: var(--muted); font-weight: 500; }
   .thread { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-height: 0; max-height: 100%; }
+  .thread-composer { min-height: 0; }
   .thread-header { border-bottom: 1px solid var(--line); padding: .95rem 1.2rem; display: grid; gap: .1rem; }
   .thread-header h2 { overflow-wrap: anywhere; }
   .thread-title-row { display: flex; align-items: start; justify-content: space-between; gap: .6rem; }
@@ -184,8 +187,21 @@
   .conversation-sidebar .empty { padding: .6rem; font-size: .85rem; margin-top: .35rem; }
   @media (max-width: 48rem) {
     #conversation-workspace { height: calc(100dvh - 7.5rem); }
+    @supports (height: 100dvh) { #conversation-workspace { height: max(0px, calc(100dvh - 7.5rem)); } }
     .conversation-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
     .conversation-sidebar { max-height: 35vh; }
+    .thread { grid-template-rows: auto minmax(0, 1fr) auto; }
+    .thread-header { padding: .55rem .75rem; }
+    .thread-composer { padding: .5rem .75rem; }
+    .thread-composer label { font-size: .85rem; }
+    .composer-actions button { padding: .35rem .6rem; font-size: .85rem; }
+    .thread-jump { margin-bottom: .3rem; }
+    .thread-composer textarea { min-height: 3rem; height: 3rem; max-height: 3rem; resize: none; margin: .15rem 0 .4rem; }
+    .composer-footer { align-items: start; gap: .35rem; }
+    .composer-footer > .hint { flex: 1 1 7rem; font-size: .74rem; }
+    .composer-actions { flex: 0 1 auto; }
+    .composer-actions button { padding: .3rem .45rem; font-size: .78rem; }
+    .thread-state { margin-top: .35rem; }
     .thread { min-height: 0; }
     #conversation-list { display: flex; max-height: none; overflow: auto; }
     #conversation-list a { flex: 0 0 auto; max-width: 12rem; }
@@ -194,7 +210,14 @@
   }
   @media (max-width: 30rem) {
     .topbar-inner, main { width: calc(100% - 1.5rem); }
-    main { padding-top: 1.5rem; }
+    main { padding-top: 1.5rem; padding-bottom: .5rem; }
+    #conversation-workspace { height: calc(100dvh - 6rem); }
+    @supports (height: 100dvh) { #conversation-workspace { height: max(0px, calc(100dvh - 6rem)); } }
+    .conversation-layout { gap: .5rem; }
+    .conversation-sidebar { padding: .5rem; }
+    .conversation-sidebar h2 { margin-top: .45rem; }
+    .conversation-heading { margin-bottom: .45rem; }
+    .conversation-heading > p { font-size: .85rem; }
     .mission-card header { grid-template-columns: minmax(0, 1fr); }
     .mission-card .badge { justify-self: start; }
   }
