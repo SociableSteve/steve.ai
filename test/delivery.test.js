@@ -67,6 +67,7 @@ async function fixture(t, {
   let lostLookup = false;
   let checkLookupUnavailable = false;
   const deploymentResults = new Map();
+  const deploymentLookups = new Set();
   let deploymentEnvironment = 'staging';
   let target = initial;
   const options = {
@@ -347,6 +348,7 @@ async function fixture(t, {
       ...(observeDeployment && {
         deploymentWaitMs,
         async lookupDeployment(commit) {
+          deploymentLookups.add(commit);
           return deploymentResults.get(commit);
         }
       })
@@ -385,7 +387,7 @@ async function fixture(t, {
     target = await git(remote, 'rev-parse', 'main');
     return target;
   }
-  return { factory, calls, actualModels, git, remote, initial, url, restart, restartAfterShutdown, advanceTarget, qaInputs, engineeringInputs,
+  return { factory, calls, actualModels, git, remote, initial, url, restart, restartAfterShutdown, advanceTarget, qaInputs, engineeringInputs, deploymentLookups,
     approveReview() { reviewDecision = 'APPROVED'; },
     denyNextRead() { denyNextTargetRead = true; },
     protectTarget() { targetProtected = true; },
@@ -453,6 +455,14 @@ test('a deployment is observed even when its wait is shorter than the review pol
   f.confirmDeployment(merged.mergeCommit);
   const reopened = await f.restartAfterShutdown();
   await waitFor(reopened, merged.id, ['delivered'], mission => mission.deployment.state === 'success');
+});
+
+test('a deployment that completes after the first lookup is observed without a restart', async t => {
+  const f = await fixture(t, { observeDeployment: true, deploymentWaitMs: 1000, reviewPollMs: 30_000 });
+  const merged = await waitFor(f.factory, await submit(f.url), ['delivered'], mission => f.deploymentLookups.has(mission.mergeCommit));
+  assert.equal(merged.deployment.state, 'pending');
+  f.confirmDeployment(merged.mergeCommit);
+  await waitFor(f.factory, merged.id, ['delivered'], mission => mission.deployment.state === 'success');
 });
 
 test('a deployment wait expires or ends when the configured environment changes', async t => {

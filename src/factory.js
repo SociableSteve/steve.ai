@@ -1234,10 +1234,11 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     if (!(remote.lookup && pendingReviews().length || deployments.length)) return;
     if (githubPollTimer) clearTimeout(githubPollTimer);
     const now = Date.now();
+    const deploymentPollMs = Math.max(1, Math.floor((remote.deploymentWaitMs ?? maxRunMs) / 4));
     const delayMs = deploymentPollRequested ? 0 : deployments.reduce((next, mission) => {
       const deadline = Date.parse(mission.deployment.until);
       return Math.min(next, Number.isFinite(deadline) ? Math.max(0, deadline - now) : 0);
-    }, reviewPollMs);
+    }, deployments.length ? Math.min(reviewPollMs, deploymentPollMs) : reviewPollMs);
     githubPollTimer = setTimeout(() => {
       githubPollTimer = undefined;
       deploymentPollRequested = false;
