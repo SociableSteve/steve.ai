@@ -27,7 +27,8 @@ const hasReviewText = feedback => [...(feedback?.reviews ?? []), ...(feedback?.c
 const stopRecovery = failure => requiresReview(failure) || failure?.retryDeferred ||
   ['provider-request', 'provider-quota', 'github-review-required', 'github-review-recheck-timeout',
     'github-git-authentication', 'github-target-protection-required', 'github-actions-billing',
-    'github-review-feedback-unavailable', 'github-review-remediation-no-progress', 'assurance-no-progress'].includes(failure?.kind);
+    'github-review-feedback-unavailable', 'github-publication-review-race', 'github-review-remediation-no-progress',
+    'assurance-no-progress'].includes(failure?.kind);
 function historicalFailure(failure) {
   if (failure?.review) {
     const { review, ...details } = failure;
@@ -790,7 +791,8 @@ For an engineering or assurance action, you may optionally include {model, model
           reusePublishedCandidate = exactVerifiedCandidate && Boolean(mission.pr?.number) &&
             (sameReview || sameParkedReview || (previousBlocker?.during === 'ci' &&
               (mission.recoveredOnStartup === true || previousBlocker.failure?.kind === 'github-review-changes')) ||
-              ['github-target-protection-required', 'github-actions-billing'].includes(previousBlocker?.failure?.kind));
+              ['github-target-protection-required', 'github-actions-billing',
+                'github-publication-review-race'].includes(previousBlocker?.failure?.kind));
           reuseVerifiedCandidate = exactVerifiedCandidate && !mission.pr?.number &&
             ['queued', 'evaluation', 'publication'].includes(previousBlocker?.during) &&
             previousBlocker?.failure?.kind === 'github-git-authentication';
@@ -1174,9 +1176,9 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url }
         });
       }
-      async function publicationComments(expected, original) {
+      async function publicationComments(expected) {
         try {
-          const snapshot = await remote.publicationComments(mission.pr.number, mission.branch, expected, original, { signal });
+          const snapshot = await remote.publicationComments(mission.pr.number, mission.branch, expected, { signal });
           if (snapshot) return snapshot;
         } catch { signal.throwIfAborted(); }
         throw Object.assign(new Error('Could not verify review comments across GitHub publication'), {
@@ -1220,14 +1222,18 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
           });
         }
         if (pull.headRefOid === checkpoint.replacement) {
-          const { comments, reviewers } = await publicationComments(checkpoint.replacement, checkpoint.original);
-          const known = new Set(checkpoint.comments);
-          const blocking = new Set([...checkpoint.reviewers, ...reviewers]);
-          const added = comments.filter(comment => comment.outdated && !comment.resolved && !known.has(comment.revision ?? comment.id) &&
-            (blocking.has(comment.reviewer) || comment.state === 'CHANGES_REQUESTED'));
+          const { comments, reviewers, approvals = [] } = await publicationComments(checkpoint.replacement);
+          const known = new Set([...checkpoint.comments, ...(checkpoint.acknowledged ?? [])]);
+          const priorOutdated = new Set(checkpoint.outdated);
+          const added = comments.filter(comment => comment.outdated && !comment.resolved &&
+            !priorOutdated.has(comment.threadId) && !known.has(comment.revision ?? comment.id) &&
+            !approvals.includes(comment.reviewer) && comment.state !== 'APPROVED' &&
+            (reviewers.includes(comment.reviewer) || checkpoint.blockingReviewIds?.includes(comment.reviewId) ||
+              (comment.state === 'CHANGES_REQUESTED' && checkpoint.reviewers.includes(comment.reviewer))));
           if (added.length) {
             throw Object.assign(new Error('New GitHub review comments became outdated during publication and require assessment'), {
-              failure: { kind: 'github-review-feedback-unavailable', url: mission.pr.url,
+              failure: { kind: 'github-publication-review-race', url: mission.pr.url,
+                revisions: added.map(comment => comment.revision ?? comment.id),
                 comments: added.slice(0, 8).map(({ path, url }) => ({ path, url })) }
             });
           }
@@ -1300,7 +1306,7 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
             await git(engineering, 'merge-base', '--is-ancestor', checkedPublishedHead, mission.candidate);
             lease.push(`--force-with-lease=${ref}:${checkedPublishedHead}`);
             if (checkedPublishedHead !== mission.candidate && remote.publicationComments) {
-              const { comments, reviewers, reviewRevisions = [] } = await publicationComments(checkedPublishedHead, checkedPublishedHead);
+              const { comments, reviewers, reviewRevisions = [], blockingReviewIds = [] } = await publicationComments(checkedPublishedHead);
               const confirmed = new Set(verifiedReviewRevisions);
               if (reviewRevisions.some(revision => !confirmed.has(revision)) || comments.some(comment =>
                 !comment.resolved && !comment.outdated && reviewers.includes(comment.reviewer) && !confirmed.has(comment.revision))) {
@@ -1308,7 +1314,9 @@ Accept only when the brief is satisfied. Return {accepted, reason} as a boolean 
                 return await continueWithAssurance('Verify GitHub review feedback that appeared before the replacement push.');
               }
               mission.publicationReviewCheckpoint = { original: checkedPublishedHead, replacement: mission.candidate,
-                comments: comments.map(comment => comment.revision ?? comment.id), reviewers };
+                comments: comments.map(comment => comment.revision ?? comment.id),
+                outdated: comments.filter(comment => comment.outdated).map(comment => comment.threadId).filter(Boolean),
+                reviewers, blockingReviewIds };
               save(mission);
             }
           }
@@ -2096,7 +2104,7 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     requiresReview(mission.blocker?.investigationFailure?.failure) ||
     /flagged as potentially violating|usage policy/i.test(mission.blocker?.reason ?? '');
   const isResumable = mission => mission && !active.has(mission.id) && ['blocked', 'interrupted'].includes(mission.status);
-  function resume(id, { conversation, reply, turnEvents } = {}) {
+  function resume(id, { conversation, reply, turnEvents, acknowledgePublicationComments } = {}) {
     if (closing) throw stopping;
     const mission = read(id);
     if (!isResumable(mission) || (conversation && (mission.conversationId !== conversation.id || mission.archived))) {
@@ -2104,6 +2112,17 @@ For engineering or assurance you may optionally include {model, modelReason}.`, 
     }
     if (blockedByProvider(mission)) {
       throw new Error('Provider rejection requires review before this mission can continue');
+    }
+    const reviewRace = mission.blocker?.failure;
+    if (reviewRace?.kind === 'github-publication-review-race') {
+      if (!Array.isArray(acknowledgePublicationComments) || !mission.publicationReviewCheckpoint ||
+          digest(acknowledgePublicationComments) !== digest(reviewRace.revisions)) {
+        throw new Error('Review and acknowledge the linked GitHub comments before resuming this mission');
+      }
+      const checkpoint = mission.publicationReviewCheckpoint;
+      checkpoint.acknowledged = [...new Set([...(checkpoint.acknowledged ?? []), ...reviewRace.revisions])];
+      record(mission, 'Runtime', 'Operator acknowledged comments made outdated during publication',
+        { revisions: reviewRace.revisions, url: reviewRace.url });
     }
     mission.resumeRequested = true;
     delete mission.recoveredOnStartup;

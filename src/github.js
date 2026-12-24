@@ -403,15 +403,15 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
       }
       return current;
     },
-    async publicationComments(number, branch, candidate, original, { signal } = {}) {
+    async publicationComments(number, branch, candidate, { signal } = {}) {
       const [owner, name] = repository.split('/');
       const query = `query($owner:String!,$name:String!,$number:Int!,$after:String){
         repository(owner:$owner,name:$name){pullRequest(number:$number){
-          headRefOid headRefName baseRefName isCrossRepository state
-          latestOpinionatedReviews(first:100){nodes{id lastEditedAt state author{login}} pageInfo{hasNextPage}}
+          headRefOid headRefName baseRefName isCrossRepository state reviewDecision
+          latestOpinionatedReviews(first:100,writersOnly:true){nodes{id lastEditedAt state author{login}} pageInfo{hasNextPage}}
           reviewThreads(first:40,after:$after){pageInfo{hasNextPage endCursor} nodes{
-            isResolved isOutdated path comments(last:20){pageInfo{hasPreviousPage} nodes{
-              id lastEditedAt url author{login} originalCommit{oid} pullRequestReview{state}
+            id isResolved isOutdated path comments(last:20){pageInfo{hasPreviousPage} nodes{
+              id lastEditedAt url author{login} pullRequestReview{id state}
             }}
           }}
         }}
@@ -420,6 +420,8 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
         const comments = [];
         let reviewers;
         let reviewRevisions;
+        let approvals;
+        let blockingReviewIds;
         let cursor;
         const revision = item => `${item.id}:${item.lastEditedAt ?? ''}`;
         for (let page = 0; page < 3; page++) {
@@ -428,22 +430,26 @@ export function github({ repository, base, checks, deploymentEnvironment, assura
           const pull = response.data?.repository?.pullRequest;
           if (!pull || response.errors?.length || !matchesCandidate(pull, branch, candidate) ||
               pull.latestOpinionatedReviews.pageInfo.hasNextPage) return;
-          const blocking = pull.latestOpinionatedReviews.nodes.filter(review => review.state === 'CHANGES_REQUESTED');
+          const reviews = pull.latestOpinionatedReviews.nodes;
+          const blocking = pull.reviewDecision === 'CHANGES_REQUESTED'
+            ? reviews.filter(review => review.state === 'CHANGES_REQUESTED') : [];
           const currentRevisions = blocking.map(revision).sort();
           if (reviewRevisions && JSON.stringify(reviewRevisions) !== JSON.stringify(currentRevisions)) return;
           reviewRevisions = currentRevisions;
           reviewers = blocking.map(review => review.author?.login).filter(Boolean);
+          approvals = reviews.filter(review => review.state === 'APPROVED').map(review => review.author?.login).filter(Boolean);
+          blockingReviewIds = blocking.map(review => review.id);
           for (const thread of pull.reviewThreads.nodes) {
             if (thread.isResolved) continue;
             if (thread.comments.pageInfo.hasPreviousPage) return;
             for (const comment of thread.comments.nodes) {
-              if (comment.originalCommit?.oid !== original) continue;
               comments.push({ id: comment.id, url: comment.url, path: thread.path, reviewer: comment.author?.login,
-                revision: revision(comment), state: comment.pullRequestReview?.state,
+                threadId: thread.id, revision: revision(comment), reviewId: comment.pullRequestReview?.id,
+                state: comment.pullRequestReview?.state,
                 outdated: thread.isOutdated, resolved: thread.isResolved });
             }
           }
-          if (!pull.reviewThreads.pageInfo.hasNextPage) return { comments, reviewers, reviewRevisions };
+          if (!pull.reviewThreads.pageInfo.hasNextPage) return { comments, reviewers, reviewRevisions, approvals, blockingReviewIds };
           cursor = pull.reviewThreads.pageInfo.endCursor;
           if (!cursor) return;
         }

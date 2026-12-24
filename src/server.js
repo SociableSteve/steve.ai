@@ -165,8 +165,8 @@ export function web(factory) {
     }
     if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
     try {
-      const { text, id, resume, productQuestionId } = await readJson(request);
-      json(202, { id: resume === true ? factory.resume(id) : factory.submit(text, id, { productQuestionId }) });
+      const { text, id, resume, productQuestionId, acknowledgePublicationComments } = await readJson(request);
+      json(202, { id: resume === true ? factory.resume(id, { acknowledgePublicationComments }) : factory.submit(text, id, { productQuestionId }) });
     } catch (error) {
       json(error.status ?? 400, { error: error.message });
     }

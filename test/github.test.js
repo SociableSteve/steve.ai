@@ -51,26 +51,31 @@ test('publication replay can locate an open PR on the mission branch before push
   assert.equal((await remote.findMissionPull(branch)).reviewDecision, 'CHANGES_REQUESTED');
 });
 
-test('publication comment snapshots filter by original commit and retain review state and links', async () => {
+test('publication comment snapshots use writer decisions and keep unresolved notes from earlier commits', async () => {
   const comment = { id: 'new', url: 'https://github.com/example/workspace/pull/1#discussion_r1',
-    originalCommit: { oid: target }, author: { login: 'reviewer' }, pullRequestReview: { state: 'CHANGES_REQUESTED' } };
+    originalCommit: { oid: target }, author: { login: 'reviewer' },
+    pullRequestReview: { id: 'review', state: 'CHANGES_REQUESTED' } };
   const remote = github({
     repository: 'example/workspace', base: 'main', checks: ['test'],
     async execute(_file, args) {
       assert.deepEqual(args.slice(0, 2), ['api', 'graphql']);
-      const pullRequest = { ...checked,
+      assert.ok(args[3].includes('writersOnly:true'));
+      const pullRequest = { ...checked, reviewDecision: 'CHANGES_REQUESTED',
         latestOpinionatedReviews: { nodes: [{ id: 'review', state: 'CHANGES_REQUESTED', author: { login: 'reviewer' } }],
           pageInfo: { hasNextPage: false } },
-        reviewThreads: { nodes: [{ path: 'answer.txt', isOutdated: true, isResolved: false,
-          comments: { nodes: [comment, { ...comment, id: 'unrelated', originalCommit: { oid: candidate } }],
-            pageInfo: { hasPreviousPage: false } } }], pageInfo: { hasNextPage: false } }
+        reviewThreads: { nodes: [
+          { id: 'thread', path: 'answer.txt', isOutdated: true, isResolved: false,
+            comments: { nodes: [comment], pageInfo: { hasPreviousPage: false } } },
+          { isResolved: true, comments: { pageInfo: { hasPreviousPage: true } } }
+        ], pageInfo: { hasNextPage: false } }
       };
       return JSON.stringify({ data: { repository: { pullRequest } } });
     }
   });
-  assert.deepEqual(await remote.publicationComments(1, branch, candidate, target), {
-    reviewers: ['reviewer'], reviewRevisions: ['review:'], comments: [{ id: 'new', url: comment.url, path: 'answer.txt',
-      reviewer: 'reviewer', revision: 'new:', state: 'CHANGES_REQUESTED', outdated: true, resolved: false }]
+  assert.deepEqual(await remote.publicationComments(1, branch, candidate), {
+    reviewers: ['reviewer'], reviewRevisions: ['review:'], approvals: [], blockingReviewIds: ['review'],
+    comments: [{ id: 'new', url: comment.url, path: 'answer.txt', reviewer: 'reviewer', threadId: 'thread',
+      revision: 'new:', reviewId: 'review', state: 'CHANGES_REQUESTED', outdated: true, resolved: false }]
   });
 });
 

@@ -384,12 +384,13 @@ async function fixture(t, {
       },
       hasFailedChecks: current => current.failingReviewChecks,
       ...(reviewDuringPush && {
-        async publicationComments(_number, branch, candidate, original) {
+        async publicationComments(_number, branch, candidate) {
           assert.equal(await git(remote, 'rev-parse', branch), candidate);
           const known = { id: 'old', reviewer: 'reviewer', outdated: true, resolved: false };
-          return { reviewers: ['reviewer'], comments: candidate === original ? [known] : [
+          return { reviewers: ['reviewer'], comments: candidate === publishedCandidate.candidate ? [known] : [
             known, { id: 'new', reviewer: 'reviewer', outdated: true, resolved: false, path: 'answer.txt',
               url: 'https://github.com/owner/test/pull/1#discussion_r1' },
+            { id: 'approved', reviewer: 'reviewer', outdated: true, resolved: false, state: 'APPROVED' },
             { id: 'resolved', reviewer: 'reviewer', outdated: true, resolved: true }
           ] };
         }
@@ -1328,6 +1329,13 @@ test('new blocking comments made outdated during a repair push are surfaced befo
     { path: 'answer.txt', url: 'https://github.com/owner/test/pull/1#discussion_r1' }
   ]);
   assert.equal(f.calls.filter(role => role === 'CI').length, 1);
+  assert.ok(!f.calls.includes('Merge'));
+  assert.throws(() => f.factory.resume(id), /acknowledge the linked GitHub comments/);
+  assert.throws(() => f.factory.resume(id, { acknowledgePublicationComments: ['old'] }), /acknowledge the linked GitHub comments/);
+  f.passRepairedChecks();
+  f.factory.resume(id, { acknowledgePublicationComments: ['new'] });
+  const waiting = await waitFor(f.factory, id, ['awaiting-review', 'blocked']);
+  assert.equal(waiting.status, 'awaiting-review', waiting.blocker?.reason);
   assert.ok(!f.calls.includes('Merge'));
 });
 
