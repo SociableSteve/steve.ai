@@ -148,6 +148,10 @@ ${prLink},[Merged PR](https://example.org/pull/9). ${prLink},[Related](#details)
   assert.equal(await checks.getByRole('link', { name: 'External build' }).getAttribute('href'), 'https://ci.example.com/job/42');
   assert.equal(await checks.getByRole('link').count(), 2);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  mission.blocker.reason = 'GitHub could not start a required check because Actions billing is blocked.';
+  mission.blocker.failure.kind = 'github-actions-billing';
+  await page.getByText('Outstanding issues: GitHub could not start a required check because Actions billing is blocked.').waitFor();
+  assert.equal(await checks.getByRole('link', { name: 'report-ci' }).getAttribute('href'), github);
 });
 
 test('a queued provider cooldown shows the retry time on the mission card', async t => {
@@ -439,6 +443,53 @@ test('temporary workspace refresh failures keep the transcript, diagnostics and 
   mission.status = 'delivered';
   await missionOutage.waitFor({ state: 'hidden' });
   await page.locator('#mission-build[data-tone="complete"]').waitFor();
+});
+
+test('browser refresh waits while hidden and updates immediately on return', async t => {
+  let conversationReads = 0;
+  let missionReads = 0;
+  const thread = { id: 'release', title: 'Before returning', status: 'ready' };
+  const mission = { id: 'build', status: 'implementation', brief: { objective: 'Build the report' } };
+  const server = web({
+    listSummaries: () => { missionReads++; return [mission]; },
+    conversation: { list: () => { conversationReads++; return [thread]; } }
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.clock.install();
+  await page.addInitScript(() => {
+    let hidden = false;
+    Object.defineProperty(document, 'hidden', { get: () => hidden });
+    window.setTestVisibility = value => {
+      hidden = value;
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+  });
+  const hide = () => page.evaluate(() => window.setTestVisibility(true));
+  const show = () => page.evaluate(() => window.setTestVisibility(false));
+  await page.goto(`http://127.0.0.1:${server.address().port}/`);
+  await page.getByRole('link', { name: thread.title }).waitFor();
+  await hide();
+  const readsWhileVisible = conversationReads;
+  await page.clock.runFor(4_500);
+  assert.equal(conversationReads, readsWhileVisible);
+  thread.title = 'After returning';
+  await show();
+  await page.getByRole('link', { name: thread.title }).waitFor();
+
+  await page.getByRole('link', { name: 'Missions', exact: true }).click();
+  await page.getByRole('heading', { name: mission.brief.objective }).waitFor();
+  await hide();
+  const missionsWhileVisible = missionReads;
+  await page.clock.runFor(4_500);
+  assert.equal(missionReads, missionsWhileVisible);
+  mission.status = 'delivered';
+  await show();
+  await page.locator('#mission-build[data-tone="complete"]').waitFor();
+  assert.equal(conversationReads, readsWhileVisible + 1);
 });
 
 test('a conversation can be renamed and retains its transcript', async t => {
