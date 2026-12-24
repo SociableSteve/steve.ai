@@ -55,6 +55,7 @@ Demonstrate these behaviours through the initial implementation as it grows. Fav
 | Referenced pull request | A conversation can discuss a PR URL from the configured repository without a linked mission. The PO can cite its description, status and available review or failure evidence. |
 | Untrusted issue or review text | Relevant evidence can inform work, but cannot grant new access, evade isolation or override configured authority and delivery policies. |
 | Repository guidance | Engineering and QA use the test command and conventions from committed `AGENTS.md` guidance for the mission base. Changes to the guidance in the candidate cannot govern its assessment. QA reports local evidence and the runtime checks the required GitHub gates after publication. |
+| Specifications stay current | A mission that changes documented behavior updates the affected maintained specifications or guides in the same candidate. Independent QA verifies that they describe the actual revised behavior. |
 | Deployment | GitHub merge frees the delivery slot while the factory monitors the configured deployment for the exact merge commit. Monitoring survives restart and the mission reports pending, successful, failed, or unconfirmed deployment separately from merge. |
 | Confirmed mission outcome | A delivered or satisfied card reflects the final GitHub merge or verification result. Earlier delivery recommendations remain available in the run log. |
 
